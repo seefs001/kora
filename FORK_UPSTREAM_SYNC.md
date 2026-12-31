@@ -1,6 +1,6 @@
-# Fork Upstream Sync Checklist
+# Security Invariants and Retired Upstream Sync Checklist
 
-Standard operating checklist for syncing `seefs001/deepseek-harness` with upstream `deepseek-ai/deepseek-harness`, updating companion plugins, and verifying local profiles. Follow these phases in order on every upstream pull or merge.
+> **Independent repository notice**: Starting from `v0.4.1-alpha.1`, **Kora** (`seefs001/kora`) has detached from `deepseek-ai/deepseek-harness` and no longer pulls or merges upstream releases. Phases 0 and 1 below are retained solely as historical archive; **Phase 2 (Zero Telemetry & Session Auth invariants)** and `pnpm run verify-fork` remain permanent mandatory gates for Kora.
 
 ## Phase 0. Pre-Sync Reconnaissance (Read-Only)
 

@@ -1,10 +1,10 @@
 # AGENTS.md
 
-DeepSeek Harness is an all-plugin Cordis agent harness. Read [docs/architecture.md](docs/architecture.md) before changing `packages/`; follow [docs/AGENTS.md](docs/AGENTS.md) for documentation.
+Kora (`seefs001/kora`, independently forked from DeepSeek Harness at `v0.4.1-alpha.1`) is an all-plugin Cordis agent workbench and Cloud Hub. Read [docs/architecture.md](docs/architecture.md) before changing `packages/`; follow [docs/AGENTS.md](docs/AGENTS.md) for documentation.
 
 ## Fork policy: upstream sync and no telemetry
 
-Follow [FORK_UPSTREAM_SYNC.md](FORK_UPSTREAM_SYNC.md) end-to-end on every upstream pull or `git merge` (never `rebase`); it owns the deleted-package lists, telemetry rules, companion plugin audit, and verification gates. Keep telemetry, analytics, feedback, session/plugin-upload, and notification packages deleted, strip all wire identifiers and egress endpoints, and preserve auto-update, plugin market, core DeepSeek account/LLM inference, and historical session-format readers. Manual `FORK_CHANGELOG.md` is retired; inspect divergence with `pnpm run report-fork-diff`.
+Upstream sync from `deepseek-ai/deepseek-harness` is permanently retired as of `v0.4.1-alpha.1`; Kora is maintained independently. [FORK_UPSTREAM_SYNC.md](FORK_UPSTREAM_SYNC.md) remains the permanent security-invariants reference for deleted telemetry/upload packages, stripped wire identifiers, and verification gates. Keep telemetry, analytics, feedback, session/plugin-upload, and notification packages deleted, strip all telemetry wire identifiers and egress endpoints, and preserve historical session-format readers.
 
 ## Fork policy: session-based authentication
 

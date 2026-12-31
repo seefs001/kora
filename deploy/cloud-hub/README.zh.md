@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-本目录提供一套安全硬化、开箱即用的 Docker Compose 部署栈，用于将 DeepSeek Harness（DSH）作为单主 24x7 Cloud Hub 运行在自动 TLS（Caddy）或私有 Tailnet（Tailscale）之后，并配套持续 SQLite WAL 复制（Litestream）与原子加密快照（`restic`）。
+本目录提供一套安全硬化、开箱即用的 Docker Compose 部署栈，用于将 Kora作为单主 24x7 Cloud Hub 运行在自动 TLS（Caddy）或私有 Tailnet（Tailscale）之后，并配套持续 SQLite WAL 复制（Litestream）与原子加密快照（`restic`）。
 
 ## 信任模型与架构
 

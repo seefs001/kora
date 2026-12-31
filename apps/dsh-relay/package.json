@@ -7,13 +7,14 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
+    "url": "git+https://github.com/seefs001/kora.git",
     "directory": "apps/dsh-relay"
   },
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
   "bin": {
+    "kora-relay": "lib/bin.js",
     "dsh-relay": "lib/bin.js"
   },
   "exports": {

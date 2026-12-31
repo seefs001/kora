@@ -152,7 +152,7 @@ export function buildOtpAuthUri(options: {
   readonly periodSeconds?: number
   readonly digits?: number
 }): string {
-  const issuer = options.issuer.trim() || 'DeepSeek Harness'
+  const issuer = options.issuer.trim() || 'Kora'
   const label = `${encodeURIComponent(issuer)}:${encodeURIComponent(options.accountName)}`
   const params = new URLSearchParams({
     secret: options.secret,

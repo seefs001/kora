@@ -343,7 +343,7 @@ describe.skipIf(winExecutable === undefined || !existsSync(winExecutable))('pinn
       writeFileSync(file, patched)
       const hash = createHash('sha256').update('test ASAR header').digest('hex')
       await addWinAsarIntegrity(file, { 'resources/app.asar': { algorithm: 'SHA256', hash } })
-      await editWindowsResources({ file, versionStrings: { ProductName: 'DeepSeek Harness' },
+      await editWindowsResources({ file, versionStrings: { ProductName: 'Kora' },
         fileVersion: '1.0.0.0', productVersion: '1.0.0' })
       const packaged = readFileSync(file)
       const before = parsePortableExecutable(patched)

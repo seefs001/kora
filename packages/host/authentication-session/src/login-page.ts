@@ -45,7 +45,7 @@ function escapeJsonForScript(value: unknown): string {
 
 const LOGIN_COPY = {
   zh: {
-    title: '登录 DeepSeek Harness',
+    title: '登录 Kora',
     subtitle: '使用本机账号凭据建立受保护会话',
     username: '用户名',
     usernamePlaceholder: '请输入用户名',
@@ -77,7 +77,7 @@ const LOGIN_COPY = {
     langSwitch: 'English',
   },
   en: {
-    title: 'Sign in to DeepSeek Harness',
+    title: 'Sign in to Kora',
     subtitle: 'Authenticate with your local account credentials to start a protected session.',
     username: 'Username',
     usernamePlaceholder: 'Enter username',
@@ -242,7 +242,7 @@ input:-webkit-autofill:focus{-webkit-text-fill-color:var(--text);box-shadow:0 0 
       <span class="badge" aria-hidden="true">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z"/></svg>
       </span>
-      <span class="brand-name">DeepSeek Harness</span>
+      <span class="brand-name">Kora</span>
     </div>
     <button type="button" id="lang-toggle" class="lang-btn">${escapeHtml(t.langSwitch)}</button>
   </div>

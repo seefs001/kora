@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# DeepSeek Harness (dshd) standalone daemon installer for macOS and Linux (x86_64 / arm64).
+# Kora (korad / dshd) standalone daemon installer for macOS and Linux (x86_64 / arm64).
 # Enforces SHA-256 verification, isolated profile directories, modern launchctl bootstrap
 # gui/$(id -u) / systemd --user units, and ZERO pairing tokens in URLs, argv, or unit files.
 
@@ -254,7 +254,7 @@ EOF
       umask 077
       cat > "$TMP_UNIT" <<EOF
 [Unit]
-Description=DeepSeek Harness Daemon (${PROFILE_HASH12})
+Description=Kora Daemon (${PROFILE_HASH12})
 After=network-online.target
 Wants=network-online.target
 

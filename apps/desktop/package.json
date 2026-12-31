@@ -8,7 +8,7 @@
     "name": "Hangzhou DeepSeek Artificial Intelligence Co., Ltd."
   },
   "type": "module",
-  "desktopName": "deepseek-harness.desktop",
+  "desktopName": "kora.desktop",
   "main": "lib/main.js",
   "scripts": {
     "test:packaged-chat": "node tests/packaged-chat/smoke.mjs",
@@ -113,5 +113,10 @@
     "@deepseek-ai/dsh-desktop-publisher": "workspace:*",
     "@deepseek-ai/dsh-util-values": "workspace:*",
     "@deepseek-ai/dsh-credentials-local": "workspace:*"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/seefs001/kora.git",
+    "directory": "apps/desktop"
   }
 }

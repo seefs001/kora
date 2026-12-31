@@ -172,7 +172,7 @@ export const Config: z<Partial<Config>, ResolvedConfig> = z.object({
   rateLimitMaxBuckets: z.natural().min(100).max(200_000).default(DEFAULT_RATE_LIMIT_MAX_BUCKETS),
   maxConcurrentPasswordChecks: z.natural().min(1).max(32).default(DEFAULT_MAX_CONCURRENT_PASSWORD_CHECKS),
   maxQueuedPasswordChecks: z.natural().min(0).max(256).default(DEFAULT_MAX_QUEUED_PASSWORD_CHECKS),
-  totpIssuer: z.string().min(1).max(64).default('DeepSeek Harness'),
+  totpIssuer: z.string().min(1).max(64).default('Kora'),
   passkeyRpId: z.string().min(1).max(253),
   passkeyRpName: z.string().min(1).max(64),
   passkeyOrigins: z.array(z.string().min(1)),

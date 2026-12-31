@@ -1,6 +1,6 @@
 {
-  "name": "DeepSeek Harness",
-  "short_name": "DSH",
+  "name": "Kora",
+  "short_name": "Kora",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

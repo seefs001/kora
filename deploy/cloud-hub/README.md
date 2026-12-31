@@ -2,7 +2,7 @@
 
 English | [中文](README.zh.md)
 
-This directory contains a hardened, self-contained Docker Compose stack for running DeepSeek Harness (DSH) as a 24x7 single-owner Cloud Hub behind automatic TLS (Caddy) or a private Tailnet (Tailscale), with continuous SQLite WAL replication (Litestream) and atomic encrypted snapshots (`restic`).
+This directory contains a hardened, self-contained Docker Compose stack for running Kora as a 24x7 single-owner Cloud Hub behind automatic TLS (Caddy) or a private Tailnet (Tailscale), with continuous SQLite WAL replication (Litestream) and atomic encrypted snapshots (`restic`).
 
 ## Trust model and architecture
 

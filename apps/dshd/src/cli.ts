@@ -56,7 +56,7 @@ function containsRawSecretTokenArg(args: readonly string[]): boolean {
 
 function printUsage(): void {
   stdout.write([
-    `dshd ${DSHD_VERSION} - DeepSeek Harness standalone daemon`,
+    `korad / dshd ${DSHD_VERSION} - Kora standalone daemon`,
     '',
     'Usage: dshd <command> [options]',
     '',

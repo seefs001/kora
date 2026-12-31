@@ -1,4 +1,4 @@
-# Self-hosted 24x7 DeepSeek Harness (DSH) Cloud Hub deployment stack.
+# Self-hosted 24x7 Kora Cloud Hub deployment stack.
 # Default profile: dsh-hub + caddy (public HTTPS with automatic TLS).
 # Optional profiles:
 #   --profile tailscale  Add Tailscale sidecar for private Tailnet MagicDNS access

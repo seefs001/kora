@@ -39,7 +39,7 @@ description: "面向 DSH Web 的服务端权威登录、可选 TOTP 二步验证
 | `rateLimitMaxBuckets` | `10000` | IP 与用户名各自保留的最大限流桶数量上限 |
 | `maxConcurrentPasswordChecks` | `4` | 允许同时进行的 `scrypt` 密码派生并发数上限（单次约 32 MiB 堆内存） |
 | `maxQueuedPasswordChecks` | `16` | 密码校验最大等待队列长度，超出立即返回 HTTP 503 `AUTH_BUSY` |
-| `totpIssuer` | `DeepSeek Harness` | `otpauth://` URI 中展示的发行方名称 |
+| `totpIssuer` | `Kora` | `otpauth://` URI 中展示的发行方名称 |
 | `secureCookie` | `auto` | 控制 `Secure` 与 `__Host-dsh-session` 策略（`auto` 跟随 TLS、`always`、`never`） |
 | `logoutCloseTimeoutMs` | `3000` | 撤销会话后等待 Peer 优雅清理的超时毫秒数 |
 

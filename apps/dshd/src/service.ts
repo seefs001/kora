@@ -208,7 +208,7 @@ export function buildServiceDescriptor(options: DaemonServiceOptions): DaemonSer
       unitFilePath,
       spec,
       unitContent: renderSystemdUserUnit(
-        `DeepSeek Harness Daemon (${short12})`,
+        `Kora Daemon (${short12})`,
         execArgs,
         paths.profileDir,
       ),

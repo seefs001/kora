@@ -1,76 +1,42 @@
-# DeepSeek Harness
+# Kora
 
 English | [中文](README.zh.md)
 
-DeepSeek Harness (`dsh`) is an open-source agent harness developed by [DeepSeek AI](https://deepseek.com).
+Kora (`kora` / `dsh`) is an independently maintained, self-hosted multi-engine agent workbench and Cloud Hub built on an **everything-is-a-plugin** [Cordis](https://github.com/cordiverse/cordis) architecture.
 
-It is built on an **everything-is-a-plugin** architecture and powered by [Cordis](https://github.com/cordiverse/cordis), whose design is described in [_A Programming Paradigm for Spatiotemporal Composability_](https://arxiv.org/abs/2608.25512).
+> **Upstream lineage**: Kora was originally forked from [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) at `v0.4.1-alpha.1` under the MIT License. Starting from this cutoff, it is developed independently in [seefs001/kora](https://github.com/seefs001/kora) without syncing future upstream releases.
 
-Documentation: [https://deepseek-harness.github.io/deepseek-harness/](https://deepseek-harness.github.io/deepseek-harness/)
+## Key capabilities
 
-## Developer preview
-
-DeepSeek Harness is in _developer preview_ and iterating rapidly. **THERE WILL BE COMPATIBILITY-BREAKING CHANGES.**
+- **Built-in workbench (`workbench/*`)**: 34 integrated workbench plugins covering ACP multi-engine orchestration, Foldwork artifacts, Chief of Staff, task board, event router, Git/GitHub panels, Herdr terminals, Paseo Hub, live UI, roles, and snippets.
+- **Cloud Hub and remote execution**: standalone remote daemon (`korad` / `dshd`), zero-DB blind E2EE relay (`kora-relay` / `dsh-relay`), Machines UI, and a 24x7 self-hosted deployment stack under [deploy/cloud-hub](deploy/cloud-hub/README.md).
+- **Hardened security defaults**: fail-closed session + TOTP/Passkey authentication (`authentication-session`), zero telemetry/analytics/upload egress, and formal TLA+ runtime verification.
 
 Review the [safety notice](SAFETY.md) before running the project.
 
-## Run
+## Run from source
 
-### Run from `npm`
-
-Install `Node.js`, then run:
+Install `Node.js` and `pnpm`, then run:
 
 ```sh
-npx @deepseek-ai/dsh web
-```
-
-The command starts the Web UI at `http://127.0.0.1:3080` by default and opens it in the default browser for a local launch. An SSH launch only prints the host URL because the SSH client or editor owns the local forwarded address. Pass `--no-open` to run the server without opening a browser. See [Web UI guide](docs/user/guide/index.md).
-
-### Run from source
-
-To run from a repository checkout:
-
-```sh
-git clone https://github.com/deepseek-ai/deepseek-harness.git
-cd deepseek-harness
+git clone https://github.com/seefs001/kora.git
+cd kora
 pnpm install
 pnpm run build
-pnpm dsh web
+pnpm kora web
 ```
 
-`pnpm run build` prepares the repository artifacts. `pnpm dsh web` uses those built artifacts without rebuilding.
-
-## Community and support
-
-- Submit feedback or bug reports through [GitHub Discussions](https://github.com/deepseek-ai/deepseek-harness/discussions).
-- Add the [`dsh-plugin`](https://github.com/topics/dsh-plugin) topic to your plugin repository for discoverability.
-- Join <a href="https://discord.gg/4MrtZUhpxg">DeepSeek Harness Discord community</a>.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+`pnpm run build` prepares repository artifacts. `pnpm kora web` (or its compatibility alias `pnpm dsh web`) starts the Web UI at `http://127.0.0.1:3080` using those built artifacts. Pass `--no-open` to run the server without opening a browser.
 
 ## Development
 
 Start with the [development guide](docs/development.md) and [architecture documentation](docs/architecture.md).
 
-`pnpm run dev:web` builds, serves, and rebuilds client bundles on source edits in one terminal, and `make help` lists the matching Make targets for Web and Desktop; the guide's application commands section owns the full table.
+`pnpm run dev:web` builds, serves, and rebuilds client bundles on source edits in one terminal, and `make help` lists matching Make targets for Web and Desktop.
 
-For agents, follow [AGENTS.md](AGENTS.md).
+For agents, follow [AGENTS.md](AGENTS.md). Security and zero-telemetry invariants are verified with `pnpm run verify-fork`.
 
-## Citation
-
-```bibtex
-@misc{deepseek-harness2026,
-  title={DeepSeek Harness: Everything is a Plugin},
-  author={DeepSeek-AI},
-  year={2026},
-  publisher={GitHub},
-  howpublished={\url{https://github.com/deepseek-ai/deepseek-harness}},
-}
-```
-
-## License
+## License and notices
 
 [MIT](LICENSE)
 
