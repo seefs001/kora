@@ -50,7 +50,6 @@
     "bundle": {
       "patch": [
         "./cordis.patch.yml",
-        "./cua.patch.yml",
         "./presets/ptc.patch.yml",
         "./presets/chat.patch.yml",
         "./presets/standard.patch.yml",
