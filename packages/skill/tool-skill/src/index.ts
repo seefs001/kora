@@ -111,8 +111,24 @@ export function apply(ctx: Context, config: Config = {}): void {
     const switchable = canSwitch === true
     const hostIsOnlyMachine = canSwitch === false
     const host = ctx.workingDirectory.host(agent.session)
-    if (host === undefined) return { cwd: await ctx.workingDirectory.ensure(agent, signal), switchable, signal, scope: agent }
-    return { cwd: host.cwd, host: host.id, hostIsOnlyMachine, switchable, signal, scope: agent }
+    if (host === undefined) {
+      return {
+        cwd: await ctx.workingDirectory.ensure(agent, signal),
+        switchable,
+        signal,
+        scope: agent,
+        sessionId: agent.session.id,
+      }
+    }
+    return {
+      cwd: host.cwd,
+      host: host.id,
+      hostIsOnlyMachine,
+      switchable,
+      signal,
+      scope: agent,
+      sessionId: agent.session.id,
+    }
   }
 
   // On an agent's only machine, a skill qualifies when its resources are in a directory on that host or at a URL,
@@ -213,18 +229,43 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.tools.register(skillTool)
 
   // Only direct user messages can invoke a skill with a leading /name, including skills hidden from
-  // the model. Register before the catalog listener so the returning waterfall appends the requested
-  // instructions after the catalog. Leave unknown tokens untouched.
+  // the model. Session-level sticky skills registered via `ctx.skills.registerPolicy()` also inject
+  // automatically on prompt turns (across Web, CLI, ACP, subagents, and scheduled tasks). Register
+  // before the catalog listener so the returning waterfall appends the requested instructions after
+  // the catalog. Leave unknown tokens untouched.
   ctx.on('agent/pre-step', async (
     { agent, messages, signal },
     next,
   ): Promise<PreStepDecision> => {
     const decision = await next()
     if (decision.kind === 'reject') return decision
-    const names = invokedSkillNames(messages).filter(name => !excludedSkills.has(name))
-    if (names.length === 0) return decision
+    const explicitNames = invokedSkillNames(messages).filter(name => !excludedSkills.has(name))
+    const hasStickyPolicy = typeof ctx.skills.hasPolicies === 'function'
+      ? ctx.skills.hasPolicies(agent)
+      : typeof ctx.skills.resolvePolicy === 'function'
+    const shouldCheckSticky = hasStickyPolicy && messages.some(isStickyTriggerMessage)
+    if (explicitNames.length === 0 && !shouldCheckSticky) return decision
     signal.throwIfAborted()
     const lookup = await lookupFor(agent, signal)
+    const policy = shouldCheckSticky && typeof ctx.skills.resolvePolicy === 'function'
+      ? await ctx.skills.resolvePolicy(lookup)
+      : undefined
+    signal.throwIfAborted()
+    const alreadyInjected = new Set<string>()
+    for (const message of decision.messages) {
+      const src = message.source as { kind?: unknown; name?: unknown } | undefined
+      if (src?.kind === 'skill-invocation' && typeof src.name === 'string') {
+        alreadyInjected.add(src.name)
+      }
+    }
+    const stickyNames = policy === undefined
+      ? []
+      : policy.sticky.filter(name => !excludedSkills.has(name) && !policy.muted.has(name))
+    const names: string[] = []
+    for (const name of [...explicitNames, ...stickyNames]) {
+      if (!alreadyInjected.has(name) && !names.includes(name)) names.push(name)
+    }
+    if (names.length === 0) return decision
     const injections: UserMessage[] = []
     for (const name of names) {
       const skill = await ctx.skills.get(name, lookup)
@@ -509,4 +550,28 @@ function invokedSkillNames(messages: readonly UserMessage[]): string[] {
     }
   }
   return names
+}
+
+/**
+ * Whether a claimed step message represents an incoming prompt turn (human,
+ * CLI, ACP, subagent relay, or scheduled trigger) rather than an internal
+ * retry or passive host context injection.
+ */
+function isStickyTriggerMessage(message: UserMessage): boolean {
+  const source = message.source as { kind?: unknown; form?: unknown } | undefined
+  const kind = source?.kind
+  if (
+    kind === 'retry'
+    || kind === 'skill-catalog'
+    || kind === 'skill-invocation'
+    || kind === 'roles'
+    || kind === 'role-reference'
+  ) {
+    return false
+  }
+  const form = source?.form
+  if (form === 'catalog' || form === 'snapshot' || form === 'notice' || form === 'instructions') {
+    return false
+  }
+  return message.content.length > 0
 }

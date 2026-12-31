@@ -6,6 +6,8 @@
  * @module @deepseek-ai/dsh-dshd/execution-world
  */
 
+import { lstat, readdir, readFile } from 'node:fs/promises'
+import { join, relative, sep } from 'node:path'
 import {
   requiredPermissionForRpcMethod,
   type DaemonPermission,
@@ -45,6 +47,7 @@ import {
   handleFsRm,
   handleFsStat,
   handleFsWriteFile,
+  type DaemonFsVersion,
   type ExpectedFsVersion,
 } from './fs.ts'
 import {
@@ -142,6 +145,8 @@ export interface RpcDispatchEnvelope {
   readonly stepLease?: StepCredentialLease
   /** Optional ephemeral secret value for `stepLease`. */
   readonly stepSecretValue?: string
+  /** Optional streaming callback receiving structured stream events during long-running RPCs. */
+  readonly onStream?: (chunk: unknown) => void
 }
 
 /** Result returned by {@link ExecutionWorldRouter.dispatchRpc}. */
@@ -195,6 +200,343 @@ function optionalPriority(params: Readonly<Record<string, unknown>>): GitLanePri
   const val = params['priority']
   if (val === 'high' || val === 'normal' || val === 'background') return val
   return undefined
+}
+
+function assertNotReadOnly(ctx: ExecutionCallContext, method: string): void {
+  if (ctx.policy !== undefined && ctx.policy.grantTier === 'read_only') {
+    throw new ExecutionWorldError('POLICY_DENIED', `${method} is forbidden under read_only execution grant.`)
+  }
+}
+
+const DEFAULT_FS_SEARCH_MAX_MATCHES = 200
+const MAX_FS_SEARCH_MATCHES = 2_000
+const MAX_FS_SEARCH_FILE_BYTES = 2 * 1024 * 1024
+
+interface FsSearchMatch {
+  readonly path: string
+  readonly line: number
+  readonly column: number
+  readonly text: string
+}
+
+interface FsSearchResult {
+  readonly rootPath: string
+  readonly matches: readonly FsSearchMatch[]
+  readonly truncated: boolean
+}
+
+function compileGlobMatcher(globPattern: string): RegExp {
+  const normalized = globPattern.replaceAll('\\', '/').trim()
+  const hasSlash = normalized.includes('/')
+  let regexSrc = '^'
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized.charAt(i)
+    if (ch === '*') {
+      if (normalized[i + 1] === '*') {
+        if (normalized[i + 2] === '/') {
+          regexSrc += '(?:.*/)?'
+          i += 2
+        } else {
+          regexSrc += '.*'
+          i += 1
+        }
+      } else {
+        regexSrc += '[^/]*'
+      }
+    } else if (ch === '?') {
+      regexSrc += '[^/]'
+    } else if ('^$.|+()[]{}\\'.includes(ch)) {
+      regexSrc += `\\${ch}`
+    } else {
+      regexSrc += ch
+    }
+  }
+  regexSrc += '$'
+  return new RegExp(hasSlash ? regexSrc : `(?:^|/)${regexSrc.slice(1)}`, 'u')
+}
+
+async function handleFsSearch(
+  params: {
+    readonly rootPath: string
+    readonly pattern: string
+    readonly glob?: string
+    readonly maxMatches?: number
+  },
+  ctx: ExecutionCallContext,
+): Promise<FsSearchResult> {
+  if (params.pattern.length === 0) {
+    throw new ExecutionWorldError('POLICY_DENIED', 'fs.search pattern must not be empty.')
+  }
+  let matcher: RegExp
+  try {
+    matcher = new RegExp(params.pattern, 'u')
+  } catch (error: unknown) {
+    throw new ExecutionWorldError(
+      'POLICY_DENIED',
+      `Invalid fs.search regex pattern: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+
+  const rootAccess = await assertPathAccess(params.rootPath, 'read', {
+    policy: ctx.policy,
+    profileDir: ctx.profileDir,
+    fallbackRoot: ctx.fallbackRoot,
+  })
+  const globMatcher = params.glob !== undefined && params.glob.trim().length > 0
+    ? compileGlobMatcher(params.glob)
+    : undefined
+  const maxMatches = Math.min(
+    MAX_FS_SEARCH_MATCHES,
+    Math.max(1, Math.floor(params.maxMatches ?? DEFAULT_FS_SEARCH_MAX_MATCHES)),
+  )
+
+  const matches: FsSearchMatch[] = []
+
+  const scanFile = async (filePath: string): Promise<void> => {
+    if (matches.length >= maxMatches) return
+    const relPosix = relative(rootAccess.realPath, filePath).split(sep).join('/')
+    if (globMatcher !== undefined && !globMatcher.test(relPosix || filePath)) {
+      return
+    }
+    let fileBuf: Buffer
+    try {
+      const info = await lstat(filePath)
+      if (!info.isFile() || info.size > MAX_FS_SEARCH_FILE_BYTES) return
+      fileBuf = await readFile(filePath)
+    } catch (_error) {
+      // Skip unreadable or vanished entries during recursive search.
+      return
+    }
+    if (fileBuf.includes(0)) return
+    const lines = fileBuf.toString('utf8').split(/\r?\n/u)
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const lineText = lines[idx]
+      if (lineText === undefined) continue
+      const found = matcher.exec(lineText)
+      if (found !== null) {
+        matches.push({
+          path: filePath,
+          line: idx + 1,
+          column: found.index + 1,
+          text: lineText,
+        })
+        if (matches.length >= maxMatches) {
+          return
+        }
+      }
+    }
+  }
+
+  const walk = async (dirPath: string): Promise<void> => {
+    if (matches.length >= maxMatches) return
+    let entries
+    try {
+      entries = await readdir(dirPath, { withFileTypes: true })
+    } catch (_error) {
+      // Skip directories that cannot be enumerated.
+      return
+    }
+    entries.sort((left, right) => left.name.localeCompare(right.name))
+    for (const entry of entries) {
+      if (matches.length >= maxMatches) return
+      if (entry.isSymbolicLink()) continue
+      const childPath = join(dirPath, entry.name)
+      try {
+        await assertPathAccess(childPath, 'read', {
+          policy: ctx.policy,
+          profileDir: ctx.profileDir,
+          fallbackRoot: ctx.fallbackRoot,
+        })
+      } catch (_denied) {
+        // Respect policy exclusions and protected daemon subpaths while searching.
+        continue
+      }
+      if (entry.isDirectory()) {
+        await walk(childPath)
+      } else if (entry.isFile()) {
+        await scanFile(childPath)
+      }
+    }
+  }
+
+  const rootStat = await lstat(rootAccess.realPath)
+  if (rootStat.isFile()) {
+    await scanFile(rootAccess.realPath)
+  } else if (rootStat.isDirectory()) {
+    await walk(rootAccess.realPath)
+  }
+
+  return {
+    rootPath: rootAccess.realPath,
+    matches,
+    truncated: matches.length >= maxMatches,
+  }
+}
+
+interface UnifiedDiffHunk {
+  readonly oldStart: number
+  readonly lines: readonly string[]
+}
+
+function parseUnifiedDiffHunks(unifiedDiff: string): readonly UnifiedDiffHunk[] {
+  const rawLines = unifiedDiff.replaceAll('\r\n', '\n').split('\n')
+  const hunks: UnifiedDiffHunk[] = []
+  let currentOldStart: number | undefined
+  let currentLines: string[] = []
+
+  const flush = (): void => {
+    if (currentOldStart !== undefined) {
+      hunks.push({ oldStart: currentOldStart, lines: currentLines })
+      currentOldStart = undefined
+      currentLines = []
+    }
+  }
+
+  for (const rawLine of rawLines) {
+    const headerMatch = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/u.exec(rawLine)
+    if (headerMatch !== null && headerMatch[1] !== undefined) {
+      flush()
+      currentOldStart = Number.parseInt(headerMatch[1], 10)
+      continue
+    }
+    if (currentOldStart === undefined) continue
+    if (rawLine.startsWith(' ') || rawLine.startsWith('-') || rawLine.startsWith('+')) {
+      currentLines.push(rawLine)
+    } else if (rawLine.startsWith('\\ No newline at end of file')) {
+      continue
+    }
+  }
+  flush()
+  return hunks
+}
+
+function applyUnifiedDiffText(originalContent: string, unifiedDiff: string): {
+  readonly content: string
+  readonly hunksApplied: number
+} {
+  const hunks = parseUnifiedDiffHunks(unifiedDiff)
+  if (hunks.length === 0) {
+    throw new ExecutionWorldError('VERSION_CONFLICT', 'Unified diff contains no valid @@ hunks.')
+  }
+
+  const hadTrailingNewline = originalContent.endsWith('\n')
+  let originalLines: string[]
+  if (originalContent.length === 0) {
+    originalLines = []
+  } else if (hadTrailingNewline) {
+    originalLines = originalContent.slice(0, -1).split('\n')
+  } else {
+    originalLines = originalContent.split('\n')
+  }
+
+  const outputLines: string[] = []
+  let cursor = 0
+
+  for (const hunk of hunks) {
+    const targetStartIdx = hunk.oldStart === 0 ? 0 : Math.max(0, hunk.oldStart - 1)
+    if (targetStartIdx < cursor || targetStartIdx > originalLines.length) {
+      throw new ExecutionWorldError(
+        'VERSION_CONFLICT',
+        `Patch hunk at line ${String(hunk.oldStart)} is out of bounds for file.`,
+      )
+    }
+    while (cursor < targetStartIdx) {
+      const existingLine = originalLines[cursor]
+      if (existingLine !== undefined) outputLines.push(existingLine)
+      cursor += 1
+    }
+    for (const diffLine of hunk.lines) {
+      const prefix = diffLine[0]
+      const body = diffLine.slice(1)
+      if (prefix === ' ') {
+        if (cursor >= originalLines.length || originalLines[cursor] !== body) {
+          throw new ExecutionWorldError(
+            'VERSION_CONFLICT',
+            `Patch context mismatch at line ${String(cursor + 1)}.`,
+          )
+        }
+        outputLines.push(body)
+        cursor += 1
+      } else if (prefix === '-') {
+        if (cursor >= originalLines.length || originalLines[cursor] !== body) {
+          throw new ExecutionWorldError(
+            'VERSION_CONFLICT',
+            `Patch deletion mismatch at line ${String(cursor + 1)}.`,
+          )
+        }
+        cursor += 1
+      } else if (prefix === '+') {
+        outputLines.push(body)
+      }
+    }
+  }
+
+  while (cursor < originalLines.length) {
+    const remainingLine = originalLines[cursor]
+    if (remainingLine !== undefined) outputLines.push(remainingLine)
+    cursor += 1
+  }
+
+  const joined = outputLines.join('\n')
+  const content = outputLines.length > 0 && (hadTrailingNewline || unifiedDiff.endsWith('\n'))
+    ? `${joined}\n`
+    : joined
+  return { content, hunksApplied: hunks.length }
+}
+
+async function handleFsPatch(
+  params: {
+    readonly path: string
+    readonly unifiedDiff: string
+    readonly expectedVersion?: ExpectedFsVersion
+  },
+  ctx: ExecutionCallContext,
+): Promise<{
+  readonly path: string
+  readonly version: DaemonFsVersion
+  readonly bytesWritten: number
+  readonly hunksApplied: number
+}> {
+  assertNotReadOnly(ctx, 'fs.patch')
+  await assertPathAccess(params.path, 'write', {
+    policy: ctx.policy,
+    profileDir: ctx.profileDir,
+    fallbackRoot: ctx.fallbackRoot,
+  })
+  const current = await handleFsReadFile({ path: params.path, encoding: 'utf8' }, ctx)
+  const expected = params.expectedVersion
+  if (expected !== undefined) {
+    const expectedHash = expected.sha256Hex ?? expected.sha256
+    if (expectedHash !== undefined && expectedHash !== current.version.sha256Hex) {
+      throw new ExecutionWorldError(
+        'VERSION_CONFLICT',
+        `fs.patch version conflict on "${current.path}": expected sha256 ${expectedHash}, found ${current.version.sha256Hex}.`,
+      )
+    }
+    const expectedSize = expected.sizeBytes ?? expected.size
+    if (expectedSize !== undefined && expectedSize !== current.version.sizeBytes) {
+      throw new ExecutionWorldError(
+        'VERSION_CONFLICT',
+        `fs.patch size conflict on "${current.path}": expected ${String(expectedSize)}, found ${String(current.version.sizeBytes)}.`,
+      )
+    }
+  }
+  const applied = applyUnifiedDiffText(current.content, params.unifiedDiff)
+  const written = await handleFsWriteFile(
+    {
+      path: params.path,
+      content: applied.content,
+      encoding: 'utf8',
+      expectedVersion: expected ?? current.version,
+    },
+    ctx,
+  )
+  return {
+    path: written.path,
+    version: written.version,
+    bytesWritten: written.bytesWritten,
+    hunksApplied: applied.hunksApplied,
+  }
 }
 
 /**
@@ -262,6 +604,23 @@ export class ExecutionWorldRouter {
     return this.#acpRunner
   }
 
+  /** Configured fallback workspace root for this daemon host, if any. */
+  get defaultWorkspaceRoot(): string | undefined {
+    return this.#policyCtx.defaultWorkspaceRoot
+  }
+
+  /**
+   * Wire or clear the Cloud Hub Reverse MCP bridge handler on the managed {@link AcpRunnerManager}.
+   * @param handler - Authenticated reverse-RPC forwarder or `undefined` to clear.
+   * @param options - Pass `onlyIfUnset: true` to preserve an explicit constructor callback.
+   */
+  setReverseMcpHandler(
+    handler: ReverseMcpHubHandler | undefined,
+    options?: { readonly onlyIfUnset?: boolean },
+  ): void {
+    this.#acpRunner.setReverseMcpHandler(handler, options)
+  }
+
   /** Number of currently executing RPCs (used by graceful shutdown and `when-idle` drain). */
   get inFlightCount(): number {
     return this.#inFlightRpcs
@@ -310,7 +669,7 @@ export class ExecutionWorldRouter {
         ...(req.stepLease !== undefined ? { stepLease: req.stepLease } : {}),
         ...(req.stepSecretValue !== undefined ? { stepSecretValue: req.stepSecretValue } : {}),
       }
-      const result = await this.#dispatchVerified(req.method, req.params, callCtx)
+      const result = await this.#dispatchVerified(req.method, req.params, callCtx, req.onStream)
       return { ok: true, result }
     } catch (error: unknown) {
       return { ok: false, error: toWireRpcError(error) }
@@ -374,6 +733,7 @@ export class ExecutionWorldRouter {
     method: string,
     params: Readonly<Record<string, unknown>>,
     ctx: ExecutionCallContext,
+    onStream?: (chunk: unknown) => void,
   ): Promise<unknown> {
     switch (method) {
       // 1. Filesystem
@@ -450,6 +810,31 @@ export class ExecutionWorldRouter {
           { from: requireString(params, 'from'), to: requireString(params, 'to') },
           ctx,
         )
+      case 'fs.search': {
+        const rootPath = optionalString(params, 'rootPath') ?? requireString(params, 'path')
+        const glob = optionalString(params, 'glob')
+        const maxMatches = optionalNumber(params, 'maxMatches')
+        return handleFsSearch(
+          {
+            rootPath,
+            pattern: requireString(params, 'pattern'),
+            ...(glob !== undefined ? { glob } : {}),
+            ...(maxMatches !== undefined ? { maxMatches } : {}),
+          },
+          ctx,
+        )
+      }
+      case 'fs.patch': {
+        const expectedVersion = params['expectedVersion'] as ExpectedFsVersion | undefined
+        return handleFsPatch(
+          {
+            path: requireString(params, 'path'),
+            unifiedDiff: requireString(params, 'unifiedDiff'),
+            ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          },
+          ctx,
+        )
+      }
 
       // 2. Subprocess & OS Sandbox
       case 'subprocess.exec':
@@ -681,24 +1066,61 @@ export class ExecutionWorldRouter {
         return this.#requirePtyClient().ping()
       case 'pty.list':
         return { sessions: await this.#requirePtyClient().list() }
-      case 'pty.write':
-        return this.#requirePtyClient().write(
-          requireString(params, 'ptyId'),
-          requireString(params, 'data'),
-        )
+      case 'pty.attach': {
+        const ptyId = requireString(params, 'ptyId')
+        const snap = await this.#requirePtyClient().snapshot(ptyId)
+        return {
+          ptyId,
+          session: snap.session,
+          protocolVersion: 10,
+          attached: true,
+          scrollbackBytes: snap.session.scrollbackBytes,
+        }
+      }
+      case 'pty.detach': {
+        const ptyId = requireString(params, 'ptyId')
+        await this.#requirePtyClient().detach(ptyId)
+        return { detached: true, ptyId }
+      }
+      case 'pty.credit': {
+        const ptyId = requireString(params, 'ptyId')
+        const rawBytes = optionalNumber(params, 'bytes')
+        if (rawBytes === undefined || rawBytes <= 0) {
+          throw new ExecutionWorldError('POLICY_DENIED', 'pty.credit requires a positive numeric "bytes" parameter.')
+        }
+        return { accepted: true, ptyId, bytes: Math.floor(rawBytes) }
+      }
+      case 'pty.write': {
+        assertNotReadOnly(ctx, 'pty.write')
+        const ptyId = requireString(params, 'ptyId')
+        const data = requireString(params, 'data')
+        const payload = params['encoding'] === 'base64' ? Buffer.from(data, 'base64') : data
+        return this.#requirePtyClient().write(ptyId, payload)
+      }
       case 'pty.resize':
+        assertNotReadOnly(ctx, 'pty.resize')
         return this.#requirePtyClient().resize(
           requireString(params, 'ptyId'),
           optionalNumber(params, 'cols') ?? 80,
           optionalNumber(params, 'rows') ?? 24,
         )
       case 'pty.kill': {
+        assertNotReadOnly(ctx, 'pty.kill')
         const sig = params['signal']
         const signal = sig === 'SIGHUP' || sig === 'SIGKILL' || sig === 'SIGTERM' ? sig : 'SIGTERM'
         return this.#requirePtyClient().kill(requireString(params, 'ptyId'), signal)
       }
-      case 'pty.snapshot':
-        return this.#requirePtyClient().snapshot(requireString(params, 'ptyId'))
+      case 'pty.snapshot': {
+        const ptyId = requireString(params, 'ptyId')
+        const snap = await this.#requirePtyClient().snapshot(ptyId)
+        const maxLines = optionalNumber(params, 'lines')
+        if (maxLines !== undefined && maxLines > 0 && snap.scrollback.length > 0) {
+          const allLines = snap.scrollback.split('\n')
+          const tail = allLines.slice(-Math.floor(maxLines)).join('\n')
+          return { session: snap.session, scrollback: tail }
+        }
+        return snap
+      }
 
       // 6. Jobs
       case 'jobs.spawn':
@@ -731,6 +1153,7 @@ export class ExecutionWorldRouter {
         })
       }
       case 'jobs.kill': {
+        assertNotReadOnly(ctx, 'jobs.kill')
         const sig = params['signal']
         const signal = sig === 'SIGKILL' || sig === 'SIGINT' || sig === 'SIGTERM' ? sig : 'SIGTERM'
         return this.#jobManager.killJob({ jobId: requireString(params, 'jobId'), signal })
@@ -738,6 +1161,7 @@ export class ExecutionWorldRouter {
 
       // 7. Spill
       case 'spill.write': {
+        assertNotReadOnly(ctx, 'spill.write')
         const encoding = params['encoding'] === 'base64' ? 'base64' : 'utf8'
         const ttlMs = optionalNumber(params, 'ttlMs')
         return this.#spillStore.write({
@@ -762,6 +1186,7 @@ export class ExecutionWorldRouter {
         return this.#spillStore.stat(requireString(params, 'spillId'))
       case 'spill.delete':
       case 'spill.release':
+        assertNotReadOnly(ctx, method)
         return this.#spillStore.delete(requireString(params, 'spillId'))
 
       // 8. PTC local batch
@@ -804,6 +1229,7 @@ export class ExecutionWorldRouter {
         })
       }
       case 'lsp.notify': {
+        assertNotReadOnly(ctx, 'lsp.notify')
         const payloadJson = optionalString(params, 'payloadJson')
         return this.#lspManager.notify({
           serverId: requireString(params, 'serverId'),
@@ -813,6 +1239,7 @@ export class ExecutionWorldRouter {
         })
       }
       case 'lsp.stop':
+        assertNotReadOnly(ctx, 'lsp.stop')
         return this.#lspManager.stop(requireString(params, 'serverId'))
 
       // 10. Runner profile ACP execution (`acp.*`) + Reverse MCP Proxy
@@ -821,6 +1248,26 @@ export class ExecutionWorldRouter {
       case 'acp.probe':
       case 'acp.probeEngines':
         return this.#acpRunner.probe(optionalString(params, 'engineId'))
+      case 'acp.ensureReverseMcp': {
+        const sessionId = optionalString(params, 'sessionId')
+          ?? optionalString(params, 'dshSessionId')
+          ?? ctx.policy?.sessionId
+        if (sessionId === undefined || sessionId.trim().length === 0) {
+          throw new ExecutionWorldError('POLICY_DENIED', 'acp.ensureReverseMcp requires a sessionId.')
+        }
+        const leaseEpoch = optionalNumber(params, 'leaseEpoch')
+        const reverseMcpTools = optionalStringArray(params, 'reverseMcpTools')
+        const expiresAtMs = optionalNumber(params, 'expiresAtMs')
+        return this.#acpRunner.ensureReverseMcp(
+          {
+            sessionId,
+            ...(leaseEpoch !== undefined ? { leaseEpoch } : {}),
+            ...(reverseMcpTools !== undefined ? { reverseMcpTools } : {}),
+            ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+          },
+          ctx,
+        )
+      }
       case 'acp.spawn': {
         const agentInstanceId = optionalString(params, 'agentInstanceId')
         const sessionId = optionalString(params, 'sessionId')
@@ -861,6 +1308,7 @@ export class ExecutionWorldRouter {
         const execCommand = optionalString(params, 'execCommand')
         const execArgs = optionalStringArray(params, 'execArgs')
         const timeoutMs = optionalNumber(params, 'timeoutMs')
+        const maxOutputBytes = optionalNumber(params, 'maxOutputBytes')
         const rawMcp = params['reverseMcpCall']
         let reverseMcpCall: { readonly method: string; readonly params?: unknown } | undefined
         if (typeof rawMcp === 'object' && rawMcp !== null && !Array.isArray(rawMcp)) {
@@ -881,15 +1329,69 @@ export class ExecutionWorldRouter {
             ...(execArgs !== undefined ? { execArgs } : {}),
             ...(reverseMcpCall !== undefined ? { reverseMcpCall } : {}),
             ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+            ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
+            ...(onStream !== undefined ? { onEvent: onStream } : {}),
           },
           ctx,
         )
       }
+      case 'acp.respond': {
+        assertNotReadOnly(ctx, 'acp.respond')
+        const rawWireId = params['wireId']
+        const wireId = typeof rawWireId === 'string' || typeof rawWireId === 'number' ? rawWireId : ''
+        if (wireId === '') {
+          throw new ExecutionWorldError('POLICY_DENIED', 'acp.respond requires a string or numeric "wireId".')
+        }
+        return this.#acpRunner.respond({
+          agentInstanceId: requireString(params, 'agentInstanceId'),
+          wireId,
+          ...(params['result'] !== undefined ? { result: params['result'] } : {}),
+          ...(params['error'] !== undefined ? { error: params['error'] } : {}),
+        })
+      }
+      case 'acp.rpc': {
+        const subMethod = requireString(params, 'method')
+        const rawSubParams = params['params']
+        const subParams = typeof rawSubParams === 'object' && rawSubParams !== null && !Array.isArray(rawSubParams)
+          ? rawSubParams as Readonly<Record<string, unknown>>
+          : undefined
+        return this.#acpRunner.rpc(
+          {
+            agentInstanceId: requireString(params, 'agentInstanceId'),
+            method: subMethod,
+            ...(subParams !== undefined ? { params: subParams } : {}),
+          },
+          ctx,
+        )
+      }
+      case 'acp.listSessions': {
+        const agentInstanceId = optionalString(params, 'agentInstanceId')
+        const cwd = optionalString(params, 'cwd')
+        return this.#acpRunner.listSessions({
+          ...(agentInstanceId !== undefined ? { agentInstanceId } : {}),
+          ...(cwd !== undefined ? { cwd } : {}),
+        })
+      }
+      case 'acp.notify': {
+        assertNotReadOnly(ctx, 'acp.notify')
+        const subMethod = requireString(params, 'method')
+        const rawSubParams = params['params']
+        const subParams = typeof rawSubParams === 'object' && rawSubParams !== null && !Array.isArray(rawSubParams)
+          ? rawSubParams as Readonly<Record<string, unknown>>
+          : undefined
+        return this.#acpRunner.notify({
+          agentInstanceId: requireString(params, 'agentInstanceId'),
+          method: subMethod,
+          ...(subParams !== undefined ? { params: subParams } : {}),
+        })
+      }
       case 'acp.cancel':
       case 'acp.interrupt':
+        assertNotReadOnly(ctx, method)
         return this.#acpRunner.cancel(requireString(params, 'agentInstanceId'))
       case 'acp.dispose':
       case 'acp.close':
+        assertNotReadOnly(ctx, method)
         return this.#acpRunner.dispose(requireString(params, 'agentInstanceId'))
       case 'acp.status':
         return this.#acpRunner.status(optionalString(params, 'agentInstanceId'))

@@ -20,15 +20,19 @@ export interface McpManagedServerEntry {
   /** Optional OAuth configuration; each entry owns a distinct stable credential key, and the MCP client host resolves the rest. */
   oauth?: McpOAuthConfigInput
   /** Which transport the instance uses. */
-  transport: 'stdio' | 'streamable-http'
-  /** stdio: executable used to start the server; `''` while unset. */
+  transport: 'stdio' | 'streamable-http' | 'daemon'
+  /** stdio / daemon: executable used to start the server; `''` while unset. */
   command: string
-  /** stdio: arguments passed without shell interpolation. */
+  /** stdio / daemon: arguments passed without shell interpolation. */
   args: string[]
-  /** stdio: extra child environment; values may use `${credential:…}` templates. */
+  /** stdio / daemon: extra child environment; values may use `${credential:…}` templates. */
   env: Record<string, string>
-  /** stdio: working directory for the child process. */
+  /** stdio / daemon: working directory for the child process. */
   cwd: string
+  /** daemon: optional explicit target machine ID. */
+  machineId?: string
+  /** daemon: optional required machine tags when machineId is omitted. */
+  machineTags?: string[]
   /** streamable-http: MCP endpoint URL; `''` while unset. */
   url: string
   /** streamable-http: extra request headers; values may use templates. */
@@ -61,11 +65,13 @@ export type McpServerRegistration = Omit<EntryInput, 'enabled'>
  */
 export const ServerEntrySchema = z.object({
   oauth: z.any(),
-  transport: z.union(['stdio', 'streamable-http']).required(),
+  transport: z.union(['stdio', 'streamable-http', 'daemon']).required(),
   command: z.string().default(''),
   args: z.array(String).default([]),
   env: z.dict(String).default({}),
   cwd: z.string().default(''),
+  machineId: z.string(),
+  machineTags: z.union([z.const(undefined), z.array(String)]),
   url: z.string().default(''),
   headers: z.dict(String).default({}),
   enabled: z.boolean().default(true),

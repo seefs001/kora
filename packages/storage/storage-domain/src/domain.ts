@@ -124,6 +124,20 @@ export interface KvTable<K extends string, V> {
 export type DomainGlobalHandleOf<S extends DomainSpec> =
   S extends { readonly global: DomainGlobalSpec<infer G> } ? DomainGlobal<G> : never
 
+/** Read-only structural metadata for an open domain. */
+export interface DomainMetadata {
+  /** Domain name from the spec. */
+  readonly name: string
+  /** Current domain schema version. */
+  readonly version: number
+  /** Older schema versions accepted by the current record schemas. */
+  readonly compatibleVersions: readonly number[]
+  /** Whether the domain declares a global singleton slot. */
+  readonly hasGlobal: boolean
+  /** Declared table names in lexical order. */
+  readonly tables: readonly string[]
+}
+
 /** One open domain, typed by its spec. */
 export interface Domain<S extends DomainSpec> {
   /** Domain name from the spec. */
@@ -137,6 +151,8 @@ export interface Domain<S extends DomainSpec> {
    * @returns the typed table handle.
    */
   table<N extends keyof S['tables'] & string>(name: N): KvTable<TableKeyOf<S, N>, TableValueOf<S, N>>
+  /** Read-only structural metadata snapshot for this domain. */
+  metadata(): DomainMetadata
 
   /**
    * Close this domain: reject new writes immediately, drain already-queued
@@ -179,6 +195,8 @@ export class DomainImpl {
   /** Domain name from the spec. */
   readonly name: string
 
+  private readonly version: number
+  private readonly compatibleVersions: readonly number[]
   private readonly tables = new Map<string, KvTableImpl<string, unknown>>()
   private globalValue: unknown
   private readonly globalHandle?: DomainGlobal<unknown>
@@ -216,6 +234,8 @@ export class DomainImpl {
     boundedTables?: ReadonlyMap<string, BoundedTableConfig>,
   ) {
     this.name = spec.name
+    this.version = spec.version
+    this.compatibleVersions = [...(spec.compatibleVersions ?? [])]
     const host: TableHost = {
       domainName: spec.name,
       unit,
@@ -262,6 +282,20 @@ export class DomainImpl {
       throw new Error(`domain '${this.name}' declares no table '${name}'`)
     }
     return table
+  }
+
+  /**
+   * Read-only structural metadata snapshot for this open domain.
+   * @returns immutable copy of name, version, compatible versions, global presence, and sorted table names.
+   */
+  metadata(): DomainMetadata {
+    return {
+      name: this.name,
+      version: this.version,
+      compatibleVersions: [...this.compatibleVersions],
+      hasGlobal: this.globalHandle !== undefined,
+      tables: [...this.tables.keys()].toSorted(),
+    }
   }
 
   /**

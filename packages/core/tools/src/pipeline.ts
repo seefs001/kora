@@ -13,7 +13,36 @@ import { APPROVAL_CANCELLED, APPROVAL_ERROR_NAME, APPROVAL_REJECTED, APPROVAL_UN
 import { validateJsonSchemaValue } from './json-schema.ts'
 import type { ToolsService } from './index.ts'
 import type { ToolStep } from './step.ts'
-import type { ToolDefinition, ToolHostTarget, ToolExecutionInput, ToolExecutionMode, ToolExecution, ToolRunContext, ToolExecutionResult, ToolExecutionSuccess, ToolErrorInfo, ToolExecutionToken, PreToolDecision, PostToolDecision } from './contracts.ts'
+import type { ToolDefinition, ToolHostTarget, ToolExecutionInput, ToolExecutionMode, ToolExecution, ToolRunContext, ToolExecutionResult, ToolExecutionSuccess, ToolErrorInfo, ToolExecutionToken, ToolSandboxEscalationSubject, PreToolDecision, PostToolDecision } from './contracts.ts'
+
+type SandboxModeLike = 'read-only' | 'workspace-write' | 'danger-full-access'
+
+interface SandboxPolicyServiceLike {
+  resolve(request?: { session?: unknown; mode?: SandboxModeLike; parent?: symbol }): { readonly mode: SandboxModeLike }
+  registerExecutionMode?(token: symbol, mode: SandboxModeLike): () => void
+}
+
+const WIDER_SANDBOX_MODES: Readonly<Record<string, readonly SandboxModeLike[]>> = {
+  'read-only': ['workspace-write', 'danger-full-access'],
+  'workspace-write': ['danger-full-access'],
+}
+
+class PipelineSandboxEscalationError extends HarnessError {
+  constructor(message: string, code: string) {
+    super(message, code)
+    this.name = 'SandboxEscalationError'
+  }
+}
+
+function sandboxDenialMessage(mode: SandboxModeLike, subject: ToolSandboxEscalationSubject): string {
+  return `[sandbox: file access denied under ${mode} mode]\n[sandbox: escalation available — retry this exact ${subject} once with sandbox_permissions (the narrowest wider mode that suffices) + justification; the approval prompt asks the user]`
+}
+
+function isSandboxDeniedError(error: unknown): error is Error & { code: string } {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return false
+  const code = (error as { code?: unknown }).code
+  return code === 'FS_SANDBOX_DENIED' || code === 'SANDBOX_DENIED'
+}
 
 /** Registry-owned lookup and refusals for the calls one pipeline runs. */
 export interface ToolExecutionSource {
@@ -383,8 +412,17 @@ export class ToolExecutionPipeline {
       return toolAbortedBeforeDispatchResult()
     }
     exec.signal = signal
+    let releaseEscalation: (() => void) | undefined
+    let activeSandboxMode: SandboxModeLike | undefined
+    let escalationSubject: ToolSandboxEscalationSubject | undefined
     try {
       const tool = this.capturedDefinition(exec)
+      escalationSubject = tool.sandboxEscalation
+      if (escalationSubject !== undefined) {
+        const escalation = await this.resolveSandboxEscalation(exec, escalationSubject, signal)
+        activeSandboxMode = escalation.effectiveMode
+        releaseEscalation = escalation.release
+      }
       state.bodyInvoked = true
       const middlewares = this.tools.getMiddlewares(exec)
       let returned: unknown
@@ -418,12 +456,140 @@ export class ToolExecutionPipeline {
         ? toolAbortedResult(result)
         : result
     } catch (error: unknown) {
+      if (escalationSubject !== undefined
+        && activeSandboxMode !== undefined
+        && activeSandboxMode !== 'danger-full-access'
+        && isSandboxDeniedError(error)
+        && !errorMessage(error).includes('[sandbox: file access denied under ')) {
+        const enriched = new HarnessError(sandboxDenialMessage(activeSandboxMode, escalationSubject), error.code, { cause: error })
+        enriched.name = error.name
+        return toolErrorResult(enriched)
+      }
       return isAborted(signal) && isUnclassifiedCancellation(error, signal)
         ? cancellationErrorResult(error, true)
         : toolErrorResult(error)
     } finally {
+      releaseEscalation?.()
       fused.dispose()
       exec.signal = wrapperSignal
+    }
+  }
+
+  /**
+   * Resolve optional declarative sandbox escalation for a tool opting in via
+   * `ToolDefinition.sandboxEscalation`, validating `sandbox_permissions`/`justification`,
+   * prompting through `ctx.approval` for strictly wider modes, and registering any grant
+   * on `exec.token` in `ctx.sandboxPolicy` for the duration of dispatch.
+   */
+  private async resolveSandboxEscalation(
+    exec: ToolRunContext,
+    subject: ToolSandboxEscalationSubject,
+    signal: AbortSignal,
+  ): Promise<{ readonly effectiveMode: SandboxModeLike | undefined; readonly release: (() => void) | undefined }> {
+    const sandboxPolicy = (this.ctx as unknown as { get(key: string): unknown }).get('sandboxPolicy') as SandboxPolicyServiceLike | undefined
+    const standingPolicy = typeof sandboxPolicy?.resolve === 'function'
+      ? sandboxPolicy.resolve({
+        ...(exec.agent !== undefined ? { session: exec.agent.session } : {}),
+        ...(exec.parent !== undefined ? { parent: exec.parent.token } : {}),
+      })
+      : undefined
+    const args = typeof exec.arguments === 'object' && exec.arguments !== null && !Array.isArray(exec.arguments)
+      ? exec.arguments as Record<string, unknown>
+      : undefined
+    const rawModeValue = args?.sandbox_permissions
+    const rawJustificationValue = args?.justification
+    if (rawModeValue !== undefined && typeof rawModeValue !== 'string') {
+      throw new PipelineSandboxEscalationError('invalid escalation: sandbox_permissions must be a string', 'SANDBOX_ESCALATION_INVALID_ARGUMENT')
+    }
+    if (rawJustificationValue !== undefined && typeof rawJustificationValue !== 'string') {
+      throw new PipelineSandboxEscalationError('invalid escalation: justification must be a string', 'SANDBOX_ESCALATION_INVALID_ARGUMENT')
+    }
+    const requestedMode = rawModeValue
+    const rawJustification = rawJustificationValue
+    if (requestedMode === undefined && (rawJustification === undefined || rawJustification.trim() === '')) {
+      return { effectiveMode: standingPolicy?.mode, release: undefined }
+    }
+    if (standingPolicy === undefined) {
+      throw new PipelineSandboxEscalationError(
+        'sandbox_permissions and justification are not available in this composition (no sandbox policy to escalate)',
+        'SANDBOX_ESCALATION_INVALID_ARGUMENT',
+      )
+    }
+    if (requestedMode !== undefined && requestedMode === standingPolicy.mode) {
+      return { effectiveMode: standingPolicy.mode, release: undefined }
+    }
+    const justification = requestedMode === undefined && rawJustification?.trim() === ''
+      ? undefined
+      : rawJustification
+    if (requestedMode !== undefined && justification === undefined) {
+      throw new PipelineSandboxEscalationError('invalid escalation: sandbox_permissions requires a justification', 'SANDBOX_ESCALATION_INVALID_ARGUMENT')
+    }
+    if (justification !== undefined && requestedMode === undefined) {
+      throw new PipelineSandboxEscalationError('invalid escalation: justification is only valid together with sandbox_permissions', 'SANDBOX_ESCALATION_INVALID_ARGUMENT')
+    }
+    if (justification !== undefined && justification.trim().length === 0) {
+      throw new PipelineSandboxEscalationError('invalid justification: expected a non-empty sentence', 'SANDBOX_ESCALATION_INVALID_ARGUMENT')
+    }
+    if (requestedMode === undefined || justification === undefined) {
+      return { effectiveMode: standingPolicy.mode, release: undefined }
+    }
+    const effectiveMode = standingPolicy.mode
+    if (requestedMode === effectiveMode || (WIDER_SANDBOX_MODES[requestedMode] ?? []).includes(effectiveMode)) {
+      return { effectiveMode, release: undefined }
+    }
+    if (!(WIDER_SANDBOX_MODES[effectiveMode] ?? []).includes(requestedMode as SandboxModeLike)) {
+      throw new PipelineSandboxEscalationError(
+        `unsupported sandbox escalation from "${effectiveMode}" to "${requestedMode}"`,
+        'SANDBOX_ESCALATION_INVALID_ARGUMENT',
+      )
+    }
+    const approver = this.ctx.get('approval')
+    if (approver === undefined) {
+      throw new PipelineSandboxEscalationError(
+        `sandbox escalation to "${requestedMode}" requires approval, but no approval service is composed`,
+        'SANDBOX_ESCALATION_UNAVAILABLE',
+      )
+    }
+    if (exec.agent === undefined) {
+      throw new PipelineSandboxEscalationError(
+        `sandbox escalation to "${requestedMode}" requires approval, but the call has no agent to route it through`,
+        'SANDBOX_ESCALATION_UNAVAILABLE',
+      )
+    }
+    const hostSuffix = exec.host === undefined
+      ? ''
+      : ` on ${String(exec.host.id)}${exec.host.cwd ? ` in ${exec.host.cwd}` : ''}`
+    const outcome = await approver.request({
+      agent: exec.agent,
+      toolName: exec.name,
+      callId: exec.callId,
+      reason: `escalate sandbox to ${requestedMode}${hostSuffix}: ${justification}`,
+      signal,
+    })
+    switch (outcome) {
+      case 'allowed-once': {
+        const granted = requestedMode as SandboxModeLike
+        const release = sandboxPolicy?.registerExecutionMode?.(exec.token, granted)
+        return { effectiveMode: granted, release }
+      }
+      case 'rejected':
+        throw new PipelineSandboxEscalationError(
+          `the user rejected escalating this ${subject} to "${requestedMode}"; it stays denied, so stop and explain instead of working around it`,
+          'SANDBOX_ESCALATION_REJECTED',
+        )
+      case 'cancelled':
+        signal.throwIfAborted()
+        throw new PipelineSandboxEscalationError(
+          `approval for escalating to "${requestedMode}" was cancelled`,
+          'SANDBOX_ESCALATION_CANCELLED',
+        )
+      case 'unavailable':
+        throw new PipelineSandboxEscalationError(
+          `sandbox escalation to "${requestedMode}" requires approval, but no approval channel is available`,
+          'SANDBOX_ESCALATION_UNAVAILABLE',
+        )
+      default:
+        return assertNever(outcome, 'ApprovalOutcome')
     }
   }
 

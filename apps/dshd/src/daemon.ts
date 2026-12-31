@@ -16,6 +16,7 @@ import {
   type AuthAckFrame,
   type DerivedPairingSas,
   type SafeHubOriginOptions,
+  type WalAppendFrame,
 } from '@deepseek-ai/dsh-daemon-protocol'
 import {
   buildDaemonWsUrl,
@@ -167,6 +168,9 @@ export async function performDaemonJoin(options: PerformDaemonJoinOptions): Prom
     ...(verified.payload.directTailscaleHint !== undefined
       ? { directTailscaleHint: verified.payload.directTailscaleHint }
       : {}),
+    ...(verified.payload.relay !== undefined
+      ? { relay: verified.payload.relay }
+      : {}),
     ...(destroyEpoch !== undefined ? { destroyEpoch } : {}),
   }
   await saveHubPin(profileDir, hubPin)
@@ -214,6 +218,7 @@ export class DaemonCore {
   #router: ExecutionWorldRouter | null = null
   #connector: DaemonConnector | null = null
   #ipcServer: LocalControlIpcServer | null = null
+  readonly #preConnectWalQueue: WalAppendFrame[] = []
   #startedAtMs = 0
 
   /**
@@ -335,14 +340,19 @@ export class DaemonCore {
       ptyClient: this.#ptyClient,
       ...(this.#options.onReverseMcpCall !== undefined ? { onReverseMcpCall: this.#options.onReverseMcpCall } : {}),
       onWalEntry: async (record) => {
-        this.#connector?.sendWalAppend({
+        const walFrame: WalAppendFrame = {
           type: 'wal_append',
           sessionId: record.sessionId,
           leaseEpoch: record.leaseEpoch,
           seq: record.seq,
           tsMs: record.tsMs,
           eventJson: record.eventJson,
-        })
+        }
+        if (this.#connector !== null) {
+          this.#connector.sendWalAppend(walFrame)
+        } else {
+          this.#preConnectWalQueue.push(walFrame)
+        }
         if (this.#options.onWalEntry !== undefined) {
           await this.#options.onWalEntry(record)
         }
@@ -381,7 +391,13 @@ export class DaemonCore {
             await saveHubPin(this.#profileDir, this.#hubPin)
           }
         },
+        onWalAck: (ack) => {
+          this.#router?.acpRunner.handleWalAck(ack)
+        },
       })
+      for (const bufferedWal of this.#preConnectWalQueue.splice(0, this.#preConnectWalQueue.length)) {
+        this.#connector.sendWalAppend(bufferedWal)
+      }
       await this.#connector.start()
     }
 

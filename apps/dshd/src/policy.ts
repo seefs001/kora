@@ -303,10 +303,13 @@ async function canonicalizePolicyRoots(policy: ExecutionPolicyPayload): Promise<
   }
 }
 
+const REMOTE_DENIED_DSHFS_AREAS: ReadonlySet<string> = new Set(['roles', 'paseo', 'router', 'prefs'])
+
 /**
  * Enforce daemon path policy on both the lexical path and its symlink-resolved realpath.
- * Hard-blocks null bytes, `dshfs://ro` writes, `DAEMON_PROTECTED_SUBPATHS`, `read_only` grants,
- * read-only path exclusions, and writes outside the policy `writePaths` allowlist.
+ * Hard-blocks null bytes, `dshfs://ro` writes, sensitive Hub DSH-FS control areas,
+ * `DAEMON_PROTECTED_SUBPATHS`, `read_only` grants, read-only path exclusions, and writes
+ * outside the policy `writePaths` allowlist.
  * @param targetPath - Requested path or `dshfs://` URI.
  * @param mode - Access mode (`'read'` or `'write'`).
  * @param options - Active policy payload and daemon profile directory.
@@ -325,6 +328,15 @@ export async function assertPathAccess(
     const parsed = parseDshFsUri(targetPath)
     if (!parsed.ok) {
       throw new PolicyViolationError('POLICY_DENIED', parsed.message)
+    }
+    if (parsed.area === 'fs') {
+      const firstSegment = parsed.relativePath.split('/').find(seg => seg.length > 0)
+      if (firstSegment !== undefined && REMOTE_DENIED_DSHFS_AREAS.has(firstSegment)) {
+        throw new PolicyViolationError(
+          'POLICY_DENIED',
+          `Access to protected Hub DSH-FS area is forbidden: ${parsed.normalizedUri}`,
+        )
+      }
     }
     if (mode === 'write' && !parsed.writable) {
       throw new PolicyViolationError('POLICY_DENIED', `Write to read-only DSH-FS URI is forbidden: ${parsed.normalizedUri}`)
@@ -422,7 +434,8 @@ export function buildSanitizedEnv(
   }
 
   // Inject ephemeral step-scoped credential lease strictly in memory (never persisted to disk).
-  if (options.stepLease !== undefined && options.stepSecretValue !== undefined) {
+  // Fail closed whenever a stepLease is declared without a valid non-expired in-memory secret.
+  if (options.stepLease !== undefined) {
     const nowMs = options.nowMs ?? Date.now()
     const persistenceMode: string = options.stepLease.persistence
     if (persistenceMode !== 'memory_only_no_disk') {
@@ -431,7 +444,25 @@ export function buildSanitizedEnv(
     if (nowMs >= options.stepLease.expiresAtMs) {
       throw new PolicyViolationError('POLICY_EXPIRED', `Step credential lease ${options.stepLease.leaseId} has expired.`)
     }
-    env[options.stepLease.envVarName] = options.stepSecretValue
+    const secretValue = options.stepSecretValue ?? options.stepLease.secretValue
+    if (typeof secretValue !== 'string' || secretValue.length === 0) {
+      throw new PolicyViolationError(
+        'POLICY_DENIED',
+        `Step credential lease ${options.stepLease.leaseId} is missing its in-memory secret value.`,
+      )
+    }
+    const envVarLower = options.stepLease.envVarName.toLowerCase()
+    if (
+      options.stepLease.envVarName.length === 0
+      || BLOCKED_EXTRA_ENV_KEYS_LOWER.has(envVarLower)
+      || scrubKeysLower.has(envVarLower)
+    ) {
+      throw new PolicyViolationError(
+        'POLICY_DENIED',
+        `Step credential lease ${options.stepLease.leaseId} targets forbidden env variable "${options.stepLease.envVarName}".`,
+      )
+    }
+    env[options.stepLease.envVarName] = secretValue
   }
 
   return env

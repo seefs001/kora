@@ -7,6 +7,7 @@
 
 import { timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { isIP } from 'node:net'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -463,10 +464,39 @@ async function readOptionalJsonBody(req: IncomingMessage, maxBytes = MAX_AUTH_JS
   return readJsonBody(req, maxBytes)
 }
 
-function resolveSecureCookie(policy: SecureCookiePolicy, protocol: string): boolean {
+type SecureCookieRequest = {
+  readonly headers: ConnectionTrustRequest['headers']
+  readonly socket?: { readonly destroyed?: boolean; readonly remoteAddress?: string | undefined } | undefined
+}
+
+function readRemoteAddress(req: SecureCookieRequest | undefined): string | undefined {
+  const socket = req?.socket
+  if (socket === undefined || !('remoteAddress' in socket)) return undefined
+  const addr = socket.remoteAddress
+  return typeof addr === 'string' && addr.length > 0 ? addr : undefined
+}
+
+function isForwardedHttps(
+  req: SecureCookieRequest | undefined,
+  trustedProxies: readonly string[],
+): boolean {
+  if (req === undefined) return false
+  const remoteAddr = readRemoteAddress(req)
+  if (remoteAddr === undefined || !isTrustedProxyIp(remoteAddr, trustedProxies)) return false
+  const forwardedProto = readHeader(req.headers, 'x-forwarded-proto')?.split(',', 1)[0]?.trim().toLowerCase()
+  return forwardedProto === 'https'
+}
+
+function resolveSecureCookie(
+  policy: SecureCookiePolicy,
+  protocol: string,
+  req: SecureCookieRequest | undefined,
+  trustedProxies: readonly string[],
+): boolean {
   if (policy === 'always') return true
   if (policy === 'never') return false
-  return protocol === 'https:'
+  if (protocol === 'https:') return true
+  return isForwardedHttps(req, trustedProxies)
 }
 
 /**
@@ -534,7 +564,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     }
   })
 
-  const useSecureCookie = (): boolean => resolveSecureCookie(resolved.secureCookie, ctx.webServer.protocol)
+  const useSecureCookie = (req?: SecureCookieRequest): boolean => resolveSecureCookie(
+    resolved.secureCookie,
+    ctx.webServer.protocol,
+    req,
+    resolved.trustedProxies,
+  )
 
   const resolvePasskeyContext = (req: IncomingMessage): { readonly rpId: string; readonly expectedOrigins: readonly string[] } => {
     const rawHost = readHeader(req.headers, 'host')?.trim()
@@ -554,14 +589,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const parsedHostUrl = new URL(`${protocol}//${rawHost}`)
         requestHostname = parsedHostUrl.hostname
         origins.add(parsedHostUrl.origin)
-        const remoteAddr = req.socket.remoteAddress
-        const proxyTrusted = typeof remoteAddr === 'string'
-          && remoteAddr.length > 0
-          && isTrustedProxyIp(remoteAddr, resolved.trustedProxies)
-        const forwardedProto = proxyTrusted
-          ? readHeader(req.headers, 'x-forwarded-proto')?.split(',', 1)[0]?.trim().toLowerCase()
-          : undefined
-        if (forwardedProto === 'https' && protocol !== 'https:') {
+        if (protocol !== 'https:' && isForwardedHttps(req, resolved.trustedProxies)) {
           origins.add(`https://${parsedHostUrl.host}`)
         }
       } catch (_err) {
@@ -812,7 +840,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       ...(guard.passkeyId === undefined ? {} : { passkeyId: guard.passkeyId }),
     })
 
-    const secure = useSecureCookie()
+    const secure = useSecureCookie(req)
     const rawCookieHeader = readHeader(req.headers, 'cookie')
     const priorToken = readSessionTokenFromCookie(rawCookieHeader, secure)
     if (priorToken !== undefined) {
@@ -873,13 +901,18 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // Sole Web AuthenticationProvider: verifies only opaque SQLite session cookies.
   ctx.connection.authentication.register({
     authenticate(request) {
-      const token = readSessionTokenFromCookie(readHeader(request.headers, 'cookie'), useSecureCookie())
+      const token = readSessionTokenFromCookie(readHeader(request.headers, 'cookie'), useSecureCookie(request))
       if (token === undefined) return undefined
       const active = sessions.verifyToken(token)
       if (active === undefined) return undefined
       return peers.admit(active)
     },
   })
+
+  // Carry the live HTTP IncomingMessage across the root anonymous resource dispatch so
+  // `useSecureCookie(request)` can inspect `socket.remoteAddress` behind trusted reverse proxies.
+  const activeHttpRequest = new AsyncLocalStorage<IncomingMessage>()
+  ctx.on('webserver/request', (req, _res, next) => activeHttpRequest.run(req, next))
 
   // Track upgraded WebSocket transports under their owning session for instant revocation kill.
   // Fail closed when a session-owned peer was revoked, replaced, or aborted before this hook ran.
@@ -915,12 +948,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     path: '/',
     auth: 'anonymous',
     resource: async (request, admitted) => {
+      const incomingReq = activeHttpRequest.getStore()
       const admission = admitted === undefined
         ? ctx.connection.authentication.authenticate({
           headers: request.headers,
           method: request.method,
           url: request.url,
           signal: request.signal,
+          ...(incomingReq === undefined ? {} : { socket: incomingReq.socket }),
         })
         : { peer: admitted }
       if ('rejection' in admission) {
@@ -1212,7 +1247,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       sessions.revokeByPublicId(identity.publicId, identity.username)
       totpFlows.clearPendingSetup(identity.publicId)
       await peers.revoke([identity.publicId])
-      const clearCookies = buildClearSessionCookies(readHeader(req.headers, 'cookie'), useSecureCookie())
+      const clearCookies = buildClearSessionCookies(readHeader(req.headers, 'cookie'), useSecureCookie(req))
       writeJson(res, 200, { ok: true }, { 'set-cookie': clearCookies })
     },
   }), 'authentication-session: /api/auth/logout')
@@ -1271,7 +1306,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       totpFlows.clearPendingSetup(targetId)
       await peers.revoke([targetId])
       const extra: Record<string, string | string[]> = targetId === identity.publicId
-        ? { 'set-cookie': buildClearSessionCookies(readHeader(req.headers, 'cookie'), useSecureCookie()) }
+        ? { 'set-cookie': buildClearSessionCookies(readHeader(req.headers, 'cookie'), useSecureCookie(req)) }
         : {}
       writeJson(res, 200, { ok: true, revokedSessionId: targetId, currentRevoked: targetId === identity.publicId }, extra)
     },
@@ -1313,7 +1348,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       totpFlows.clearPendingSetup(targetId)
       await peers.revoke([targetId])
       const extra: Record<string, string | string[]> = targetId === identity.publicId
-        ? { 'set-cookie': buildClearSessionCookies(readHeader(req.headers, 'cookie'), useSecureCookie()) }
+        ? { 'set-cookie': buildClearSessionCookies(readHeader(req.headers, 'cookie'), useSecureCookie(req)) }
         : {}
       writeJson(res, 200, { ok: true, revokedSessionId: targetId, currentRevoked: targetId === identity.publicId }, extra)
     },
@@ -1369,7 +1404,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         passkeyChallenges.clearForSession(id)
       }
       await peers.revoke(allRevoked)
-      const clearCookies = buildClearSessionCookies(readHeader(req.headers, 'cookie'), useSecureCookie())
+      const clearCookies = buildClearSessionCookies(readHeader(req.headers, 'cookie'), useSecureCookie(req))
       writeJson(res, 200, { ok: true, revokedCount: allRevoked.length, authEpoch: event.authEpoch }, { 'set-cookie': clearCookies })
     },
   }), 'authentication-session: /api/auth/sessions/revoke-all')
@@ -1439,7 +1474,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const body: PasswordChangeResponse = { ok: true, revokedSessions: allRevoked.length }
       const extra: Record<string, string | string[]> = keepCurrent
         ? {}
-        : { 'set-cookie': buildClearSessionCookies(readHeader(req.headers, 'cookie'), useSecureCookie()) }
+        : { 'set-cookie': buildClearSessionCookies(readHeader(req.headers, 'cookie'), useSecureCookie(req)) }
       writeJson(res, 200, body, extra)
     },
   }), 'authentication-session: /api/auth/password')
@@ -2052,7 +2087,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       await peers.revoke(allRevoked)
       const currentRevoked = revokeCurrent || allRevoked.includes(identity.publicId)
       const extra: Record<string, string | string[]> = currentRevoked
-        ? { 'set-cookie': buildClearSessionCookies(readHeader(req.headers, 'cookie'), useSecureCookie()) }
+        ? { 'set-cookie': buildClearSessionCookies(readHeader(req.headers, 'cookie'), useSecureCookie(req)) }
         : {}
       const body: PasskeyDeleteResponse = {
         ok: true,

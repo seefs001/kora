@@ -1,5 +1,6 @@
 /** One transport lifetime, including pending work and confirmed closure. */
 
+import type { Context } from '@deepseek-ai/cordis'
 import type { AuthProvider, Client, FetchLike, Transport } from '@modelcontextprotocol/client'
 import { withDeadline } from './deadline.ts'
 import { McpLocalError } from './diagnostic.ts'
@@ -22,6 +23,7 @@ export class McpGeneration {
     readonly client: Client,
     private readonly closeTimeoutMs: number,
     private readonly diagnostic: (error: unknown) => string,
+    private readonly ctx?: Context,
   ) {}
 
   /**
@@ -37,7 +39,7 @@ export class McpGeneration {
     const transport = this.transport = createTransport(config, fetch, authProvider === undefined ? undefined : {
       token: () => this.run(() => authProvider.token()),
       onUnauthorized: context => this.run(() => authProvider.onUnauthorized(context)),
-    })
+    }, this.ctx)
     const close = transport.close.bind(transport)
     let closing: Promise<void> | undefined
     transport.close = () => closing ??= close()

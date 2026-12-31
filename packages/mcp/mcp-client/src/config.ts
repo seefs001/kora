@@ -11,7 +11,7 @@ import { DEFAULT_MAX_INSTRUCTION_BYTES, RECONNECT_DEFAULTS } from './connection.
 import type { ReconnectConfig } from './connection.ts'
 import { OAuthSchema } from './oauth-options.ts'
 import type { McpOAuthConfigInput } from './oauth-options.ts'
-import type { Config, StdioConfig, StreamableHttpConfig } from './index.ts'
+import type { Config, DaemonConfig, StdioConfig, StreamableHttpConfig } from './index.ts'
 
 /** Default timeout for individual MCP tool calls and resource requests (ms). */
 const DEFAULT_TOOL_CALL_TIMEOUT_MS = 60_000
@@ -34,8 +34,12 @@ type StreamableHttpConfigInput = Omit<StreamableHttpConfig, 'oauth' | 'headers' 
   & Partial<Pick<StreamableHttpConfig, 'headers' | 'toolCallTimeoutMs' | 'startupTimeoutMs' | 'failOnStartupError' | 'closeTimeoutMs' | 'expandTemplates' | 'toolLoading' | 'catalogDescriptionMaxLength'>>
   & { oauth?: McpOAuthConfigInput }
 
+/** {@link DaemonConfig} before defaults. */
+type DaemonConfigInput = Omit<DaemonConfig, 'args' | 'env' | 'cwd' | 'machineId' | 'machineTags' | 'toolCallTimeoutMs' | 'startupTimeoutMs' | 'failOnStartupError' | 'closeTimeoutMs' | 'expandTemplates' | 'toolLoading' | 'catalogDescriptionMaxLength'>
+  & Partial<Pick<DaemonConfig, 'args' | 'env' | 'cwd' | 'machineId' | 'machineTags' | 'toolCallTimeoutMs' | 'startupTimeoutMs' | 'failOnStartupError' | 'closeTimeoutMs' | 'expandTemplates' | 'toolLoading' | 'catalogDescriptionMaxLength'>>
+
 /** One server's configuration before defaults. */
-export type ConfigInput = StdioConfigInput | StreamableHttpConfigInput
+export type ConfigInput = StdioConfigInput | StreamableHttpConfigInput | DaemonConfigInput
 
 /** Reconnect-policy section schema shared by both transports. */
 export const ReconnectSchema: z<ReconnectConfig> = z.object({
@@ -85,6 +89,26 @@ export const StreamableHttpSchema = z.object({
   toolLoading: z.union(['eager', 'on-demand']).default('eager'),
   catalogDescriptionMaxLength: z.natural().min(4).default(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH),
 }) as z<StreamableHttpConfigInput, StreamableHttpConfig>
+/** Schema of {@link DaemonConfig}. */
+export const DaemonSchema = z.object({
+  transport: z.const('daemon'),
+  serverName: z.string().required().pattern(SERVER_NAME_PATTERN),
+  command: z.string().required(),
+  args: z.array(String).default([]),
+  env: z.dict(String).default({}),
+  cwd: z.string().default(''),
+  machineId: z.string(),
+  machineTags: z.union([z.const(undefined), z.array(String)]),
+  toolCallTimeoutMs: z.number().default(DEFAULT_TOOL_CALL_TIMEOUT_MS),
+  startupTimeoutMs: z.number().min(1).max(MAX_TIMER_DELAY_MS),
+  closeTimeoutMs: z.number().min(1).max(MAX_TIMER_DELAY_MS).default(DEFAULT_CLOSE_TIMEOUT_MS),
+  expandTemplates: z.boolean().default(false),
+  failOnStartupError: z.boolean().default(false),
+  maxInstructionBytes: z.number().step(1).min(1).default(DEFAULT_MAX_INSTRUCTION_BYTES),
+  reconnect: ReconnectSchema,
+  toolLoading: z.union(['eager', 'on-demand']).default('eager'),
+  catalogDescriptionMaxLength: z.natural().min(4).default(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH),
+}) as z<DaemonConfigInput, DaemonConfig>
 /* jscpd:ignore-end */
 
 /**

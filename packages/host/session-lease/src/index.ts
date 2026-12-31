@@ -16,6 +16,7 @@ import type {
   LeaseEpoch,
   LlmProxyLease,
   MachineId,
+  MachineNodeChangeEvent,
   SessionLeaseState,
   SessionWalEntry,
   WalAckFrame,
@@ -143,6 +144,18 @@ export const Config: z<Config> = z.object({
 /** Cordis plugin name. */
 export const name = 'session-lease'
 
+/** Minimal structural daemon-registry / broker bridge consumed by {@link CordisSessionLeaseService}. */
+export interface DaemonRegistryLeaseBridge {
+  /** Optional underlying broker instance exposing WAL & machine-change hooks. */
+  readonly broker?: DaemonRegistryLeaseBridge
+  /** Subscribe to inbound `wal_append` frames from paired daemons. */
+  onWalAppend?(listener: (machineId: MachineId, frame: WalAppendFrame) => void): CoreDisposer
+  /** Send a `wal_ack` frame back over the machine's active encrypted carrier. */
+  sendWalAck?(machineId: MachineId, ack: WalAckFrame): boolean
+  /** Subscribe to machine online/offline/revocation lifecycle updates. */
+  onMachineChange?(listener: (event: MachineNodeChangeEvent) => void): CoreDisposer
+}
+
 /**
  * Cordis service wrapper installing {@link SessionLeaseManager} as `ctx.sessionLease`
  * and implementing Core Seam #4 ({@link CoreSessionLeaseService}).
@@ -158,6 +171,59 @@ export class CordisSessionLeaseService extends Service implements CoreSessionLea
   constructor(ctx: Context, options: SessionLeaseManagerOptions = {}) {
     super(ctx, 'sessionLease')
     this.#manager = new SessionLeaseManager(options)
+    ctx.inject(['daemonRegistry' as never], (regCtx) => {
+      const registry = (regCtx as unknown as { readonly daemonRegistry?: DaemonRegistryLeaseBridge }).daemonRegistry
+      if (registry === undefined) return
+      regCtx.effect(
+        () => this.attachDaemonRegistry(registry),
+        'session-lease: bind daemonRegistry WAL & machine fencing',
+      )
+    })
+  }
+
+  /**
+   * Subscribe to a daemon registry / broker instance so inbound `wal_append` frames are durably
+   * applied with `wal_ack` replies and machine offline/revoked transitions immediately fence active leases.
+   * @param registry - `ctx.daemonRegistry` or standalone `DaemonBroker` bridge.
+   * @returns Synchronous disposer detaching all subscriptions.
+   */
+  attachDaemonRegistry(registry: DaemonRegistryLeaseBridge): CoreDisposer {
+    const target = registry.broker ?? registry
+    const disposers: CoreDisposer[] = []
+
+    if (typeof target.onWalAppend === 'function') {
+      disposers.push(target.onWalAppend((machineId, frame) => {
+        const ack = this.handleWalAppendFrame(frame, machineId)
+        target.sendWalAck?.(machineId, ack)
+      }))
+    }
+
+    const changeTarget = typeof registry.onMachineChange === 'function' ? registry : target
+    if (typeof changeTarget.onMachineChange === 'function') {
+      disposers.push(changeTarget.onMachineChange((event) => {
+        const machineId = event.machine.machineId
+        if (event.kind === 'revoked' || event.machine.status === 'revoked' || event.machine.status === 'archived') {
+          void this.fenceMachineSessions(machineId, 'machine_revoked').catch(() => undefined)
+          return
+        }
+        if (event.kind === 'status_changed' && event.machine.status === 'offline') {
+          void this.fenceMachineSessions(machineId, 'heartbeat_timeout').catch(() => undefined)
+        }
+      }))
+    }
+
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      for (const dispose of disposers) {
+        try {
+          dispose()
+        } catch (_err) {
+          // Best-effort subscription cleanup.
+        }
+      }
+    }
   }
 
   /** Underlying standalone {@link SessionLeaseManager}. */

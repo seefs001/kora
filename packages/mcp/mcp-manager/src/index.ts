@@ -578,15 +578,18 @@ export default class McpServerManager extends TypertRemoteService {
         if (oauthKeys.has(entry.oauth.credentialKey)) throw new Error(path + ': OAuth credentialKey is already assigned to another server')
         oauthKeys.add(entry.oauth.credentialKey)
       }
-      if (entry.transport === 'stdio') {
+      if (entry.transport === 'stdio' || entry.transport === 'daemon') {
         if (entry.command === '') {
-          throw new Error(`${path}: a stdio server requires "command"`)
+          throw new Error(`${path}: a ${entry.transport} server requires "command"`)
+        }
+        if (entry.transport === 'daemon' && (entry.cwd.trim() === '' || entry.cwd.trim() === '/')) {
+          throw new Error(`${path}: a daemon server requires a concrete "cwd"`)
         }
         if (entry.url !== '') {
-          throw new Error(`${path}: "url" is not a stdio field — remove it or set transport: streamable-http`)
+          throw new Error(`${path}: "url" is not a ${entry.transport} field — remove it or set transport: streamable-http`)
         }
         if (Object.keys(entry.headers).length > 0) {
-          throw new Error(`${path}: "headers" is not a stdio field — remove it or set transport: streamable-http`)
+          throw new Error(`${path}: "headers" is not a ${entry.transport} field — remove it or set transport: streamable-http`)
         }
       } else {
         if (entry.url === '') {
@@ -632,6 +635,18 @@ export default class McpServerManager extends TypertRemoteService {
         args: [...entry.args],
         env: { ...entry.env },
         cwd: entry.cwd,
+        ...shared,
+      }, path)
+    }
+    if (entry.transport === 'daemon') {
+      return this.host.validate({
+        transport: 'daemon',
+        command: entry.command,
+        args: [...entry.args],
+        env: { ...entry.env },
+        cwd: entry.cwd,
+        ...entry.machineId === undefined ? {} : { machineId: entry.machineId },
+        ...entry.machineTags === undefined ? {} : { machineTags: [...entry.machineTags] },
         ...shared,
       }, path)
     }

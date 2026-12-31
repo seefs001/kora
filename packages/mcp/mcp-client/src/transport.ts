@@ -6,10 +6,12 @@
  * @module
  */
 
+import type { Context } from '@deepseek-ai/cordis'
 import type { AuthProvider, FetchLike, Transport } from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
+import { DaemonMcpTransport } from './daemon-transport.ts'
 import type { Config } from './index.ts'
 
 /**
@@ -30,7 +32,7 @@ function buildChildEnv(extra: Record<string, string>): Record<string, string> {
  * @param authProvider - optional passive OAuth token and refresh callbacks.
  * @returns an unstarted MCP transport (stdio or Streamable HTTP).
  */
-export function createTransport(config: Config, fetch?: FetchLike, authProvider?: AuthProvider): Transport {
+export function createTransport(config: Config, fetch?: FetchLike, authProvider?: AuthProvider, ctx?: Context): Transport {
   switch (config.transport) {
     case 'stdio':
       return new StdioClientTransport({
@@ -46,5 +48,7 @@ export function createTransport(config: Config, fetch?: FetchLike, authProvider?
           ...authProvider === undefined ? {} : { authProvider, onInsufficientScope: 'throw' },
         },
       )
+    case 'daemon':
+      return new DaemonMcpTransport(ctx, config)
   }
 }

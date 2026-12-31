@@ -6,7 +6,7 @@ import { AnonymousEntries, NamedEntries, ScopedLayers, scopeOf, scopeChainOf } f
 import type { ScopeKey, ScopeLayer } from '@deepseek-ai/dsh-scope'
 import type { AssembleContext } from '@deepseek-ai/dsh-system-prompt'
 import { ToolRegistryUnavailableError } from './registry.ts'
-import type { ToolRegistry, ToolBatchInput, ToolBatchResult } from './registry.ts'
+import type { ToolRegistry, ToolBatchInput, ToolBatchResult, ToolPreBatchHook } from './registry.ts'
 import './events.ts'
 import { projectToolSchema } from './schema.ts'
 import { RUN_CODE_NAME, ToolCompositionError, ToolNotFoundError } from './contracts.ts'
@@ -110,6 +110,11 @@ class MiddlewareLayer {
   isEmpty(): boolean { return this.middlewares.isEmpty() }
 }
 
+class PreBatchLayer {
+  readonly hooks = new AnonymousEntries<ToolPreBatchHook>()
+  isEmpty(): boolean { return this.hooks.isEmpty() }
+}
+
 /**
  * `ctx.tools`: routes scoped tool contributions to the root registry each
  * scope selects, answers lookups and dispatch from that root, and applies
@@ -135,6 +140,7 @@ export class ToolsService extends Service implements ToolRegistry {
   private readonly hosts = new WeakMap<object, ToolRegistry>()
   private readonly guards = new ScopedLayers(() => new GuardLayer(), () => {})
   private readonly middlewares = new ScopedLayers(() => new MiddlewareLayer(), () => {})
+  private readonly preBatchHooks = new ScopedLayers(() => new PreBatchLayer(), () => {})
   private viewing = false
   /** Whether `ctx.tools` is calling into a root, which must not read `ctx.tools`. */
   private callingRoot = false
@@ -373,6 +379,32 @@ export class ToolsService extends Service implements ToolRegistry {
   }
 
   /**
+   * List all visible registrations as a scope sees them, after shadowing and
+   * scoped restrictions, without going through the selected root.
+   * @param scope - the viewing Agent or preset; omitted selects the unscoped view.
+   * @returns the scope's visible registered and included tool definitions.
+   */
+  getRegistrations(scope?: ScopeKey): readonly ToolDefinition[] {
+    return listToolCandidates(this.visible(scope))
+  }
+
+  /**
+   * Whether the viewing scope's restriction chain admits an inherited tool name.
+   * A scope's own contributions remain exempt, matching {@link getRegistration}.
+   * @param name - the tool name to check.
+   * @param scope - the viewing Agent or preset; omitted selects the unscoped view.
+   */
+  admits(name: string, scope?: ScopeKey): boolean {
+    if (scope === undefined) return true
+    return this.read(() => {
+      const layers = this.layers.chainLayers(scope)
+      const own = this.layers.peek(scope)
+      if (own?.candidate(name, scope) !== undefined) return true
+      return layers.every(layer => layer.admits(name))
+    })
+  }
+
+  /**
    * Resolve one entry of the root a scope selects: a native root resolves the
    * scope's registrations, a PTC root only its program entry.
    * @param name - entry name.
@@ -567,25 +599,59 @@ export class ToolsService extends Service implements ToolRegistry {
    * @throws ToolRegistryUnavailableError when the Agent's selected root is missing or unloaded.
    */
   async execute(input: ToolBatchInput): Promise<ToolBatchResult> {
-    const root = this.selectRoot(input.agent)
-    const pipeline = new ToolExecutionPipeline(this.ctx, {
-      get: (name, scope, toolStep) => {
-        const entry = this.callRoot(() => root.get(name, scope, toolStep))
-        return entry !== undefined && (toolStep?.declares(entry) ?? true) ? entry : undefined
-      },
-      reject: (exec) => {
-        // Only a registered tool the root does not offer directly, such as a program binding, is refused.
-        if (this.callRoot(() => root.get(exec.name, exec.agent, exec.toolStep)) !== undefined) return undefined
-        if (this.getRegistration(exec.name, exec.agent, exec.toolStep) === undefined) return undefined
-        // A step's declarations count only while the batch's root still offers them,
-        // so a root replaced during the step cannot name the refused tool.
-        const callable = exec.toolStep === undefined
-          ? this.callRoot(() => root.getAll(exec.agent))
-          : exec.toolStep.declarations.filter(entry => this.callRoot(() => root.get(entry.name, exec.agent, exec.toolStep)) === entry)
-        return new ToolNotFoundError(exec.name, [...new Set(callable.map(entry => entry.name))])
-      },
-    })
-    return executeToolBatch(input, pipeline)
+    const cleanups: Array<() => void | Promise<void>> = []
+    let effectiveInput = input
+    try {
+      const hooks: ToolPreBatchHook[] = []
+      for (const layer of [this.preBatchHooks.global, ...this.preBatchHooks.chainLayers(effectiveInput.agent)]) {
+        for (const hook of layer.hooks.values()) hooks.push(hook)
+      }
+      for (const hook of hooks) {
+        const outcome = await hook(effectiveInput)
+        if (outcome !== undefined) {
+          if ('calls' in outcome && 'signal' in outcome) {
+            effectiveInput = outcome
+          } else {
+            if (outcome.cleanup !== undefined) cleanups.push(outcome.cleanup)
+            if (outcome.input !== undefined) effectiveInput = outcome.input
+          }
+        }
+      }
+      const root = this.selectRoot(effectiveInput.agent)
+      const pipeline = new ToolExecutionPipeline(this.ctx, {
+        get: (name, scope, toolStep) => {
+          const entry = this.callRoot(() => root.get(name, scope, toolStep))
+          return entry !== undefined && (toolStep?.declares(entry) ?? true) ? entry : undefined
+        },
+        reject: (exec) => {
+          // Only a registered tool the root does not offer directly, such as a program binding, is refused.
+          if (this.callRoot(() => root.get(exec.name, exec.agent, exec.toolStep)) !== undefined) return undefined
+          if (this.getRegistration(exec.name, exec.agent, exec.toolStep) === undefined) return undefined
+          // A step's declarations count only while the batch's root still offers them,
+          // so a root replaced during the step cannot name the refused tool.
+          const callable = exec.toolStep === undefined
+            ? this.callRoot(() => root.getAll(exec.agent))
+            : exec.toolStep.declarations.filter(entry => this.callRoot(() => root.get(entry.name, exec.agent, exec.toolStep)) === entry)
+          return new ToolNotFoundError(exec.name, [...new Set(callable.map(entry => entry.name))])
+        },
+      })
+      return await executeToolBatch(effectiveInput, pipeline)
+    } finally {
+      for (const cleanup of cleanups.toReversed()) {
+        await cleanup()
+      }
+    }
+  }
+
+  /**
+   * Register a scoped pre-batch hook (`tools/pre-batch`) managed by {@link ScopedLayers}.
+   * Hooks run in outer-to-inner scope order before `executeToolBatch()` and are cleanly
+   * removed on disposal without mutating `ctx.tools.execute`.
+   * @param hook - callback returning an optional transformed batch input and/or `finally` cleanup.
+   * @returns synchronous disposer removing this hook from its scope layer.
+   */
+  preBatch(hook: ToolPreBatchHook): () => void {
+    return this.preBatchHooks.effect(this.ctx, layer => layer.hooks.append(hook), { label: 'tools/pre-batch' })
   }
 
   /**

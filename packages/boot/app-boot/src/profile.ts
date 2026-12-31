@@ -24,6 +24,7 @@ import { loadOverlayPatches } from './index.ts'
 import { realModuleDirectory } from './profile-resolution/legacy-links.ts'
 import { barePackageName } from './profile-resolution/resolver.ts'
 import { isGroupRow } from './group-row.ts'
+import { reconcilePresetPatchInheritance } from './patch-inheritance.ts'
 
 /** Directory under the Harness home holding every profile. */
 export const PROFILES_DIR = 'profiles'
@@ -866,8 +867,10 @@ export function loadProfile(
 export function composeEntries(
   layers: readonly PatchOptions[][], warn: (message: string) => void = () => {},
 ): EntryOptions[] {
-  return applyEntryPatches([], structuredClone(layers.flat()), (message: string, ...args: unknown[]) => {
+  const flat = layers.flat()
+  const entries = applyEntryPatches([], structuredClone(flat), (message: string, ...args: unknown[]) => {
     let index = 0
     warn(message.replace(/%C/g, () => JSON.stringify(args[index++])))
   }).data
+  return reconcilePresetPatchInheritance(entries, flat, warn)
 }

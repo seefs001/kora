@@ -122,19 +122,50 @@ export interface SkillLookupOptions {
    * local host. Ignored without `host`.
    */
   readonly hostIsOnlyMachine?: boolean | undefined
+  /** Optional session identifier for session-scoped providers and policy resolvers. */
+  readonly sessionId?: string | undefined
   /** Abort discovery or loading work for the current caller. */
   readonly signal?: AbortSignal | undefined
+}
+
+/** Session-level skill visibility and auto-injection policy contribution. */
+export interface SkillSessionPolicy {
+  /** Exact skill names hidden from model-facing catalogs (`<available_skills>`) and model `skill` tool loads. */
+  readonly muted?: readonly string[]
+  /** Exact skill names automatically injected on prompt turns for this session. */
+  readonly sticky?: readonly string[]
+}
+
+/** Effective merged session-level skill policy after deduplication and precedence rules (`muted` wins over `sticky`). */
+export interface ResolvedSkillPolicy {
+  /** Skill names hidden from model-facing catalogs and model tool loads. */
+  readonly muted: ReadonlySet<string>
+  /** Deduplicated sticky skill names in registration order, excluding muted names. */
+  readonly sticky: readonly string[]
+}
+
+/** Provider interface for a session-level skill policy extension (e.g. muted/sticky rules). */
+export interface SkillPolicyProvider {
+  /** Unique policy provider name within its registration layer. */
+  readonly name: string
+  /**
+   * Resolve session-level muted and sticky skill names for the current lookup context.
+   * Implementations should settle promptly when `options.signal` aborts.
+   */
+  readonly resolve: (options: SkillViewOptions) => SkillSessionPolicy | Promise<SkillSessionPolicy | undefined> | undefined
 }
 
 /**
  * Registry read options: provider lookup context plus the viewing scope.
  * The registry consumes `scope` to select layers; providers receive the same
- * borrowed options object and read only their {@link SkillLookupOptions}
- * contract from it.
+ * borrowed options object and read their {@link SkillLookupOptions} contract
+ * (and optional `scope`) from it.
  */
 export interface SkillViewOptions extends SkillLookupOptions {
   /** Viewing scope (the calling agent); omitted reads the global layer alone. */
   readonly scope?: ScopeKey | undefined
+  /** Optional per-call session policy override merged on top of registered policy providers. */
+  readonly policy?: SkillSessionPolicy | undefined
 }
 
 /**
@@ -341,6 +372,15 @@ interface RegisteredProvider {
   order: number
 }
 
+/** One policy provider registration retained by its layer. */
+interface RegisteredPolicy {
+  provider: SkillPolicyProvider
+}
+
+const EMPTY_MUTED: ReadonlySet<string> = new Set()
+const EMPTY_STICKY: readonly string[] = []
+const EMPTY_POLICY: ResolvedSkillPolicy = Object.freeze({ muted: EMPTY_MUTED, sticky: EMPTY_STICKY })
+
 interface LayerCollectResult {
   entries: IndexedCandidate[]
   cacheable: boolean
@@ -355,6 +395,8 @@ interface CollectResult {
 class SkillLayer implements ScopeLayer {
   /** Providers registered through contexts carrying this scope, insertion-ordered. */
   readonly providers: NamedEntries<RegisteredProvider>
+  /** Session policy providers registered through contexts carrying this scope, insertion-ordered. */
+  readonly policies: NamedEntries<RegisteredPolicy>
   /** Runtime skills registered through contexts carrying this scope. */
   readonly runtime = new Map<string, SkillDefinition>()
 
@@ -362,11 +404,14 @@ class SkillLayer implements ScopeLayer {
     this.providers = new NamedEntries(name => new Error(scope === undefined
       ? `a skill provider named "${name}" is already registered`
       : `a skill provider named "${name}" is already registered in this scope`))
+    this.policies = new NamedEntries(name => new Error(scope === undefined
+      ? `a skill policy provider named "${name}" is already registered`
+      : `a skill policy provider named "${name}" is already registered in this scope`))
   }
 
   /** Whether every contribution table in this aggregate layer is empty. */
   isEmpty(): boolean {
-    return this.providers.isEmpty() && this.runtime.size === 0
+    return this.providers.isEmpty() && this.policies.isEmpty() && this.runtime.size === 0
   }
 }
 
@@ -456,6 +501,105 @@ export class SkillRegistry extends Service {
   }
 
   /**
+   * Register a session-level skill policy provider (such as muted/sticky rules)
+   * into the calling context's layer. Calling `control.invalidate()` clears
+   * cached catalogs and emits `skills/change` so consumers re-evaluate visibility.
+   * @param create - synchronous factory receiving lifecycle and invalidation control.
+   * @returns the exact Cordis effect disposer that unregisters this policy provider.
+   */
+  registerPolicy(create: (control: SkillProviderControl) => SkillPolicyProvider): () => void {
+    const lifecycle = new AbortController()
+    let registration: { layer: SkillLayer; name: string } | undefined
+    let provider: SkillPolicyProvider
+    const control: SkillProviderControl = {
+      signal: lifecycle.signal,
+      invalidate: () => {
+        const active = registration
+        if (active !== undefined && active.layer.policies.get(active.name)?.provider === provider) {
+          this.invalidateCache()
+        }
+      },
+    }
+    try {
+      provider = create(control)
+      const name = provider.name
+      if (typeof name !== 'string' || name.length === 0) {
+        throw new Error('skill policy provider name must be a non-empty string')
+      }
+      return this.layers.effect(
+        this.ctx,
+        (layer) => {
+          const undo = layer.policies.insert(name, { provider })
+          registration = { layer, name }
+          return () => {
+            registration = undefined
+            undo()
+            lifecycle.abort(new Error(`skill policy provider "${name}" disposed`))
+          }
+        },
+        { label: 'skills.registerPolicy()' },
+      )
+    } catch (error) {
+      lifecycle.abort(error)
+      throw error
+    }
+  }
+
+  /** Return whether any session skill policy provider is active for the viewing scope. */
+  hasPolicies(scope?: ScopeKey): boolean {
+    const layers = [this.layers.global, ...this.layers.chainLayers(scope)]
+    return layers.some(layer => !layer.policies.isEmpty())
+  }
+
+  /**
+   * Resolve the merged session-level skill policy (`muted` and `sticky` names)
+   * from registered policy providers in the viewing scope chain plus any
+   * per-call `options.policy` override.
+   */
+  async resolvePolicy(options: SkillViewOptions = {}): Promise<ResolvedSkillPolicy> {
+    throwIfAborted(options.signal)
+    const layers = [this.layers.global, ...this.layers.chainLayers(options.scope)]
+    const hasRegistered = layers.some(layer => !layer.policies.isEmpty())
+    if (!hasRegistered && options.policy === undefined) return EMPTY_POLICY
+
+    const muted = new Set<string>()
+    const stickyRaw: string[] = []
+    const applyContribution = (contribution: SkillSessionPolicy | undefined): void => {
+      if (contribution === undefined) return
+      if (Array.isArray(contribution.muted)) {
+        for (const name of contribution.muted) {
+          if (typeof name === 'string' && isSkillName(name)) muted.add(name)
+        }
+      }
+      if (Array.isArray(contribution.sticky)) {
+        for (const name of contribution.sticky) {
+          if (typeof name === 'string' && isSkillName(name)) stickyRaw.push(name)
+        }
+      }
+    }
+
+    for (const layer of layers) {
+      for (const { provider } of [...layer.policies.values()]) {
+        try {
+          const resolved = await waitWithAbort(Promise.resolve(provider.resolve(options)), options.signal)
+          applyContribution(resolved)
+        } catch (error) {
+          if (options.signal?.aborted === true) throw toError(options.signal.reason)
+          this.ctx.logger.warn(`skill policy provider "${provider.name}" skipped: ${errorMessage(error)}`)
+        }
+      }
+    }
+    applyContribution(options.policy)
+
+    if (muted.size === 0 && stickyRaw.length === 0) return EMPTY_POLICY
+    const sticky: string[] = []
+    for (const name of stickyRaw) {
+      if (!muted.has(name) && !sticky.includes(name)) sticky.push(name)
+    }
+    return { muted, sticky }
+  }
+
+  /**
    * Register a borrowed readonly runtime skill into the calling context's
    * layer. Project entries outrank runtime entries, which outrank user
    * entries, within one layer. Same-name runtime entries in one layer are
@@ -511,10 +655,13 @@ export class SkillRegistry extends Service {
    * @returns sorted summaries plus discovery-completeness state.
    */
   async snapshot(options: SkillViewOptions = {}): Promise<SkillCatalogSnapshot> {
-    const collected = await this.collect(options)
+    const [collected, policy] = await Promise.all([
+      this.collect(options),
+      this.resolvePolicy(options),
+    ])
     return {
       skills: [...collected.entries.values()]
-        .map(entry => toSummary(entry.candidate))
+        .map(entry => applySummaryPolicy(toSummary(entry.candidate), policy))
         .sort(compareSkillSummary),
       complete: collected.cacheable,
     }
@@ -532,7 +679,10 @@ export class SkillRegistry extends Service {
    */
   async get(name: string, options: SkillViewOptions = {}): Promise<SkillDefinition | undefined> {
     if (!isSkillName(name)) return undefined
-    const collected = await this.collect(options)
+    const [collected, policy] = await Promise.all([
+      this.collect(options),
+      this.resolvePolicy(options),
+    ])
     throwIfAborted(options.signal)
     const match = collected.entries.get(name)
     if (match === undefined) return undefined
@@ -546,7 +696,7 @@ export class SkillRegistry extends Service {
       this.invalidateEntry(match)
       return undefined
     }
-    return definition
+    return applyDefinitionPolicy(definition, policy)
   }
 
   private async collect(options: SkillViewOptions): Promise<CollectResult> {
@@ -557,7 +707,7 @@ export class SkillRegistry extends Service {
       // The chain is part of the key rather than assumed stable: a blank-session
       // recompose re-parents an existing scope without touching this registry,
       // and only a chain-bearing key makes the next read see the new preset.
-      const key = this.collectCacheKey(options.cwd, scopeChainOf(options.scope), revision)
+      const key = this.collectCacheKey(options.cwd, scopeChainOf(options.scope), options.sessionId, revision)
       // No provider watches a non-local execution host's files, so a lookup there is discovered again each time.
       const remote = options.host !== undefined
       const cached = remote ? undefined : this.collectCache.get(key)
@@ -675,8 +825,8 @@ export class SkillRegistry extends Service {
     return id
   }
 
-  private collectCacheKey(cwd: string | undefined, chain: ScopeKey[], revision: number): string {
-    return JSON.stringify({ cwd, scopes: chain.map(key => this.scopeId(key)), revision })
+  private collectCacheKey(cwd: string | undefined, chain: ScopeKey[], sessionId: string | undefined, revision: number): string {
+    return JSON.stringify({ cwd, scopes: chain.map(key => this.scopeId(key)), sessionId, revision })
   }
 
   /** Notify catalog observers without making their refresh work load-bearing. */
@@ -691,6 +841,22 @@ export class SkillRegistry extends Service {
         this.ctx.logger.warn(`skills/change listener threw: ${errorMessage(error)}`)
       }
     }
+  }
+}
+
+function applySummaryPolicy(summary: SkillSummary, policy: ResolvedSkillPolicy): SkillSummary {
+  if (!policy.muted.has(summary.name) || !summary.invocation.modelInvocable) return summary
+  return {
+    ...summary,
+    invocation: { ...summary.invocation, modelInvocable: false },
+  }
+}
+
+function applyDefinitionPolicy(definition: SkillDefinition, policy: ResolvedSkillPolicy): SkillDefinition {
+  if (!policy.muted.has(definition.name) || !definition.invocation.modelInvocable) return definition
+  return {
+    ...definition,
+    invocation: { ...definition.invocation, modelInvocable: false },
   }
 }
 

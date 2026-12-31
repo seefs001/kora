@@ -43,6 +43,10 @@ export interface AttachedPtyHandle {
   onData(listener: (chunk: Buffer) => void): () => void
   /** Register a listener receiving child process exit notifications. */
   onExit(listener: (info: { readonly exitCode: number | null; readonly signal: number | string | null }) => void): () => void
+  /** Register a listener notified when the `dshd-pty` IPC socket disconnects. */
+  onDisconnect(listener: (reason: string) => void): () => void
+  /** Register a listener notified when the PTY subscription automatically re-attaches after reconnect. */
+  onReattach(listener: (session: PtySessionInfo) => void): () => void
   /** Send terminal input bytes over PTY v10 `STDIN` binary framing. */
   write(data: Uint8Array | string): void
   /** Resize the attached terminal over PTY v10 `RESIZE` binary framing. */
@@ -67,14 +71,19 @@ interface PendingRpc {
   readonly resolve: (value: unknown) => void
   readonly reject: (err: Error) => void
   readonly timer: ReturnType<typeof setTimeout>
+  readonly onResultSync?: (result: unknown) => void
 }
 
 interface AttachmentSubscription {
   readonly ptyId: string
-  readonly sessionIdHash: number
+  sessionIdHash: number
+  readonly initialCreditBytes: number
+  autoReplenishCredit: boolean
   consumedSinceGrant: number
   readonly dataListeners: Set<(chunk: Buffer) => void>
   readonly exitListeners: Set<(info: { readonly exitCode: number | null; readonly signal: number | string | null }) => void>
+  readonly disconnectListeners: Set<(reason: string) => void>
+  readonly reattachListeners: Set<(session: PtySessionInfo) => void>
 }
 
 function encodeControlRequest(req: PtyControlRequest): Buffer {
@@ -143,8 +152,13 @@ export class PtyClient {
   readonly #hostSpawnCommand: { readonly command: string; readonly args: readonly string[] } | undefined
   #socket: Socket | null = null
   #connectPromise: Promise<Socket> | null = null
+  #reattachTimer: ReturnType<typeof setTimeout> | null = null
+  #reattachAttempt = 0
+  #reattaching = false
+  #closed = false
   readonly #pending = new Map<string, PendingRpc>()
-  readonly #subscriptionsByHash = new Map<number, AttachmentSubscription>()
+  readonly #subscriptionsByPtyId = new Map<string, AttachmentSubscription>()
+  readonly #ptyIdBySessionHash = new Map<number, string>()
 
   /**
    * Create a new {@link PtyClient}.
@@ -226,32 +240,83 @@ export class PtyClient {
     ptyId: string,
     options: {
       readonly initialCreditBytes?: number
+      readonly autoReplenishCredit?: boolean
       readonly onData?: (chunk: Buffer) => void
       readonly onExit?: (info: { readonly exitCode: number | null; readonly signal: number | string | null }) => void
+      readonly onDisconnect?: (reason: string) => void
+      readonly onReattach?: (session: PtySessionInfo) => void
     } = {},
   ): Promise<AttachedPtyHandle> {
-    const sessionIdHash = hashPtySessionId(ptyId)
-    let sub = this.#subscriptionsByHash.get(sessionIdHash)
+    this.#closed = false
+    const initialCreditBytes = options.initialCreditBytes ?? PTY_V10_CREDIT_WINDOW_BYTES
+    const provisionalHash = hashPtySessionId(ptyId)
+    let sub = this.#subscriptionsByPtyId.get(ptyId)
     if (sub === undefined) {
       sub = {
         ptyId,
-        sessionIdHash,
+        sessionIdHash: provisionalHash,
+        initialCreditBytes,
+        autoReplenishCredit: options.autoReplenishCredit ?? true,
         consumedSinceGrant: 0,
         dataListeners: new Set(),
         exitListeners: new Set(),
+        disconnectListeners: new Set(),
+        reattachListeners: new Set(),
       }
-      this.#subscriptionsByHash.set(sessionIdHash, sub)
+      this.#subscriptionsByPtyId.set(ptyId, sub)
+      if (!this.#ptyIdBySessionHash.has(provisionalHash)) {
+        this.#ptyIdBySessionHash.set(provisionalHash, ptyId)
+      }
+    } else if (options.autoReplenishCredit !== undefined) {
+      sub.autoReplenishCredit = options.autoReplenishCredit
     }
     if (options.onData !== undefined) sub.dataListeners.add(options.onData)
     if (options.onExit !== undefined) sub.exitListeners.add(options.onExit)
-
-    const res = await this.#request({
-      op: 'attach',
-      ptyId,
-      initialCreditBytes: options.initialCreditBytes ?? PTY_V10_CREDIT_WINDOW_BYTES,
-    }) as { readonly session: PtySessionInfo }
+    if (options.onDisconnect !== undefined) sub.disconnectListeners.add(options.onDisconnect)
+    if (options.onReattach !== undefined) sub.reattachListeners.add(options.onReattach)
 
     const activeSub = sub
+    const bindAuthoritativeHash = (sessionHash: number): void => {
+      if (this.#ptyIdBySessionHash.get(activeSub.sessionIdHash) === ptyId) {
+        this.#ptyIdBySessionHash.delete(activeSub.sessionIdHash)
+      }
+      activeSub.sessionIdHash = sessionHash
+      this.#ptyIdBySessionHash.set(sessionHash, ptyId)
+    }
+
+    let res: { readonly session: PtySessionInfo }
+    try {
+      res = await this.#request(
+        {
+          op: 'attach',
+          ptyId,
+          initialCreditBytes,
+        },
+        (rawResult) => {
+          const maybeSession = (rawResult as { readonly session?: PtySessionInfo } | undefined)?.session
+          if (maybeSession !== undefined && typeof maybeSession.sessionIdHash === 'number') {
+            bindAuthoritativeHash(maybeSession.sessionIdHash)
+          }
+        },
+      ) as { readonly session: PtySessionInfo }
+    } catch (err) {
+      if (options.onData !== undefined) activeSub.dataListeners.delete(options.onData)
+      if (options.onExit !== undefined) activeSub.exitListeners.delete(options.onExit)
+      if (options.onDisconnect !== undefined) activeSub.disconnectListeners.delete(options.onDisconnect)
+      if (options.onReattach !== undefined) activeSub.reattachListeners.delete(options.onReattach)
+      if (
+        activeSub.dataListeners.size === 0
+        && activeSub.exitListeners.size === 0
+        && activeSub.disconnectListeners.size === 0
+        && activeSub.reattachListeners.size === 0
+      ) {
+        this.#removeSubscription(ptyId)
+      }
+      throw err
+    }
+
+    bindAuthoritativeHash(res.session.sessionIdHash)
+
     return {
       session: res.session,
       onData: (listener) => {
@@ -266,21 +331,33 @@ export class PtyClient {
           activeSub.exitListeners.delete(listener)
         }
       },
+      onDisconnect: (listener) => {
+        activeSub.disconnectListeners.add(listener)
+        return () => {
+          activeSub.disconnectListeners.delete(listener)
+        }
+      },
+      onReattach: (listener) => {
+        activeSub.reattachListeners.add(listener)
+        return () => {
+          activeSub.reattachListeners.delete(listener)
+        }
+      },
       write: (data) => {
         const payload = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data)
-        this.#sendV10Frame(PTY_V10_FRAME_KINDS.STDIN, sessionIdHash, payload)
+        this.#sendV10Frame(PTY_V10_FRAME_KINDS.STDIN, activeSub.sessionIdHash, payload)
       },
       resize: (cols, rows) => {
         const payload = Buffer.from(JSON.stringify({ cols, rows }), 'utf8')
-        this.#sendV10Frame(PTY_V10_FRAME_KINDS.RESIZE, sessionIdHash, payload)
+        this.#sendV10Frame(PTY_V10_FRAME_KINDS.RESIZE, activeSub.sessionIdHash, payload)
       },
       sendCredit: (bytes) => {
         const buf = Buffer.allocUnsafe(4)
         buf.writeUInt32BE(Math.max(1, Math.floor(bytes)), 0)
-        this.#sendV10Frame(PTY_V10_FRAME_KINDS.CREDIT_GRANT, sessionIdHash, buf)
+        this.#sendV10Frame(PTY_V10_FRAME_KINDS.CREDIT_GRANT, activeSub.sessionIdHash, buf)
       },
       detach: async () => {
-        this.#subscriptionsByHash.delete(sessionIdHash)
+        this.#removeSubscription(ptyId)
         await this.detach(ptyId)
       },
     }
@@ -292,7 +369,7 @@ export class PtyClient {
    * @returns Promise resolving once detached.
    */
   async detach(ptyId: string): Promise<void> {
-    this.#subscriptionsByHash.delete(hashPtySessionId(ptyId))
+    this.#removeSubscription(ptyId)
     await this.#request({ op: 'detach', ptyId })
   }
 
@@ -366,6 +443,11 @@ export class PtyClient {
    * Close this client's socket connection while leaving the detached `dshd-pty` host and all PTYs alive.
    */
   close(): void {
+    this.#closed = true
+    if (this.#reattachTimer !== null) {
+      clearTimeout(this.#reattachTimer)
+      this.#reattachTimer = null
+    }
     const sock = this.#socket
     this.#socket = null
     this.#connectPromise = null
@@ -377,7 +459,17 @@ export class PtyClient {
       pending.reject(new Error('PTY client closed.'))
     }
     this.#pending.clear()
-    this.#subscriptionsByHash.clear()
+    this.#subscriptionsByPtyId.clear()
+    this.#ptyIdBySessionHash.clear()
+  }
+
+  #removeSubscription(ptyId: string): void {
+    const sub = this.#subscriptionsByPtyId.get(ptyId)
+    if (sub === undefined) return
+    this.#subscriptionsByPtyId.delete(ptyId)
+    if (this.#ptyIdBySessionHash.get(sub.sessionIdHash) === ptyId) {
+      this.#ptyIdBySessionHash.delete(sub.sessionIdHash)
+    }
   }
 
   #sendV10Frame(
@@ -397,7 +489,10 @@ export class PtyClient {
     sock.write(encodeV10Packet(frameBytes))
   }
 
-  async #request(body: Omit<PtyControlRequest, 'id'>): Promise<unknown> {
+  async #request(
+    body: Omit<PtyControlRequest, 'id'>,
+    onResultSync?: (result: unknown) => void,
+  ): Promise<unknown> {
     const sock = await this.#getSocket()
     const id = `rpc_${randomBytes(6).toString('hex')}`
     const req: PtyControlRequest = { id, ...body }
@@ -412,6 +507,7 @@ export class PtyClient {
         resolve: resolvePromise,
         reject: rejectPromise,
         timer,
+        ...(onResultSync !== undefined ? { onResultSync } : {}),
       })
       sock.write(encodeControlRequest(req))
     })
@@ -497,7 +593,10 @@ export class PtyClient {
       }
     })
 
+    let disconnected = false
     const onDisconnect = (): void => {
+      if (disconnected) return
+      disconnected = true
       if (this.#socket === sock) {
         this.#socket = null
       }
@@ -506,10 +605,83 @@ export class PtyClient {
         pending.reject(new Error('Disconnected from dshd-pty socket.'))
       }
       this.#pending.clear()
+      const reason = 'Disconnected from dshd-pty socket.'
+      for (const sub of [...this.#subscriptionsByPtyId.values()]) {
+        for (const listener of [...sub.disconnectListeners]) {
+          listener(reason)
+        }
+      }
+      if (!this.#closed && this.#subscriptionsByPtyId.size > 0) {
+        this.#scheduleReattach()
+      }
     }
 
     sock.once('close', onDisconnect)
     sock.once('error', onDisconnect)
+  }
+
+  #scheduleReattach(): void {
+    if (this.#closed || this.#reattachTimer !== null || this.#reattaching || this.#subscriptionsByPtyId.size === 0) {
+      return
+    }
+    const delayMs = Math.min(5_000, 200 * (2 ** Math.min(this.#reattachAttempt, 5)))
+    this.#reattachAttempt += 1
+    this.#reattachTimer = setTimeout(() => {
+      this.#reattachTimer = null
+      void this.#reattachSubscriptions()
+    }, delayMs)
+    this.#reattachTimer.unref()
+  }
+
+  async #reattachSubscriptions(): Promise<void> {
+    if (this.#closed || this.#reattaching || this.#subscriptionsByPtyId.size === 0) return
+    this.#reattaching = true
+    try {
+      await this.#getSocket()
+      this.#reattachAttempt = 0
+      for (const sub of [...this.#subscriptionsByPtyId.values()]) {
+        if (this.#closed || !this.#subscriptionsByPtyId.has(sub.ptyId)) continue
+        try {
+          const res = await this.#request(
+            {
+              op: 'attach',
+              ptyId: sub.ptyId,
+              initialCreditBytes: sub.initialCreditBytes,
+            },
+            (rawResult) => {
+              const maybeSession = (rawResult as { readonly session?: PtySessionInfo } | undefined)?.session
+              if (maybeSession !== undefined && typeof maybeSession.sessionIdHash === 'number') {
+                if (this.#ptyIdBySessionHash.get(sub.sessionIdHash) === sub.ptyId) {
+                  this.#ptyIdBySessionHash.delete(sub.sessionIdHash)
+                }
+                sub.sessionIdHash = maybeSession.sessionIdHash
+                this.#ptyIdBySessionHash.set(maybeSession.sessionIdHash, sub.ptyId)
+              }
+            },
+          ) as { readonly session: PtySessionInfo }
+          sub.consumedSinceGrant = 0
+          for (const listener of [...sub.reattachListeners]) {
+            listener(res.session)
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          if (msg.includes('not found')) {
+            this.#removeSubscription(sub.ptyId)
+            for (const listener of [...sub.exitListeners]) {
+              listener({ exitCode: null, signal: 'SIGHUP' })
+            }
+          }
+        }
+      }
+    } catch (_reconnectErr) {
+      if (!this.#closed && this.#subscriptionsByPtyId.size > 0) {
+        this.#reattaching = false
+        this.#scheduleReattach()
+        return
+      }
+    } finally {
+      this.#reattaching = false
+    }
   }
 
   #handleIncomingFrame(rawFrame: Uint8Array): void {
@@ -529,6 +701,7 @@ export class PtyClient {
       this.#pending.delete(res.id)
       clearTimeout(pending.timer)
       if (res.ok) {
+        pending.onResultSync?.(res.result)
         pending.resolve(res.result)
       } else {
         pending.reject(new Error(res.error ?? 'dshd-pty control request failed.'))
@@ -543,22 +716,26 @@ export class PtyClient {
       } catch (_err) {
         return
       }
-      const sub = this.#subscriptionsByHash.get(v10.sessionIdHash)
+      const ptyId = this.#ptyIdBySessionHash.get(v10.sessionIdHash)
+      if (ptyId === undefined) return
+      const sub = this.#subscriptionsByPtyId.get(ptyId)
       if (sub === undefined) return
 
       if (v10.kind === PTY_V10_FRAME_KINDS.DATA) {
         const buf = Buffer.from(v10.payload)
-        for (const listener of sub.dataListeners) listener(buf)
-        sub.consumedSinceGrant += buf.byteLength
-        if (sub.consumedSinceGrant >= CREDIT_REPLENISH_THRESHOLD) {
-          const grant = sub.consumedSinceGrant
-          sub.consumedSinceGrant = 0
-          const creditPayload = Buffer.allocUnsafe(4)
-          creditPayload.writeUInt32BE(grant, 0)
-          try {
-            this.#sendV10Frame(PTY_V10_FRAME_KINDS.CREDIT_GRANT, sub.sessionIdHash, creditPayload)
-          } catch (_err) {
-            // Socket already closed.
+        for (const listener of [...sub.dataListeners]) listener(buf)
+        if (sub.autoReplenishCredit) {
+          sub.consumedSinceGrant += buf.byteLength
+          if (sub.consumedSinceGrant >= CREDIT_REPLENISH_THRESHOLD) {
+            const grant = sub.consumedSinceGrant
+            sub.consumedSinceGrant = 0
+            const creditPayload = Buffer.allocUnsafe(4)
+            creditPayload.writeUInt32BE(grant, 0)
+            try {
+              this.#sendV10Frame(PTY_V10_FRAME_KINDS.CREDIT_GRANT, sub.sessionIdHash, creditPayload)
+            } catch (_err) {
+              // Socket already closed.
+            }
           }
         }
         return
@@ -581,7 +758,7 @@ export class PtyClient {
         } catch (_err) {
           // Use default null info.
         }
-        for (const listener of sub.exitListeners) listener(info)
+        for (const listener of [...sub.exitListeners]) listener(info)
       }
     }
   }

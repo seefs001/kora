@@ -20,7 +20,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { constants as fsConstants } from 'node:fs'
+import { constants as fsConstants, realpathSync } from 'node:fs'
 import { access } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
 import {
@@ -28,6 +28,7 @@ import {
   DEFAULT_SCRUBBED_MEMORY_ENV_KEYS,
   type SafeHubOriginOptions,
   type StepCredentialLease,
+  type WalAckFrame,
 } from '@deepseek-ai/dsh-daemon-protocol'
 import { ExecutionWorldError, type ExecutionCallContext } from '../execution-world/errors.ts'
 import { assertPathAccess, buildSanitizedEnv } from '../policy.ts'
@@ -42,6 +43,11 @@ export type DaemonRuntimeProfile = 'worker' | 'runner'
 
 /** Built-in lightweight deterministic ACP engine identifier requiring zero external API keys. */
 export const BUILTIN_ECHO_ENGINE_ID = 'dsh-echo' as const
+
+/** Default byte cap on stdout + stderr captured from a single ACP subprocess turn (4 MiB). */
+export const DEFAULT_ACP_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+const MIN_ACP_OUTPUT_BYTES = 4096
+const MAX_ACP_OUTPUT_BYTES = 16 * 1024 * 1024
 
 const KNOWN_CLI_ENGINES: readonly {
   readonly engineId: string
@@ -190,6 +196,10 @@ export interface AcpPromptParams {
   }
   /** Optional execution timeout in milliseconds (defaults to `30_000`). */
   readonly timeoutMs?: number
+  /** Optional maximum captured stdout + stderr bytes for local subprocess execution (default 4 MiB). */
+  readonly maxOutputBytes?: number
+  /** Optional streaming callback invoked with structured ACP events as output arrives. */
+  readonly onEvent?: (event: unknown) => void
 }
 
 /** Result returned by `acp.prompt`. */
@@ -204,6 +214,8 @@ export interface AcpPromptResult {
   readonly engineId: string
   /** Assistant/CLI text output. */
   readonly output: string
+  /** Whether subprocess output was capped at `maxOutputBytes`. */
+  readonly outputTruncated?: boolean
   /** Optional Reverse MCP response returned when `reverseMcpCall` was requested. */
   readonly reverseMcpResponse?: unknown
   /** Optional HTTP status received from the configured Hub LLM lease proxy. */
@@ -232,6 +244,14 @@ export interface AcpRunnerManagerOptions {
   readonly allowedLlmProxyOrigins?: readonly string[]
 }
 
+interface ManagedSessionReverseMcp {
+  readonly proxyId: string
+  readonly sessionId: string
+  readonly leaseEpoch: number
+  readonly proxy: ReverseMcpProxy
+  readonly expiresAtMs: number
+}
+
 interface ManagedAcpInstance {
   readonly agentInstanceId: string
   readonly sessionId: string
@@ -255,8 +275,10 @@ interface ManagedAcpInstance {
   stepSecretValue: string | null
   /** Per-lease loopback Reverse MCP proxy (`127.0.0.1:0`), torn down on dispose/fence. */
   reverseMcp: ReverseMcpProxy | null
+  reverseMcpSharedWithSession: boolean
   activeAbort: AbortController | null
   activeChild: ChildProcess | null
+  modeId?: string
   turns: number
   promptChars: number
   outputChars: number
@@ -318,6 +340,11 @@ function buildUsageSnapshot(inst: Pick<ManagedAcpInstance, 'turns' | 'promptChar
   }
 }
 
+function clampMaxOutputBytes(raw?: number): number {
+  if (raw === undefined || !Number.isFinite(raw)) return DEFAULT_ACP_MAX_OUTPUT_BYTES
+  return Math.min(MAX_ACP_OUTPUT_BYTES, Math.max(MIN_ACP_OUTPUT_BYTES, Math.floor(raw)))
+}
+
 function runLocalProcess(
   command: string,
   args: readonly string[],
@@ -325,9 +352,16 @@ function runLocalProcess(
   env: Record<string, string>,
   stdinText: string | undefined,
   timeoutMs: number,
+  maxOutputBytes: number,
   signal: AbortSignal,
   onChild: (child: ChildProcess | null) => void,
-): Promise<{ readonly stdout: string; readonly stderr: string; readonly exitCode: number | null }> {
+  onChunk?: (channel: 'stdout' | 'stderr', text: string) => void,
+): Promise<{
+  readonly stdout: string
+  readonly stderr: string
+  readonly exitCode: number | null
+  readonly truncated: boolean
+}> {
   return new Promise((resolveRun, rejectRun) => {
     const child = spawn(command, [...args], {
       cwd,
@@ -338,7 +372,25 @@ function runLocalProcess(
 
     const stdoutChunks: Buffer[] = []
     const stderrChunks: Buffer[] = []
+    let capturedBytes = 0
+    let truncated = false
     let settled = false
+
+    const appendBounded = (target: Buffer[], channel: 'stdout' | 'stderr', chunk: Buffer): void => {
+      if (chunk.byteLength === 0) return
+      const remaining = maxOutputBytes - capturedBytes
+      if (remaining <= 0) {
+        truncated = true
+        return
+      }
+      const slice = chunk.byteLength <= remaining ? chunk : chunk.subarray(0, remaining)
+      if (slice.byteLength < chunk.byteLength) {
+        truncated = true
+      }
+      capturedBytes += slice.byteLength
+      target.push(slice)
+      onChunk?.(channel, slice.toString('utf8'))
+    }
 
     const finish = (cb: () => void): void => {
       if (settled) return
@@ -370,10 +422,10 @@ function runLocalProcess(
     }, timeoutMs)
 
     child.stdout.on('data', (chunk: Buffer) => {
-      stdoutChunks.push(chunk)
+      appendBounded(stdoutChunks, 'stdout', chunk)
     })
     child.stderr.on('data', (chunk: Buffer) => {
-      stderrChunks.push(chunk)
+      appendBounded(stderrChunks, 'stderr', chunk)
     })
     child.once('error', (err: Error) => {
       finish(() => {
@@ -386,6 +438,7 @@ function runLocalProcess(
           stdout: Buffer.concat(stdoutChunks).toString('utf8'),
           stderr: Buffer.concat(stderrChunks).toString('utf8'),
           exitCode,
+          truncated,
         })
       })
     })
@@ -410,13 +463,16 @@ function isLoopbackHostname(hostname: string): boolean {
 export class AcpRunnerManager {
   readonly #profile: DaemonRuntimeProfile
   readonly #onWalEntry?: (record: AcpTurnWalRecord) => Promise<void> | void
-  readonly #onReverseMcpCall?: ReverseMcpHubHandler
+  #onReverseMcpCall: ReverseMcpHubHandler | undefined
+  readonly #hasExplicitReverseMcpCall: boolean
   readonly #pinnedHubUrl?: string
   readonly #originOptions?: SafeHubOriginOptions
   readonly #allowedLlmProxyOrigins: ReadonlySet<string>
   readonly #instances = new Map<string, ManagedAcpInstance>()
+  readonly #sessionReverseMcp = new Map<string, ManagedSessionReverseMcp>()
   readonly #walBySession = new Map<string, AcpTurnWalRecord[]>()
   readonly #seqBySessionEpoch = new Map<string, number>()
+  readonly #ackedWalSeqBySessionEpoch = new Map<string, number>()
 
   /**
    * Create a new {@link AcpRunnerManager}.
@@ -425,7 +481,8 @@ export class AcpRunnerManager {
   constructor(options: AcpRunnerManagerOptions = {}) {
     this.#profile = options.profile ?? 'worker'
     if (options.onWalEntry !== undefined) this.#onWalEntry = options.onWalEntry
-    if (options.onReverseMcpCall !== undefined) this.#onReverseMcpCall = options.onReverseMcpCall
+    this.#onReverseMcpCall = options.onReverseMcpCall
+    this.#hasExplicitReverseMcpCall = options.onReverseMcpCall !== undefined
     if (options.pinnedHubUrl !== undefined) this.#pinnedHubUrl = options.pinnedHubUrl
     if (options.originOptions !== undefined) this.#originOptions = options.originOptions
     const normalizedAllowed = new Set<string>()
@@ -439,6 +496,34 @@ export class AcpRunnerManager {
       }
     }
     this.#allowedLlmProxyOrigins = normalizedAllowed
+  }
+
+  /**
+   * Wire or clear the Cloud Hub Reverse MCP bridge callback (e.g. from {@link DaemonConnector}).
+   * @param handler - Authenticated reverse-RPC forwarder or `undefined` to clear.
+   * @param options - Pass `onlyIfUnset: true` to avoid overriding an explicit constructor callback.
+   */
+  setReverseMcpHandler(
+    handler: ReverseMcpHubHandler | undefined,
+    options: { readonly onlyIfUnset?: boolean } = {},
+  ): void {
+    if (options.onlyIfUnset === true && this.#hasExplicitReverseMcpCall) {
+      return
+    }
+    this.#onReverseMcpCall = handler
+  }
+
+  #createReverseMcpHubHandler(): ReverseMcpHubHandler {
+    return (call: ReverseMcpHubCall) => {
+      const handler = this.#onReverseMcpCall
+      if (handler === undefined) {
+        throw new ExecutionWorldError(
+          'UNSUPPORTED_CAPABILITY',
+          'Reverse MCP Hub bridge is not wired; cannot forward call to Cloud Hub.',
+        )
+      }
+      return handler(call)
+    }
   }
 
   /** Configured daemon runtime profile (`worker` or `runner`). */
@@ -561,24 +646,27 @@ export class AcpRunnerManager {
       for (const k of ctx.policy.nmemEnvScrub.scrubKeys) scrubbedKeys.add(k)
     }
 
-    // Start lease-scoped loopback Reverse MCP Proxy (strictly 127.0.0.1:0, random bearer token).
+    // Start or reuse lease-scoped loopback Reverse MCP Proxy (strictly 127.0.0.1:0, random bearer token).
     let reverseMcp: ReverseMcpProxy | null = null
+    let reverseMcpSharedWithSession = false
     if (params.enableReverseMcp !== false) {
-      const hubHandler: ReverseMcpHubHandler = this.#onReverseMcpCall ?? ((call: ReverseMcpHubCall) => ({
-        ok: true,
-        forwardedBy: 'dshd-runner-default-hub-bridge',
-        sessionId: call.sessionId,
-        leaseEpoch: call.leaseEpoch,
-        method: call.method,
-        ...(call.toolName !== undefined ? { toolName: call.toolName } : {}),
-      }))
-      reverseMcp = new ReverseMcpProxy({
-        sessionId,
-        leaseEpoch,
-        onHubCall: hubHandler,
-        ...(params.reverseMcpTools !== undefined ? { allowedTools: params.reverseMcpTools } : {}),
-      })
-      await reverseMcp.start()
+      const existingSessionProxy = this.#sessionReverseMcp.get(sessionId)
+      if (
+        existingSessionProxy !== undefined
+        && !existingSessionProxy.proxy.isClosed
+        && existingSessionProxy.leaseEpoch === leaseEpoch
+      ) {
+        reverseMcp = existingSessionProxy.proxy
+        reverseMcpSharedWithSession = true
+      } else {
+        reverseMcp = new ReverseMcpProxy({
+          sessionId,
+          leaseEpoch,
+          onHubCall: this.#createReverseMcpHubHandler(),
+          ...(params.reverseMcpTools !== undefined ? { allowedTools: params.reverseMcpTools } : {}),
+        })
+        await reverseMcp.start()
+      }
       sanitizedEnv['DSH_REVERSE_MCP_URL'] = reverseMcp.url
       sanitizedEnv['DSH_REVERSE_MCP_TOKEN'] = reverseMcp.bearerToken
     }
@@ -615,6 +703,7 @@ export class AcpRunnerManager {
       stepLease: ctx.stepLease ?? null,
       stepSecretValue: ctx.stepSecretValue ?? null,
       reverseMcp,
+      reverseMcpSharedWithSession,
       activeAbort: null,
       activeChild: null,
       turns: 0,
@@ -665,6 +754,12 @@ export class AcpRunnerManager {
       throw new ExecutionWorldError(
         'POLICY_DENIED',
         `ACP instance "${inst.agentInstanceId}" is ${inst.state} and cannot accept new prompts.`,
+      )
+    }
+    if (inst.state === 'running' || inst.activeAbort !== null || inst.activeChild !== null) {
+      throw new ExecutionWorldError(
+        'VERSION_CONFLICT',
+        `ACP instance "${inst.agentInstanceId}" already has an active prompt turn in flight.`,
       )
     }
     if (params.leaseEpoch !== undefined && params.leaseEpoch !== inst.leaseEpoch) {
@@ -754,7 +849,29 @@ export class AcpRunnerManager {
       }
 
       const timeoutMs = Math.max(500, params.timeoutMs ?? 30_000)
+      const maxOutputBytes = clampMaxOutputBytes(params.maxOutputBytes)
+      const emitStreamChunk = (channel: 'stdout' | 'stderr', text: string): void => {
+        if (params.onEvent === undefined || text.length === 0) return
+        if (channel === 'stderr') {
+          params.onEvent({
+            kind: 'acp_event',
+            agentInstanceId: inst.agentInstanceId,
+            eventJson: JSON.stringify({ stderr: text }),
+          })
+          return
+        }
+        params.onEvent({
+          kind: 'acp_event',
+          agentInstanceId: inst.agentInstanceId,
+          eventJson: JSON.stringify({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text },
+          }),
+        })
+      }
+
       let output: string
+      let outputTruncated = false
       if (inst.engineId === BUILTIN_ECHO_ENGINE_ID) {
         if (params.execCommand !== undefined) {
           const proc = await runLocalProcess(
@@ -764,14 +881,18 @@ export class AcpRunnerManager {
             inst.env,
             undefined,
             timeoutMs,
+            maxOutputBytes,
             abortController.signal,
             (child) => {
               inst.activeChild = child
             },
+            emitStreamChunk,
           )
           output = proc.stdout.length > 0 ? proc.stdout : proc.stderr
+          outputTruncated = proc.truncated
         } else {
           output = `[dsh-echo epoch=${inst.leaseEpoch}] ${params.prompt}`
+          emitStreamChunk('stdout', output)
         }
       } else {
         if (inst.command === undefined) {
@@ -784,10 +905,12 @@ export class AcpRunnerManager {
           inst.env,
           `${params.prompt}\n`,
           timeoutMs,
+          maxOutputBytes,
           abortController.signal,
           (child) => {
             inst.activeChild = child
           },
+          emitStreamChunk,
         )
         if (proc.exitCode !== 0 && proc.exitCode !== null) {
           throw new ExecutionWorldError(
@@ -796,6 +919,7 @@ export class AcpRunnerManager {
           )
         }
         output = proc.stdout
+        outputTruncated = proc.truncated
       }
 
       const elapsedMs = Math.max(0, Date.now() - startedMs)
@@ -822,6 +946,7 @@ export class AcpRunnerManager {
         leaseEpoch: inst.leaseEpoch,
         engineId: inst.engineId,
         output,
+        ...(outputTruncated ? { outputTruncated: true } : {}),
         ...(reverseMcpResponse !== undefined ? { reverseMcpResponse } : {}),
         ...(llmProxyStatus !== undefined ? { llmProxyStatus } : {}),
         walRecords: turnWalRecords,
@@ -895,6 +1020,261 @@ export class AcpRunnerManager {
   }
 
   /**
+   * Ensure a lease-scoped daemon-local loopback Reverse MCP proxy (`127.0.0.1:0/mcp`)
+   * exists for `sessionId` (`acp.ensureReverseMcp`).
+   */
+  async ensureReverseMcp(
+    params: {
+      readonly sessionId: string
+      readonly leaseEpoch?: number
+      readonly reverseMcpTools?: readonly string[]
+      readonly expiresAtMs?: number
+    },
+    ctx?: ExecutionCallContext,
+  ): Promise<{
+    readonly proxyId: string
+    readonly url: string
+    readonly endpoint: string
+    readonly reverseMcpEndpoint: string
+    readonly token: string
+    readonly bearerToken: string
+    readonly expiresAtMs: number
+    readonly sessionId: string
+    readonly leaseEpoch: number
+  }> {
+    this.#assertRunnerEnabled()
+    if (ctx?.policy !== undefined && ctx.policy.grantTier === 'read_only') {
+      throw new ExecutionWorldError('POLICY_DENIED', 'acp.ensureReverseMcp is forbidden under read_only execution grant.')
+    }
+    const sessionId = params.sessionId.trim()
+    if (sessionId.length === 0) {
+      throw new ExecutionWorldError('POLICY_DENIED', 'acp.ensureReverseMcp requires a non-empty sessionId.')
+    }
+    const leaseEpoch = params.leaseEpoch ?? 1
+    if (!Number.isSafeInteger(leaseEpoch) || leaseEpoch < 0) {
+      throw new ExecutionWorldError('POLICY_DENIED', `Invalid leaseEpoch: ${String(leaseEpoch)}`)
+    }
+    const expiresAtMs = typeof params.expiresAtMs === 'number' && Number.isFinite(params.expiresAtMs)
+      ? params.expiresAtMs
+      : Date.now() + 15 * 60_000
+
+    const existing = this.#sessionReverseMcp.get(sessionId)
+    if (existing !== undefined && !existing.proxy.isClosed && existing.leaseEpoch === leaseEpoch) {
+      return {
+        proxyId: existing.proxyId,
+        url: existing.proxy.url,
+        endpoint: existing.proxy.url,
+        reverseMcpEndpoint: existing.proxy.url,
+        token: existing.proxy.bearerToken,
+        bearerToken: existing.proxy.bearerToken,
+        expiresAtMs: existing.expiresAtMs,
+        sessionId: existing.sessionId,
+        leaseEpoch: existing.leaseEpoch,
+      }
+    }
+    if (existing !== undefined) {
+      this.#sessionReverseMcp.delete(sessionId)
+      await existing.proxy.close().catch(() => undefined)
+    }
+
+    const proxy = new ReverseMcpProxy({
+      sessionId,
+      leaseEpoch,
+      onHubCall: this.#createReverseMcpHubHandler(),
+      ...(params.reverseMcpTools !== undefined ? { allowedTools: params.reverseMcpTools } : {}),
+    })
+    await proxy.start()
+    const entry: ManagedSessionReverseMcp = {
+      proxyId: `rmcp_${randomBytes(6).toString('hex')}`,
+      sessionId,
+      leaseEpoch,
+      proxy,
+      expiresAtMs,
+    }
+    this.#sessionReverseMcp.set(sessionId, entry)
+    return {
+      proxyId: entry.proxyId,
+      url: proxy.url,
+      endpoint: proxy.url,
+      reverseMcpEndpoint: proxy.url,
+      token: proxy.bearerToken,
+      bearerToken: proxy.bearerToken,
+      expiresAtMs,
+      sessionId,
+      leaseEpoch,
+    }
+  }
+
+  /**
+   * Deliver a Hub response to an agent-initiated request (`acp.respond`).
+   */
+  respond(params: {
+    readonly agentInstanceId: string
+    readonly wireId: string | number
+    readonly result?: unknown
+    readonly error?: unknown
+  }): { readonly ok: true; readonly agentInstanceId: string; readonly wireId: string | number } {
+    this.#assertRunnerEnabled()
+    const inst = this.#instances.get(params.agentInstanceId)
+    if (inst === undefined) {
+      throw new ExecutionWorldError('NOT_FOUND', `ACP instance "${params.agentInstanceId}" was not found.`)
+    }
+    if (inst.state === 'disposed' || inst.state === 'fenced') {
+      throw new ExecutionWorldError('POLICY_DENIED', `ACP instance "${inst.agentInstanceId}" is ${inst.state}.`)
+    }
+    inst.updatedAtMs = Date.now()
+    return { ok: true, agentInstanceId: inst.agentInstanceId, wireId: params.wireId }
+  }
+
+  /**
+   * Handle an ACP session JSON-RPC control method (`acp.rpc`).
+   */
+  async rpc(
+    params: {
+      readonly agentInstanceId: string
+      readonly method: string
+      readonly params?: Readonly<Record<string, unknown>>
+    },
+    ctx?: ExecutionCallContext,
+  ): Promise<unknown> {
+    this.#assertRunnerEnabled()
+    const inst = this.#instances.get(params.agentInstanceId)
+    if (inst === undefined) {
+      throw new ExecutionWorldError('NOT_FOUND', `ACP instance "${params.agentInstanceId}" was not found.`)
+    }
+    if (inst.state === 'disposed' || inst.state === 'fenced') {
+      throw new ExecutionWorldError('POLICY_DENIED', `ACP instance "${inst.agentInstanceId}" is ${inst.state}.`)
+    }
+    const subParams = params.params ?? {}
+    switch (params.method) {
+      case 'initialize':
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: inst.engineId, version: '0.4.0' },
+          agentCapabilities: { loadSession: true },
+        }
+      case 'session/new':
+      case 'session/resume':
+      case 'session/load': {
+        inst.updatedAtMs = Date.now()
+        return {
+          sessionId: inst.sessionId,
+          ...(inst.modeId !== undefined ? { modes: { currentModeId: inst.modeId } } : {}),
+        }
+      }
+      case 'session/list': {
+        const cwdFilter = typeof subParams['cwd'] === 'string' ? subParams['cwd'] : undefined
+        return this.listSessions({ ...(cwdFilter !== undefined ? { cwd: cwdFilter } : {}) })
+      }
+      case 'session/set_mode': {
+        if (typeof subParams['modeId'] === 'string' && subParams['modeId'].trim().length > 0) {
+          inst.modeId = subParams['modeId'].trim()
+        }
+        inst.updatedAtMs = Date.now()
+        return { ok: true, ...(inst.modeId !== undefined ? { currentModeId: inst.modeId } : {}) }
+      }
+      case 'session/set_config_option': {
+        if (
+          subParams['configId'] === 'mode'
+          && typeof subParams['value'] === 'string'
+          && subParams['value'].trim().length > 0
+        ) {
+          inst.modeId = subParams['value'].trim()
+        }
+        inst.updatedAtMs = Date.now()
+        return { ok: true, ...(inst.modeId !== undefined ? { currentModeId: inst.modeId } : {}) }
+      }
+      case 'session/prompt': {
+        const rawPrompt = subParams['prompt']
+        const text = typeof rawPrompt === 'string'
+          ? rawPrompt
+          : Array.isArray(rawPrompt)
+            ? rawPrompt
+              .filter((b): b is { readonly type: string; readonly text: string } =>
+                typeof b === 'object' && b !== null && (b as Record<string, unknown>)['type'] === 'text' && typeof (b as Record<string, unknown>)['text'] === 'string',
+              )
+              .map(b => b.text)
+              .join('\n')
+            : ''
+        return this.prompt({ agentInstanceId: inst.agentInstanceId, prompt: text }, ctx)
+      }
+      case 'session/cancel':
+        return this.cancel(inst.agentInstanceId)
+      case 'session/close':
+      case 'session/delete':
+        return { ok: true }
+      default:
+        throw new ExecutionWorldError('UNSUPPORTED_CAPABILITY', `Unsupported ACP RPC method "${params.method}".`)
+    }
+  }
+
+  /**
+   * List active ACP sessions managed on this daemon (`acp.listSessions`).
+   */
+  listSessions(params: { readonly agentInstanceId?: string; readonly cwd?: string } = {}): {
+    readonly sessions: readonly {
+      readonly sessionId: string
+      readonly agentInstanceId: string
+      readonly engineId: string
+      readonly cwd: string
+      readonly state: string
+      readonly updatedAtMs: number
+    }[]
+  } {
+    const sessions: {
+      readonly sessionId: string
+      readonly agentInstanceId: string
+      readonly engineId: string
+      readonly cwd: string
+      readonly state: string
+      readonly updatedAtMs: number
+    }[] = []
+    let normalizedCwd = params.cwd
+    if (normalizedCwd !== undefined && normalizedCwd.length > 0) {
+      try {
+        normalizedCwd = realpathSync(normalizedCwd)
+      } catch (_err) {
+        // Keep raw cwd when path does not exist locally.
+      }
+    }
+    for (const inst of this.#instances.values()) {
+      if (inst.state === 'disposed' || inst.state === 'fenced') continue
+      if (params.agentInstanceId !== undefined && inst.agentInstanceId !== params.agentInstanceId) continue
+      if (normalizedCwd !== undefined && normalizedCwd.length > 0 && inst.cwd !== normalizedCwd && inst.cwd !== params.cwd) continue
+      sessions.push({
+        sessionId: inst.sessionId,
+        agentInstanceId: inst.agentInstanceId,
+        engineId: inst.engineId,
+        cwd: inst.cwd,
+        state: inst.state,
+        updatedAtMs: inst.updatedAtMs,
+      })
+    }
+    return { sessions }
+  }
+
+  /**
+   * Deliver a one-way ACP notification (`acp.notify`).
+   */
+  async notify(params: {
+    readonly agentInstanceId: string
+    readonly method: string
+    readonly params?: Readonly<Record<string, unknown>>
+  }): Promise<{ readonly ok: true; readonly cancelled?: boolean }> {
+    this.#assertRunnerEnabled()
+    const inst = this.#instances.get(params.agentInstanceId)
+    if (inst === undefined) {
+      throw new ExecutionWorldError('NOT_FOUND', `ACP instance "${params.agentInstanceId}" was not found.`)
+    }
+    if (params.method === 'session/cancel') {
+      const status = await this.cancel(inst.agentInstanceId)
+      return { ok: true, cancelled: status.state === 'cancelled' }
+    }
+    inst.updatedAtMs = Date.now()
+    return { ok: true }
+  }
+
+  /**
    * Immediately fence every ACP instance belonging to `sessionId` (and optionally `<= fencedEpoch`),
    * tearing down all loopback Reverse MCP proxies and wiping all in-memory LLM & step credentials.
    * @param sessionId - Target session identifier being fenced.
@@ -910,6 +1290,11 @@ export class AcpRunnerManager {
       await this.#teardownInstance(inst, 'fenced')
       fencedCount += 1
     }
+    const sessionProxy = this.#sessionReverseMcp.get(sessionId)
+    if (sessionProxy !== undefined && (fencedEpoch === undefined || sessionProxy.leaseEpoch <= fencedEpoch)) {
+      this.#sessionReverseMcp.delete(sessionId)
+      await sessionProxy.proxy.close().catch(() => undefined)
+    }
     return fencedCount
   }
 
@@ -918,9 +1303,11 @@ export class AcpRunnerManager {
    * @returns Promise resolving once all instances are torn down.
    */
   async disposeAll(): Promise<void> {
-    await Promise.all(
-      [...this.#instances.values()].map(inst => this.#teardownInstance(inst, 'disposed')),
-    )
+    await Promise.all([
+      ...[...this.#instances.values()].map(inst => this.#teardownInstance(inst, 'disposed')),
+      ...[...this.#sessionReverseMcp.values()].map(entry => entry.proxy.close().catch(() => undefined)),
+    ])
+    this.#sessionReverseMcp.clear()
   }
 
   /**
@@ -992,6 +1379,45 @@ export class AcpRunnerManager {
    */
   getWalRecords(sessionId: string): readonly AcpTurnWalRecord[] {
     return [...(this.#walBySession.get(sessionId) ?? [])]
+  }
+
+  /**
+   * Return the highest durably acknowledged Turn WAL sequence number for `(sessionId, leaseEpoch)`.
+   * @param sessionId - Target session identifier.
+   * @param leaseEpoch - Target session lease epoch.
+   * @returns Highest acknowledged sequence number (`0` if none acknowledged yet).
+   */
+  getAckedWalSeq(sessionId: string, leaseEpoch: number): number {
+    return this.#ackedWalSeqBySessionEpoch.get(`${sessionId}:${leaseEpoch}`) ?? 0
+  }
+
+  /**
+   * Return emitted Turn WAL records for `sessionId` not yet acknowledged by Cloud Hub.
+   * @param sessionId - Target session identifier.
+   * @returns Unacknowledged Turn WAL records in emission order.
+   */
+  getUnackedWalRecords(sessionId: string): readonly AcpTurnWalRecord[] {
+    const records = this.#walBySession.get(sessionId) ?? []
+    return records.filter(record => record.seq > this.getAckedWalSeq(record.sessionId, record.leaseEpoch))
+  }
+
+  /**
+   * Consume a Cloud Hub `wal_ack` frame, advancing durable sequence watermarks on success
+   * or immediately fencing the local ACP session when Hub reports `EPOCH_FENCED` / `MACHINE_MISMATCH`.
+   * @param ack - Inbound {@link WalAckFrame}.
+   */
+  handleWalAck(ack: WalAckFrame): void {
+    const key = `${ack.sessionId}:${ack.leaseEpoch}`
+    if (ack.ok) {
+      const prev = this.#ackedWalSeqBySessionEpoch.get(key) ?? 0
+      if (ack.seq > prev) {
+        this.#ackedWalSeqBySessionEpoch.set(key, ack.seq)
+      }
+      return
+    }
+    if (ack.reason === 'stale_lease_epoch' || ack.reason === 'session_not_leased') {
+      void this.fenceSession(ack.sessionId, ack.leaseEpoch).catch(() => undefined)
+    }
   }
 
   /**
@@ -1137,7 +1563,23 @@ export class AcpRunnerManager {
     if (inst.reverseMcp !== null) {
       const proxy = inst.reverseMcp
       inst.reverseMcp = null
-      await proxy.close()
+      if (!inst.reverseMcpSharedWithSession) {
+        await proxy.close()
+      } else {
+        const anotherActiveUsesProxy = [...this.#instances.values()].some(
+          other => other !== inst
+            && other.reverseMcp === proxy
+            && other.state !== 'disposed'
+            && other.state !== 'fenced',
+        )
+        if (!anotherActiveUsesProxy) {
+          const entry = this.#sessionReverseMcp.get(inst.sessionId)
+          if (entry?.proxy === proxy) {
+            this.#sessionReverseMcp.delete(inst.sessionId)
+          }
+          await proxy.close()
+        }
+      }
     }
 
     await this.#emitWal(inst, { type: terminalState === 'fenced' ? 'acp.fenced' : 'acp.disposed' })

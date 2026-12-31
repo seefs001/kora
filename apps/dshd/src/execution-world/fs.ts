@@ -27,6 +27,7 @@ import {
   assertPathAccess,
   PolicyViolationError,
   resolvePathWithAncestorRealpath,
+  type ResolvedPathAccess,
 } from '../policy.ts'
 import { ExecutionWorldError, type ExecutionCallContext } from './errors.ts'
 
@@ -166,6 +167,15 @@ function assertVersionMatches(
   }
 }
 
+function assertLocalFilesystemTarget(rawPath: string, access: ResolvedPathAccess, operation: string): void {
+  if (rawPath.trim().startsWith('dshfs://') || access.realPath.startsWith('dshfs://')) {
+    throw new PolicyViolationError(
+      'POLICY_DENIED',
+      `Local filesystem RPC "${operation}" cannot access Hub-authoritative URI "${access.realPath}" via node:fs; use the Remote DSH-FS RPC proxy (dshfs.*) instead.`,
+    )
+  }
+}
+
 /**
  * Stat a file or directory under strict policy enforcement, returning {@link DaemonFsVersion} for regular files.
  * @param params - Target path parameter.
@@ -181,6 +191,7 @@ export async function handleFsStat(
     profileDir: ctx.profileDir,
     fallbackRoot: ctx.fallbackRoot,
   })
+  assertLocalFilesystemTarget(params.path, access, 'fs.stat')
   try {
     const info = await lstat(access.realPath)
     const kind = info.isFile()
@@ -239,6 +250,7 @@ export async function handleFsReadFile(
     profileDir: ctx.profileDir,
     fallbackRoot: ctx.fallbackRoot,
   })
+  assertLocalFilesystemTarget(params.path, access, 'fs.readFile')
   const [rawBytes, fileStat] = await Promise.all([
     readFile(access.realPath),
     stat(access.realPath),
@@ -301,6 +313,7 @@ export async function handleFsWriteFile(
     profileDir: ctx.profileDir,
     fallbackRoot: ctx.fallbackRoot,
   })
+  assertLocalFilesystemTarget(params.path, access, 'fs.writeFile')
 
   if (params.expectedVersion !== undefined) {
     let actual: DaemonFsVersion | null = null
@@ -347,6 +360,7 @@ export async function handleFsMkdir(
     profileDir: ctx.profileDir,
     fallbackRoot: ctx.fallbackRoot,
   })
+  assertLocalFilesystemTarget(params.path, access, 'fs.mkdir')
   await mkdir(access.realPath, { recursive: params.recursive ?? true })
   return { path: access.realPath, created: true }
 }
@@ -366,6 +380,7 @@ export async function handleFsReaddir(
     profileDir: ctx.profileDir,
     fallbackRoot: ctx.fallbackRoot,
   })
+  assertLocalFilesystemTarget(params.path, access, 'fs.readdir')
   const dirents = await readdir(access.realPath, { withFileTypes: true })
   dirents.sort((left, right) => left.name.localeCompare(right.name))
   const maxEntries = params.limit !== undefined ? Math.max(0, params.limit) : dirents.length
@@ -464,6 +479,7 @@ export async function handleFsRm(
     profileDir: ctx.profileDir,
     fallbackRoot: ctx.fallbackRoot,
   })
+  assertLocalFilesystemTarget(params.path, access, 'fs.rm')
   if (params.recursive === true) {
     await assertNoProtectedDescendant(access.realPath, ctx, 'fs.rm')
   }
@@ -509,6 +525,8 @@ export async function handleFsRename(
       fallbackRoot: ctx.fallbackRoot,
     }),
   ])
+  assertLocalFilesystemTarget(params.from, fromAccess, 'fs.rename')
+  assertLocalFilesystemTarget(params.to, toAccess, 'fs.rename')
   await assertNoProtectedDescendant(fromAccess.realPath, ctx, 'fs.rename')
   await assertNoProtectedDescendant(toAccess.realPath, ctx, 'fs.rename')
   await rename(fromAccess.realPath, toAccess.realPath)

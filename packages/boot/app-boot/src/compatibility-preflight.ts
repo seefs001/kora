@@ -15,6 +15,7 @@ import { evaluatePluginCompatibility, pluginCompatibilityWarning } from './plugi
 import { readProfileCompatibility } from './profile-compatibility.ts'
 import { includeFilename } from './include-filename.ts'
 import { isGroupRow } from './group-row.ts'
+import { reconcilePresetPatchInheritance } from './patch-inheritance.ts'
 
 function readManifest(filename: string): object {
   return JSON.parse(readFileSync(filename, 'utf8')) as object
@@ -182,7 +183,9 @@ export function prepareProfilePatches(
   ctx: Context, patches: PatchOptions[], parentURL: string, binName = 'dsh',
 ): PatchOptions[] {
   if (ctx.get('profileContext') === undefined) return patches
-  const entries = applyEntryPatches([], structuredClone(patches), patchWarning(ctx)).data
+  const warn = patchWarning(ctx)
+  const entries = applyEntryPatches([], structuredClone(patches), warn).data
+  reconcilePresetPatchInheritance(entries, patches, (message) => { ctx.logger.warn(message) }, binName)
   const rows = prepareProfileEntries(ctx, entries, parentURL, binName)
   return rows.length === 0 ? [] : [{ insert: rows }]
 }

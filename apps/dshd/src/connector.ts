@@ -11,7 +11,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { chmod, unlink } from 'node:fs/promises'
 import { createServer, type Server, type Socket } from 'node:net'
-import { hostname, networkInterfaces } from 'node:os'
+import { homedir, hostname, networkInterfaces } from 'node:os'
 import WebSocket from 'ws'
 import {
   assertSafeHubOrigin,
@@ -19,13 +19,19 @@ import {
   computeReconnectDelayMs,
   createNoiseNKInitiator,
   DAEMON_WS_CLOSE_CODES,
+  decodePtyV10Frame,
   DEFAULT_SCRUBBED_MEMORY_ENV_KEYS,
   decodeWireFrame,
   derivePairingSas,
   encodeLengthPrefixed,
+  encodePtyV10Frame,
   encodeWireFrame,
   GRACEFUL_SHUTDOWN_FENCE_MS,
   LengthPrefixedFrameDecoder,
+  PTY_V10_CREDIT_WINDOW_BYTES,
+  PTY_V10_FRAME_KINDS,
+  RELAY_PREIMAGE_PREFIX,
+  RELAY_ROUTE_DOMAIN,
   RTT_HYSTERESIS_CONFIG,
   shouldSwitchTransportCandidate,
   signAuthHelloProof,
@@ -42,11 +48,14 @@ import {
   type ExecutionPolicyPayload,
   type MachineCapabilities,
   type NoiseTransportSession,
+  type PairingRelayBootstrap,
   type PtyWireFrame,
   type RpcReqFrame,
   type RpcResFrame,
+  type RpcStreamFrame,
   type RttHysteresisConfig,
   type SafeHubOriginOptions,
+  type StepCredentialLease,
   type TransportEndpoint,
   type WalAckFrame,
   type WalAppendFrame,
@@ -119,6 +128,44 @@ export function buildDaemonWsUrl(hubUrl: string, originOptions: SafeHubOriginOpt
   const parsed = assertSafeHubOrigin(hubUrl, originOptions)
   const wsProtocol = parsed.protocol === 'http:' ? 'ws:' : 'wss:'
   return `${wsProtocol}//${parsed.host}${DAEMON_WS_PATH}`
+}
+
+/** Built WebSocket URL + stateless preimage headers for dialing a blind `dsh-relay` endpoint as `role: 'daemon'`. */
+export interface RelayDialSpec {
+  readonly url: string
+  readonly headers: Readonly<Record<string, string>>
+}
+
+/**
+ * Build the WebSocket URL (`/relay/v1/:routeId`) and stateless `RouteAuthV1` headers for
+ * connecting `dshd` to a zero-DB `dsh-relay` endpoint without ever placing secrets in query strings.
+ * @param relay - Paired relay bootstrap parameters (`relayUrl`, `routeId`, `routeSecretB64Url`).
+ * @param carrierEpoch - Monotonic daemon connection epoch (`>= 1`).
+ * @param originOptions - Optional origin validation overrides (e.g. `allowLoopback: true` for local/E2E).
+ * @returns Concrete relay WebSocket URL and authorization/role/epoch headers.
+ */
+export function buildRelayDialSpec(
+  relay: PairingRelayBootstrap,
+  carrierEpoch: number,
+  originOptions: SafeHubOriginOptions = {},
+): RelayDialSpec {
+  const raw = relay.relayUrl.trim()
+  const normalizedForOriginCheck = raw.startsWith('wss://')
+    ? `https://${raw.slice('wss://'.length)}`
+    : raw.startsWith('ws://')
+      ? `http://${raw.slice('ws://'.length)}`
+      : raw
+  const parsed = assertSafeHubOrigin(normalizedForOriginCheck, originOptions)
+  const wsProtocol = parsed.protocol === 'http:' ? 'ws:' : 'wss:'
+  const safeEpoch = Math.max(1, Math.floor(carrierEpoch))
+  return {
+    url: `${wsProtocol}//${parsed.host}/relay/v1/${relay.routeId}`,
+    headers: {
+      Authorization: `Bearer ${RELAY_PREIMAGE_PREFIX}${relay.routeSecretB64Url}`,
+      'x-dsh-relay-role': 'daemon',
+      'x-dsh-relay-epoch': String(safeEpoch),
+    },
+  }
 }
 
 /** Configurable heartbeat parameters (defaults to {@link UNIFIED_HEARTBEAT_CONFIG}). */
@@ -309,6 +356,10 @@ export interface DaemonConnectorOptions {
   readonly profile?: DaemonRuntimeProfile
   /** Optional callback fired when Cloud Hub acknowledges or rejects a `wal_append` frame. */
   readonly onWalAck?: (frame: WalAckFrame) => void
+  /** Drain window in milliseconds allowing in-flight RPCs on a previous MBB carrier to complete (default `5_000`). */
+  readonly mbbDrainWindowMs?: number
+  /** Retransmission interval in milliseconds for unacknowledged Turn WAL frames (default `2_000`). */
+  readonly walRetryIntervalMs?: number
 }
 
 interface ActiveCarrier {
@@ -319,6 +370,9 @@ interface ActiveCarrier {
   readonly session: NoiseTransportSession
   readonly handshakeHashHex: string
   readonly ack: AuthAckFrame
+  inFlightRpcs: number
+  draining: boolean
+  drainTimer: ReturnType<typeof setTimeout> | null
 }
 
 interface OpenedNoiseCarrier {
@@ -370,6 +424,7 @@ export async function openAuthenticatedNoiseCarrier(options: {
   readonly handshakeTimeoutMs?: number
   readonly profile?: DaemonRuntimeProfile
   readonly detectedAcpEngines?: readonly string[]
+  readonly wsHeaders?: Readonly<Record<string, string>>
 }): Promise<OpenedNoiseCarrier> {
   const carrierId = options.carrierId ?? `car_${randomBytes(6).toString('hex')}`
   const initiator = createNoiseNKInitiator({ responderStaticPubHex: options.hubNoisePubHex })
@@ -403,7 +458,9 @@ export async function openAuthenticatedNoiseCarrier(options: {
   const timeoutMs = Math.max(2_000, options.handshakeTimeoutMs ?? 15_000)
 
   return new Promise<OpenedNoiseCarrier>((resolvePromise, rejectPromise) => {
-    const ws = new WebSocket(options.url)
+    const ws = options.wsHeaders !== undefined
+      ? new WebSocket(options.url, { headers: { ...options.wsHeaders } })
+      : new WebSocket(options.url)
     let phase: 'noise_msg2' | 'auth_ack' | 'done' = 'noise_msg2'
     let noiseSession: NoiseTransportSession | undefined
     let handshakeHashHex = ''
@@ -650,6 +707,102 @@ export async function openAuthenticatedNoiseCarrier(options: {
   })
 }
 
+interface PendingConnectorPing {
+  readonly seq: number
+  readonly sentAtMs: number
+  readonly deadlineMs: number
+  missed: boolean
+}
+
+interface PendingOutboundRpc {
+  readonly carrier: ActiveCarrier
+  readonly resolve: (result: unknown) => void
+  readonly reject: (err: Error) => void
+  readonly timer: ReturnType<typeof setTimeout>
+}
+
+interface PendingWalEntry {
+  readonly key: string
+  readonly frame: WalAppendFrame
+  readonly enqueuedAtMs: number
+  lastSentAtMs: number
+  attempts: number
+}
+
+const MAX_PENDING_WAL_ENTRIES = 4_096
+const DEFAULT_MBB_DRAIN_WINDOW_MS = 5_000
+const DEFAULT_WAL_RETRY_INTERVAL_MS = 2_000
+const STEP_CREDENTIAL_SECRET_PARAM_KEY = '__dshStepCredentialSecret' as const
+
+function walEntryKey(sessionId: string, leaseEpoch: number, seq: number): string {
+  return `${sessionId}:${String(leaseEpoch)}:${String(seq)}`
+}
+
+function extractAndStripStepCredentialSecret(
+  params: Readonly<Record<string, unknown>>,
+  stepLease?: StepCredentialLease,
+): { readonly cleanParams: Readonly<Record<string, unknown>>; readonly stepSecretValue?: string } {
+  const hasCarrierKey = Object.prototype.hasOwnProperty.call(params, STEP_CREDENTIAL_SECRET_PARAM_KEY)
+  const rawFromParams = hasCarrierKey ? params[STEP_CREDENTIAL_SECRET_PARAM_KEY] : undefined
+  const secretFromParams = typeof rawFromParams === 'string' && rawFromParams.length > 0
+    ? rawFromParams
+    : undefined
+  const secretFromLease = typeof stepLease?.secretValue === 'string' && stepLease.secretValue.length > 0
+    ? stepLease.secretValue
+    : undefined
+  const stepSecretValue = secretFromParams ?? secretFromLease
+  if (!hasCarrierKey) {
+    return stepSecretValue !== undefined
+      ? { cleanParams: params, stepSecretValue }
+      : { cleanParams: params }
+  }
+  const clean: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(params)) {
+    if (k === STEP_CREDENTIAL_SECRET_PARAM_KEY) continue
+    clean[k] = v
+  }
+  return stepSecretValue !== undefined
+    ? { cleanParams: clean, stepSecretValue }
+    : { cleanParams: clean }
+}
+
+function validateStepCredentialLeaseFailClosed(
+  stepLease: StepCredentialLease | undefined,
+  stepSecretValue: string | undefined,
+  nowMs: number = Date.now(),
+): { readonly code: 'POLICY_DENIED' | 'POLICY_EXPIRED'; readonly message: string } | null {
+  if (stepLease === undefined) return null
+  const persistence: string = stepLease.persistence
+  if (persistence !== 'memory_only_no_disk') {
+    return { code: 'POLICY_DENIED', message: 'Step credential lease must enforce memory_only_no_disk.' }
+  }
+  if (nowMs >= stepLease.expiresAtMs) {
+    return { code: 'POLICY_EXPIRED', message: `Step credential lease ${stepLease.leaseId} has expired.` }
+  }
+  if (typeof stepSecretValue !== 'string' || stepSecretValue.length === 0) {
+    return {
+      code: 'POLICY_DENIED',
+      message: `Step credential lease ${stepLease.leaseId} is missing its required in-memory secret value.`,
+    }
+  }
+  return null
+}
+
+interface ActivePtyBridgeEntry {
+  readonly ptyId: string
+  readonly requestId: string
+  readonly carrier: ActiveCarrier
+  readonly observe: boolean
+  sessionIdHash: number
+  handle: AttachedPtyHandle | null
+  offData: (() => void) | null
+  offExit: (() => void) | null
+  offDisconnect: (() => void) | null
+  streamSeq: number
+  closed: boolean
+  finish: (result: unknown, error?: { readonly code: string; readonly message: string }) => void
+}
+
 /**
  * Persistent outbound WSS connector managing Noise_NK encryption, Make-Before-Break path
  * migration, unified heartbeat + wake drift grace, reconnect backoff, and graceful shutdown fencing.
@@ -657,15 +810,25 @@ export async function openAuthenticatedNoiseCarrier(options: {
 export class DaemonConnector {
   readonly #options: DaemonConnectorOptions
   readonly #heartbeat: HeartbeatTimingConfig
+  readonly #mbbDrainWindowMs: number
+  readonly #walRetryIntervalMs: number
   readonly #rttTracker = new TransportRttTracker()
   #status: ConnectorStatus = 'idle'
   #carrierEpoch: number
   #minAuthEpoch: number
   #active: ActiveCarrier | null = null
+  readonly #drainingCarriers = new Set<ActiveCarrier>()
   #reconnectAttempt = 0
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null
   #pingTimer: ReturnType<typeof setInterval> | null = null
   #pingTimeoutTimer: ReturnType<typeof setTimeout> | null = null
+  #walRetryTimer: ReturnType<typeof setInterval> | null = null
+  readonly #pendingPings: PendingConnectorPing[] = []
+  readonly #pendingOutboundRpcs = new Map<string, PendingOutboundRpc>()
+  readonly #pendingWal = new Map<string, PendingWalEntry>()
+  readonly #attachedPtys = new Map<string, ActivePtyBridgeEntry>()
+  #lastPongAtMs = 0
+  #oldestUnackedPingSentAtMs: number | null = null
   #pingSeq = 0
   #consecutiveMisses = 0
   #lastTickMs = 0
@@ -681,6 +844,12 @@ export class DaemonConnector {
     this.#options = options
     this.#carrierEpoch = Math.max(0, options.hubPin.carrierEpoch)
     this.#minAuthEpoch = Math.max(0, options.hubPin.minAuthEpoch ?? 0)
+    this.#mbbDrainWindowMs = options.mbbDrainWindowMs !== undefined
+      ? Math.max(0, Math.floor(options.mbbDrainWindowMs))
+      : DEFAULT_MBB_DRAIN_WINDOW_MS
+    this.#walRetryIntervalMs = options.walRetryIntervalMs !== undefined
+      ? Math.max(50, Math.floor(options.walRetryIntervalMs))
+      : DEFAULT_WAL_RETRY_INTERVAL_MS
     this.#heartbeat = {
       pingIntervalMs: options.heartbeat?.pingIntervalMs ?? UNIFIED_HEARTBEAT_CONFIG.pingIntervalMs,
       pingTimeoutMs: options.heartbeat?.pingTimeoutMs ?? UNIFIED_HEARTBEAT_CONFIG.pingTimeoutMs,
@@ -688,6 +857,20 @@ export class DaemonConnector {
       wakeDriftGraceMs: options.heartbeat?.wakeDriftGraceMs ?? UNIFIED_HEARTBEAT_CONFIG.wakeDriftGraceMs,
       gracefulShutdownFenceMs: options.heartbeat?.gracefulShutdownFenceMs ?? GRACEFUL_SHUTDOWN_FENCE_MS,
     }
+    // Wire authenticated bidirectional reverse-RPC forwarding for ACP Reverse MCP calls
+    // unless the caller explicitly supplied a custom onReverseMcpCall handler on the router.
+    this.#options.router.setReverseMcpHandler(
+      async call => this.sendReverseRpc('reverseMcp.call', {
+        sessionId: call.sessionId,
+        leaseEpoch: call.leaseEpoch,
+        id: call.id,
+        method: call.method,
+        ...(call.params !== undefined ? { params: call.params } : {}),
+        ...(call.toolName !== undefined ? { toolName: call.toolName } : {}),
+        mcpDepth: call.mcpDepth,
+      }),
+      { onlyIfUnset: true },
+    )
   }
 
   /** RTT hysteresis tracker evaluating candidate transport promotions. */
@@ -755,8 +938,12 @@ export class DaemonConnector {
     })
 
     try {
+      const relaySpec = endpointKind === 'public_relay_rt' && this.#options.hubPin.relay !== undefined
+        ? buildRelayDialSpec(this.#options.hubPin.relay, nextEpoch, this.#options.originOptions)
+        : undefined
       const opened = await openAuthenticatedNoiseCarrier({
-        url: candidateUrl,
+        url: relaySpec !== undefined ? relaySpec.url : candidateUrl,
+        ...(relaySpec !== undefined ? { wsHeaders: relaySpec.headers } : {}),
         identity: this.#options.identity,
         hubId: this.#options.hubPin.hubId,
         hubEd25519PubHex: this.#options.hubPin.hubEd25519PubHex,
@@ -791,6 +978,15 @@ export class DaemonConnector {
         session: opened.session,
         handshakeHashHex: opened.handshakeHashHex,
         ack: opened.ack,
+        inFlightRpcs: 0,
+        draining: false,
+        drainTimer: null,
+      }
+
+      const hasPendingWorkOnPrevious = previous.inFlightRpcs > 0 || this.#hasOutboundRpcsOnCarrier(previous)
+      if (hasPendingWorkOnPrevious && this.#mbbDrainWindowMs > 0) {
+        previous.draining = true
+        this.#drainingCarriers.add(previous)
       }
 
       this.#bindActiveCarrier(promoted, opened.takeBufferedFrames)
@@ -803,12 +999,24 @@ export class DaemonConnector {
       })
 
       this.#rttTracker.reset()
-      previous.ws.close(1000, 'mbb_promoted')
+      if (previous.draining) {
+        if (previous.inFlightRpcs === 0 && !this.#hasOutboundRpcsOnCarrier(previous)) {
+          this.#finishDrainingCarrier(previous)
+        } else {
+          previous.drainTimer = setTimeout(() => {
+            this.#finishDrainingCarrier(previous)
+          }, this.#mbbDrainWindowMs)
+          previous.drainTimer.unref()
+        }
+      } else {
+        previous.ws.close(1000, 'mbb_promoted')
+      }
       void this.#options.logger?.info('transport', 'Make-Before-Break carrier promoted', {
         promotedCarrierId: promoted.carrierId,
         previousCarrierId: previous.carrierId,
         carrierEpoch: promoted.carrierEpoch,
         endpointKind,
+        drainingPrevious: previous.draining,
       })
       return true
     } catch (error: unknown) {
@@ -840,6 +1048,16 @@ export class DaemonConnector {
 
     const current = this.#active
     this.#active = null
+    if (this.#walRetryTimer !== null) {
+      clearInterval(this.#walRetryTimer)
+      this.#walRetryTimer = null
+    }
+    for (const draining of [...this.#drainingCarriers]) {
+      this.#finishDrainingCarrier(draining, 1000, reason)
+    }
+    this.#rejectAllOutboundRpcs(new Error(`Daemon connector stopping (${reason}).`))
+    this.#detachAllPtyBridges(current, false)
+    this.#options.router.setReverseMcpHandler(undefined, { onlyIfUnset: true })
     if (current !== null && current.ws.readyState === WebSocket.OPEN) {
       const fenceMs = this.#heartbeat.gracefulShutdownFenceMs
       try {
@@ -875,17 +1093,253 @@ export class DaemonConnector {
   }
 
   /**
-   * Transmit an Append-Only Turn WAL frame (`wal_append`) over the active Noise_NK carrier.
-   * Returns `false` if no active carrier is connected (caller retains record for replay).
+   * Send an outbound bidirectional reverse RPC (`rpc_req`) to Cloud Hub over the active
+   * Noise_NK carrier and await its correlated `rpc_res` reply.
+   * @param method - Hub reverse RPC method (e.g. `reverseMcp.call`, `daemon.reportNodeMetadata`, `dshfs.read`).
+   * @param params - JSON-serializable parameters.
+   * @param timeoutMs - Request timeout in milliseconds (default 30s).
+   * @returns Structured result returned by Cloud Hub.
+   */
+  async sendReverseRpc(
+    method: string,
+    params: Readonly<Record<string, unknown>>,
+    timeoutMs: number = 30_000,
+  ): Promise<unknown> {
+    const carrier = this.#active
+    if (carrier === null || carrier.ws.readyState !== WebSocket.OPEN) {
+      throw new Error(`Cannot invoke Hub reverse RPC "${method}" while disconnected from Cloud Hub.`)
+    }
+    const id = `rev_${randomBytes(8).toString('hex')}`
+    const safeTimeoutMs = Math.max(500, Math.floor(timeoutMs))
+    const frame: RpcReqFrame = {
+      type: 'rpc_req',
+      id,
+      method,
+      params,
+      deadlineMs: Date.now() + safeTimeoutMs,
+      carrierEpoch: carrier.carrierEpoch,
+    }
+    return new Promise<unknown>((resolvePromise, rejectPromise) => {
+      const timer = setTimeout(() => {
+        this.#pendingOutboundRpcs.delete(id)
+        rejectPromise(new Error(`Hub reverse RPC "${method}" timed out after ${safeTimeoutMs}ms.`))
+      }, safeTimeoutMs)
+      timer.unref()
+
+      this.#pendingOutboundRpcs.set(id, {
+        carrier,
+        resolve: resolvePromise,
+        reject: rejectPromise,
+        timer,
+      })
+
+      try {
+        this.#sendFrame(carrier, frame)
+      } catch (err: unknown) {
+        clearTimeout(timer)
+        this.#pendingOutboundRpcs.delete(id)
+        rejectPromise(err instanceof Error ? err : new Error(String(err)))
+      }
+    })
+  }
+
+  /**
+   * Queue and transmit an Append-Only Turn WAL frame (`wal_append`) over the active Noise_NK carrier.
+   * Retained in a `(sessionId, leaseEpoch, seq)` retransmission queue until durably confirmed by `wal_ack`.
    * @param frame - Complete {@link WalAppendFrame}.
-   * @returns `true` if queued onto an open Noise_NK carrier, `false` otherwise.
+   * @returns `true` if sent immediately onto an open Noise_NK carrier, `false` if buffered for replay.
    */
   sendWalAppend(frame: WalAppendFrame): boolean {
+    const key = walEntryKey(frame.sessionId, frame.leaseEpoch, frame.seq)
+    const nowMs = Date.now()
+    if (!this.#pendingWal.has(key)) {
+      if (this.#pendingWal.size >= MAX_PENDING_WAL_ENTRIES) {
+        const oldestKey = this.#pendingWal.keys().next().value
+        if (oldestKey !== undefined) this.#pendingWal.delete(oldestKey)
+      }
+      this.#pendingWal.set(key, {
+        key,
+        frame,
+        enqueuedAtMs: nowMs,
+        lastSentAtMs: 0,
+        attempts: 0,
+      })
+    }
+    this.#ensureWalRetryTimer()
+    const entry = this.#pendingWal.get(key)
     if (this.#active === null || this.#active.ws.readyState !== WebSocket.OPEN) {
       return false
     }
-    this.#sendFrame(this.#active, frame)
-    return true
+    try {
+      this.#sendFrame(this.#active, frame)
+      if (entry !== undefined) {
+        entry.lastSentAtMs = nowMs
+        entry.attempts += 1
+      }
+      return true
+    } catch (_sendErr) {
+      return false
+    }
+  }
+
+  /** Number of Turn WAL entries currently awaiting `wal_ack` confirmation. */
+  getPendingWalCount(): number {
+    return this.#pendingWal.size
+  }
+
+  /** Snapshot of pending unacknowledged Turn WAL frames ordered by `(sessionId, leaseEpoch, seq)`. */
+  getPendingWalFrames(): readonly WalAppendFrame[] {
+    return this.#sortedPendingWalEntries().map(entry => entry.frame)
+  }
+
+  /**
+   * Retransmit unacknowledged Turn WAL frames in strict `(sessionId, leaseEpoch, seq)` order.
+   * @param force - When `true`, resend immediately regardless of retry interval (used on carrier reconnect).
+   * @returns Number of frames sent onto the active carrier.
+   */
+  flushPendingWal(force = false): number {
+    const carrier = this.#active
+    if (carrier === null || carrier.ws.readyState !== WebSocket.OPEN || this.#pendingWal.size === 0) {
+      return 0
+    }
+    const nowMs = Date.now()
+    let sent = 0
+    for (const entry of this.#sortedPendingWalEntries()) {
+      if (!force && entry.lastSentAtMs > 0 && (nowMs - entry.lastSentAtMs) < this.#walRetryIntervalMs) {
+        continue
+      }
+      try {
+        this.#sendFrame(carrier, entry.frame)
+        entry.lastSentAtMs = nowMs
+        entry.attempts += 1
+        sent += 1
+      } catch (_sendErr) {
+        break
+      }
+    }
+    return sent
+  }
+
+  #sortedPendingWalEntries(): PendingWalEntry[] {
+    return [...this.#pendingWal.values()].sort((a, b) => {
+      if (a.frame.sessionId !== b.frame.sessionId) {
+        return a.frame.sessionId < b.frame.sessionId ? -1 : 1
+      }
+      if (a.frame.leaseEpoch !== b.frame.leaseEpoch) {
+        return a.frame.leaseEpoch - b.frame.leaseEpoch
+      }
+      return a.frame.seq - b.frame.seq
+    })
+  }
+
+  #ensureWalRetryTimer(): void {
+    if (this.#walRetryTimer !== null || this.#stopping) return
+    this.#walRetryTimer = setInterval(() => {
+      if (this.#pendingWal.size === 0) {
+        if (this.#walRetryTimer !== null) {
+          clearInterval(this.#walRetryTimer)
+          this.#walRetryTimer = null
+        }
+        return
+      }
+      this.flushPendingWal(false)
+    }, this.#walRetryIntervalMs)
+    this.#walRetryTimer.unref()
+  }
+
+  #consumeWalAck(ack: WalAckFrame): void {
+    if (ack.ok) {
+      for (const [key, entry] of this.#pendingWal) {
+        if (
+          entry.frame.sessionId === ack.sessionId
+          && entry.frame.leaseEpoch === ack.leaseEpoch
+          && entry.frame.seq <= ack.seq
+        ) {
+          this.#pendingWal.delete(key)
+        }
+      }
+    } else if (
+      ack.reason === 'stale_lease_epoch'
+      || ack.reason === 'session_not_leased'
+    ) {
+      for (const [key, entry] of this.#pendingWal) {
+        if (
+          entry.frame.sessionId === ack.sessionId
+          && entry.frame.leaseEpoch <= ack.leaseEpoch
+        ) {
+          this.#pendingWal.delete(key)
+        }
+      }
+    } else if (ack.reason === 'non_contiguous_seq') {
+      this.flushPendingWal(true)
+    }
+
+    if (this.#pendingWal.size === 0 && this.#walRetryTimer !== null) {
+      clearInterval(this.#walRetryTimer)
+      this.#walRetryTimer = null
+    }
+    this.#options.onWalAck?.(ack)
+  }
+
+  #hasOutboundRpcsOnCarrier(carrier: ActiveCarrier): boolean {
+    for (const pending of this.#pendingOutboundRpcs.values()) {
+      if (pending.carrier === carrier) return true
+    }
+    return false
+  }
+
+  #finishDrainingCarrier(carrier: ActiveCarrier, code = 1000, reason = 'mbb_promoted'): void {
+    if (carrier.drainTimer !== null) {
+      clearTimeout(carrier.drainTimer)
+      carrier.drainTimer = null
+    }
+    carrier.draining = false
+    this.#drainingCarriers.delete(carrier)
+    if (carrier.ws.readyState === WebSocket.OPEN || carrier.ws.readyState === WebSocket.CONNECTING) {
+      try {
+        carrier.ws.close(code, reason)
+      } catch (_err) {
+        carrier.ws.terminate()
+      }
+    }
+  }
+
+  async #openDirectOrRelayCarrier(attemptEpoch: number): Promise<OpenedNoiseCarrier> {
+    const directUrl = buildDaemonWsUrl(this.#options.hubPin.hubUrl, this.#options.originOptions)
+    const baseOpen = {
+      identity: this.#options.identity,
+      hubId: this.#options.hubPin.hubId,
+      hubEd25519PubHex: this.#options.hubPin.hubEd25519PubHex,
+      hubNoisePubHex: this.#options.hubPin.hubNoisePubHex,
+      carrierEpoch: attemptEpoch,
+      ...(this.#options.hubPin.label !== undefined ? { label: this.#options.hubPin.label } : {}),
+      tags: this.#options.hubPin.tags,
+      credentialSecret: this.#options.hubPin.credentialSecret,
+      ...(this.#options.hubPin.destroyEpoch !== undefined ? { destroyEpoch: this.#options.hubPin.destroyEpoch } : {}),
+      ...(this.#options.profile !== undefined ? { profile: this.#options.profile } : {}),
+    }
+
+    try {
+      return await openAuthenticatedNoiseCarrier({
+        url: directUrl,
+        ...baseOpen,
+      })
+    } catch (directError: unknown) {
+      const relay = this.#options.hubPin.relay
+      if (relay === undefined) {
+        throw directError
+      }
+      const relaySpec = buildRelayDialSpec(relay, attemptEpoch, this.#options.originOptions)
+      void this.#options.logger?.warn('transport', 'Direct Hub WSS connect failed; falling back to blind dsh-relay', {
+        routeId: relay.routeId,
+        directError: directError instanceof Error ? directError.message : String(directError),
+      })
+      return openAuthenticatedNoiseCarrier({
+        url: relaySpec.url,
+        wsHeaders: relaySpec.headers,
+        ...baseOpen,
+      })
+    }
   }
 
   async #connectOnce(): Promise<void> {
@@ -894,21 +1348,8 @@ export class DaemonConnector {
     this.#carrierEpoch += 1
     const attemptEpoch = this.#carrierEpoch
 
-    const targetUrl = buildDaemonWsUrl(this.#options.hubPin.hubUrl, this.#options.originOptions)
     try {
-      const opened = await openAuthenticatedNoiseCarrier({
-        url: targetUrl,
-        identity: this.#options.identity,
-        hubId: this.#options.hubPin.hubId,
-        hubEd25519PubHex: this.#options.hubPin.hubEd25519PubHex,
-        hubNoisePubHex: this.#options.hubPin.hubNoisePubHex,
-        carrierEpoch: attemptEpoch,
-        ...(this.#options.hubPin.label !== undefined ? { label: this.#options.hubPin.label } : {}),
-        tags: this.#options.hubPin.tags,
-        credentialSecret: this.#options.hubPin.credentialSecret,
-        ...(this.#options.hubPin.destroyEpoch !== undefined ? { destroyEpoch: this.#options.hubPin.destroyEpoch } : {}),
-        ...(this.#options.profile !== undefined ? { profile: this.#options.profile } : {}),
-      })
+      const opened = await this.#openDirectOrRelayCarrier(attemptEpoch)
 
       if (this.#isStopping()) {
         opened.takeBufferedFrames()
@@ -945,6 +1386,9 @@ export class DaemonConnector {
         session: opened.session,
         handshakeHashHex: opened.handshakeHashHex,
         ack: opened.ack,
+        inFlightRpcs: 0,
+        draining: false,
+        drainTimer: null,
       }, opened.takeBufferedFrames)
       void this.#options.logger?.info('transport', 'Connected to Cloud Hub over Noise_NK WSS', {
         carrierId: opened.carrierId,
@@ -965,7 +1409,9 @@ export class DaemonConnector {
     this.#startHeartbeat(carrier)
 
     const handleRawMessage = (rawData: WebSocket.RawData): void => {
-      if (this.#active !== carrier || carrier.ws.readyState !== WebSocket.OPEN) return
+      const isActive = this.#active === carrier
+      const isDraining = carrier.draining
+      if ((!isActive && !isDraining) || carrier.ws.readyState !== WebSocket.OPEN) return
       const bytes = Buffer.isBuffer(rawData)
         ? rawData
         : Array.isArray(rawData)
@@ -974,6 +1420,7 @@ export class DaemonConnector {
       try {
         const plain = carrier.session.decrypt(bytes)
         const frame = decodeWireFrame(plain)
+        if (isDraining && !isActive && frame.type !== 'rpc_res') return
         void this.#handleFrame(carrier, frame)
       } catch (err: unknown) {
         this.#lastError = err instanceof Error ? err.message : String(err)
@@ -985,9 +1432,21 @@ export class DaemonConnector {
     carrier.ws.on('message', handleRawMessage)
 
     carrier.ws.once('close', (code: number, reasonBuf: Buffer) => {
+      if (this.#drainingCarriers.has(carrier)) {
+        if (carrier.drainTimer !== null) {
+          clearTimeout(carrier.drainTimer)
+          carrier.drainTimer = null
+        }
+        carrier.draining = false
+        this.#drainingCarriers.delete(carrier)
+        this.#rejectOutboundRpcsForCarrier(carrier, new Error(`Draining Hub carrier closed (code=${code}).`))
+        return
+      }
       if (this.#active !== carrier) return
       this.#active = null
       this.#clearHeartbeatTimers()
+      this.#rejectOutboundRpcsForCarrier(carrier, new Error(`Hub carrier closed (code=${code}).`))
+      this.#detachAllPtyBridges(carrier, false)
       const reason = reasonBuf.toString('utf8')
 
       if (this.#stopping) return
@@ -1025,6 +1484,121 @@ export class DaemonConnector {
     for (const buffered of bufferedFrames) {
       handleRawMessage(buffered)
     }
+
+    // Advertise real local IPC / Tailscale / WSS / relay candidateEndpoints and default cwd/home metadata to Hub.
+    this.#reportNodeMetadata(carrier)
+
+    // Replay any unacknowledged Turn WAL entries queued before connect or during disconnect.
+    if (this.#pendingWal.size > 0) {
+      this.flushPendingWal(true)
+    }
+  }
+
+  #collectCandidateEndpoints(): TransportEndpoint[] {
+    const endpoints: TransportEndpoint[] = []
+    const paths = resolveProfilePaths(this.#options.profileDir)
+    endpoints.push({
+      kind: 'local_ipc',
+      tier: 0,
+      transport: process.platform === 'win32' ? 'win_128bit_named_pipe' : 'unix_0600_socket',
+      address: paths.controlSocketPath,
+      ...(process.platform !== 'win32' ? { maxSocketPathBytes: 103 as const } : {}),
+      neverDegradeToNetwork: true,
+    })
+
+    for (const ts of detectTailscaleInterfaces()) {
+      endpoints.push({
+        kind: 'tailscale_direct',
+        tier: 1,
+        priority: 'tier_1a',
+        ip: ts.address,
+        port: 0,
+        interfaceName: ts.interfaceName,
+      })
+    }
+
+    const rawHubUrl = this.#options.hubPin.hubUrl.trim()
+    const wssUrl = rawHubUrl.startsWith('wss://')
+      ? rawHubUrl
+      : rawHubUrl.startsWith('https://')
+        ? `wss://${rawHubUrl.slice('https://'.length)}`
+        : undefined
+    if (wssUrl !== undefined) {
+      endpoints.push({
+        kind: 'hub_wss',
+        tier: 1,
+        priority: 'tier_1b',
+        url: wssUrl as `wss://${string}`,
+      })
+    }
+
+    const relay = this.#options.hubPin.relay
+    if (relay !== undefined && relay.relayUrl.startsWith('wss://')) {
+      endpoints.push({
+        kind: 'public_relay_rt',
+        tier: 1,
+        priority: 'tier_1c',
+        relayUrl: relay.relayUrl,
+        routeAuth: {
+          v: 1,
+          routeId: relay.routeId,
+          derivationDomain: RELAY_ROUTE_DOMAIN,
+          bearerPreimage: `${RELAY_PREIMAGE_PREFIX}${relay.routeSecretB64Url}`,
+        },
+      })
+    }
+    return endpoints
+  }
+
+  #reportNodeMetadata(carrier: ActiveCarrier): void {
+    if (this.#active !== carrier || carrier.ws.readyState !== WebSocket.OPEN) return
+    const home = homedir()
+    const workspaceRoot = this.#options.router.defaultWorkspaceRoot
+    const defaultCwd = workspaceRoot ?? (home.length > 0 ? home : process.cwd())
+    const candidateEndpoints = this.#collectCandidateEndpoints()
+    void this.sendReverseRpc('daemon.reportNodeMetadata', {
+      candidateEndpoints,
+      defaultCwd,
+      ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
+      ...(home.length > 0 ? { homeDir: home } : {}),
+    }, 10_000).catch(() => undefined)
+  }
+
+  #rejectAllOutboundRpcs(error: Error): void {
+    for (const pending of this.#pendingOutboundRpcs.values()) {
+      clearTimeout(pending.timer)
+      pending.reject(error)
+    }
+    this.#pendingOutboundRpcs.clear()
+  }
+
+  #rejectOutboundRpcsForCarrier(carrier: ActiveCarrier, error: Error): void {
+    for (const [id, pending] of [...this.#pendingOutboundRpcs.entries()]) {
+      if (pending.carrier !== carrier) continue
+      clearTimeout(pending.timer)
+      this.#pendingOutboundRpcs.delete(id)
+      pending.reject(error)
+    }
+  }
+
+  #detachAllPtyBridges(carrier: ActiveCarrier | null, sendResponse: boolean): void {
+    for (const [ptyId, entry] of [...this.#attachedPtys.entries()]) {
+      if (carrier !== null && entry.carrier !== carrier) continue
+      this.#attachedPtys.delete(ptyId)
+      entry.offData?.()
+      entry.offExit?.()
+      entry.offDisconnect?.()
+      const handle = entry.handle
+      entry.handle = null
+      if (handle !== null) {
+        void handle.detach().catch(() => undefined)
+      }
+      if (sendResponse) {
+        entry.finish({ detached: true, ptyId })
+      } else {
+        entry.closed = true
+      }
+    }
   }
 
   async #handleFrame(carrier: ActiveCarrier, frame: WireFrame): Promise<void> {
@@ -1040,12 +1614,22 @@ export class DaemonConnector {
         return
       }
       case 'pong': {
-        if (this.#pingTimeoutTimer !== null) {
-          clearTimeout(this.#pingTimeoutTimer)
-          this.#pingTimeoutTimer = null
-        }
+        const now = Date.now()
+        this.#lastPongAtMs = now
         this.#consecutiveMisses = 0
-        const rtt = Math.max(0, Date.now() - frame.sentAtMs)
+        let writeIdx = 0
+        for (const entry of this.#pendingPings) {
+          if (entry.seq > frame.seq) {
+            this.#pendingPings[writeIdx] = entry
+            writeIdx += 1
+          }
+        }
+        this.#pendingPings.length = writeIdx
+        const oldest = this.#pendingPings.find(entry => !entry.missed)
+        this.#oldestUnackedPingSentAtMs = oldest !== undefined ? oldest.sentAtMs : null
+        this.#scheduleNextHeartbeatTimeout(carrier)
+
+        const rtt = Math.max(0, now - frame.sentAtMs)
         this.#lastRttMs = rtt
         this.#rttTracker.recordActiveRtt(rtt)
         return
@@ -1054,8 +1638,29 @@ export class DaemonConnector {
         await this.#handleRpcRequest(carrier, frame)
         return
       }
+      case 'rpc_res': {
+        const pending = this.#pendingOutboundRpcs.get(frame.id)
+        if (pending === undefined) return
+        clearTimeout(pending.timer)
+        this.#pendingOutboundRpcs.delete(frame.id)
+        if (frame.ok) {
+          pending.resolve(frame.result)
+        } else {
+          const err = new Error(frame.error?.message ?? 'Hub reverse RPC failed.') as Error & { code?: string }
+          if (frame.error?.code !== undefined) err.code = frame.error.code
+          pending.reject(err)
+        }
+        if (carrier.draining && carrier.inFlightRpcs === 0 && !this.#hasOutboundRpcsOnCarrier(carrier)) {
+          this.#finishDrainingCarrier(carrier)
+        }
+        return
+      }
+      case 'pty_frame': {
+        this.#handleInboundPtyFrame(carrier, frame)
+        return
+      }
       case 'wal_ack': {
-        this.#options.onWalAck?.(frame)
+        this.#consumeWalAck(frame)
         return
       }
       case 'auth_epoch_sync': {
@@ -1079,18 +1684,322 @@ export class DaemonConnector {
     }
   }
 
-  async #handleRpcRequest(carrier: ActiveCarrier, req: RpcReqFrame): Promise<void> {
+  #handleInboundPtyFrame(carrier: ActiveCarrier, frame: PtyWireFrame): void {
+    const entry = this.#attachedPtys.get(frame.ptyId)
+    if (entry === undefined || entry.closed || entry.handle === null) return
+    let v10: ReturnType<typeof decodePtyV10Frame>
+    try {
+      v10 = decodePtyV10Frame(frame.frameBytes)
+    } catch (_decodeErr) {
+      return
+    }
+    if (v10.kind === PTY_V10_FRAME_KINDS.PING) {
+      if (this.#active === carrier && carrier.ws.readyState === WebSocket.OPEN) {
+        const pongBytes = encodePtyV10Frame({
+          kind: PTY_V10_FRAME_KINDS.PONG,
+          sessionIdHash: entry.sessionIdHash,
+          payload: v10.payload,
+        })
+        this.#sendFrame(carrier, {
+          type: 'pty_frame',
+          ptyId: frame.ptyId,
+          carrierEpoch: carrier.carrierEpoch,
+          frameBytes: pongBytes,
+        })
+      }
+      return
+    }
+    if (v10.kind === PTY_V10_FRAME_KINDS.CREDIT_GRANT) {
+      let grantBytes = 0
+      if (v10.payload.byteLength === 4) {
+        grantBytes = Buffer.from(v10.payload).readUInt32BE(0)
+      } else {
+        try {
+          const parsed = JSON.parse(Buffer.from(v10.payload).toString('utf8')) as { readonly bytes?: number }
+          if (typeof parsed.bytes === 'number' && Number.isFinite(parsed.bytes)) {
+            grantBytes = Math.max(0, Math.floor(parsed.bytes))
+          }
+        } catch (_err) {
+          grantBytes = 0
+        }
+      }
+      if (grantBytes > 0) {
+        try {
+          entry.handle.sendCredit(grantBytes)
+        } catch (_err) {
+          // PTY socket may have closed concurrently.
+        }
+      }
+      return
+    }
+    if (v10.kind === PTY_V10_FRAME_KINDS.STDIN) {
+      if (entry.observe) return
+      try {
+        entry.handle.write(v10.payload)
+      } catch (_err) {
+        // Ignore write error on closing PTY.
+      }
+      return
+    }
+    if (v10.kind === PTY_V10_FRAME_KINDS.RESIZE) {
+      if (entry.observe) return
+      try {
+        const parsed = JSON.parse(Buffer.from(v10.payload).toString('utf8')) as {
+          readonly cols?: number
+          readonly rows?: number
+        }
+        if (typeof parsed.cols === 'number' && typeof parsed.rows === 'number') {
+          entry.handle.resize(parsed.cols, parsed.rows)
+        }
+      } catch (_err) {
+        // Ignore malformed resize payload.
+      }
+    }
+  }
+
+  async #handlePtyAttachStream(carrier: ActiveCarrier, req: RpcReqFrame): Promise<void> {
+    const ptyClient = this.#options.ptyClient
+    const { cleanParams, stepSecretValue } = extractAndStripStepCredentialSecret(req.params, req.stepLease)
+    const stepValidationError = validateStepCredentialLeaseFailClosed(req.stepLease, stepSecretValue)
+    if (stepValidationError !== null) {
+      if ((this.#active === carrier || carrier.draining) && carrier.ws.readyState === WebSocket.OPEN) {
+        this.#sendFrame(carrier, { type: 'rpc_res', id: req.id, ok: false, error: stepValidationError })
+      }
+      return
+    }
     const outcome = await this.#options.router.dispatchRpc({
       method: req.method,
-      params: req.params,
+      params: cleanParams,
       ...(req.policyEnvelope !== undefined ? { policyEnvelope: req.policyEnvelope } : {}),
       ...(req.stepLease !== undefined ? { stepLease: req.stepLease } : {}),
+      ...(stepSecretValue !== undefined ? { stepSecretValue } : {}),
     })
-    const resFrame: RpcResFrame = outcome.ok
-      ? { type: 'rpc_res', id: req.id, ok: true, result: outcome.result }
-      : { type: 'rpc_res', id: req.id, ok: false, error: outcome.error }
-    if (this.#active === carrier && carrier.ws.readyState === WebSocket.OPEN) {
-      this.#sendFrame(carrier, resFrame)
+    if (!outcome.ok || ptyClient === undefined) {
+      const resFrame: RpcResFrame = outcome.ok
+        ? { type: 'rpc_res', id: req.id, ok: true, result: outcome.result }
+        : { type: 'rpc_res', id: req.id, ok: false, error: outcome.error }
+      if (this.#active === carrier && carrier.ws.readyState === WebSocket.OPEN) {
+        this.#sendFrame(carrier, resFrame)
+      }
+      return
+    }
+
+    const ptyId = typeof req.params['ptyId'] === 'string' ? req.params['ptyId'] : ''
+    const rawCredit = req.params['initialCreditBytes']
+    const initialCreditBytes = typeof rawCredit === 'number' && Number.isFinite(rawCredit) && rawCredit >= 1024
+      ? Math.floor(rawCredit)
+      : PTY_V10_CREDIT_WINDOW_BYTES
+    const observe = req.params['observe'] === true || req.policyEnvelope?.payload.grantTier === 'read_only'
+    const initialSessionHash = (
+      typeof outcome.result === 'object'
+      && outcome.result !== null
+      && 'session' in outcome.result
+      && typeof (outcome.result as { readonly session?: { readonly sessionIdHash?: unknown } }).session?.sessionIdHash === 'number'
+    )
+      ? (outcome.result as { readonly session: { readonly sessionIdHash: number } }).session.sessionIdHash
+      : 0
+
+    // Replace any stale bridge for this ptyId cleanly.
+    const previous = this.#attachedPtys.get(ptyId)
+    if (previous !== undefined) {
+      this.#attachedPtys.delete(ptyId)
+      previous.offData?.()
+      previous.offExit?.()
+      previous.offDisconnect?.()
+      if (previous.handle !== null) {
+        void previous.handle.detach().catch(() => undefined)
+      }
+      previous.finish({ detached: true, ptyId, replaced: true })
+    }
+
+    const entry: ActivePtyBridgeEntry = {
+      ptyId,
+      requestId: req.id,
+      carrier,
+      observe,
+      sessionIdHash: initialSessionHash,
+      handle: null,
+      offData: null,
+      offExit: null,
+      offDisconnect: null,
+      streamSeq: 0,
+      closed: false,
+      finish: (result, error) => {
+        if (entry.closed) return
+        entry.closed = true
+        if (this.#attachedPtys.get(ptyId) === entry) {
+          this.#attachedPtys.delete(ptyId)
+        }
+        entry.offData?.()
+        entry.offExit?.()
+        entry.offDisconnect?.()
+        if (this.#active === carrier && carrier.ws.readyState === WebSocket.OPEN) {
+          const doneFrame: RpcStreamFrame = {
+            type: 'rpc_stream',
+            id: req.id,
+            seq: entry.streamSeq,
+            done: true,
+          }
+          entry.streamSeq += 1
+          this.#sendFrame(carrier, doneFrame)
+          const resFrame: RpcResFrame = error !== undefined
+            ? { type: 'rpc_res', id: req.id, ok: false, error }
+            : { type: 'rpc_res', id: req.id, ok: true, result }
+          this.#sendFrame(carrier, resFrame)
+        }
+      },
+    }
+    this.#attachedPtys.set(ptyId, entry)
+
+    const onData = (chunk: Buffer): void => {
+      if (entry.closed || this.#active !== carrier || carrier.ws.readyState !== WebSocket.OPEN) return
+      const frameBytes = encodePtyV10Frame({
+        kind: PTY_V10_FRAME_KINDS.DATA,
+        sessionIdHash: entry.sessionIdHash,
+        payload: chunk,
+      })
+      this.#sendFrame(carrier, {
+        type: 'pty_frame',
+        ptyId,
+        carrierEpoch: carrier.carrierEpoch,
+        frameBytes,
+      })
+    }
+
+    const onExit = (info: { readonly exitCode: number | null; readonly signal: number | string | null }): void => {
+      if (entry.closed) return
+      if (this.#active === carrier && carrier.ws.readyState === WebSocket.OPEN) {
+        const exitPayload = Buffer.from(JSON.stringify({ exitCode: info.exitCode, signal: info.signal }), 'utf8')
+        const frameBytes = encodePtyV10Frame({
+          kind: PTY_V10_FRAME_KINDS.EXIT,
+          sessionIdHash: entry.sessionIdHash,
+          payload: exitPayload,
+        })
+        this.#sendFrame(carrier, {
+          type: 'pty_frame',
+          ptyId,
+          carrierEpoch: carrier.carrierEpoch,
+          frameBytes,
+        })
+      }
+      entry.finish({ exited: true, ptyId, exitCode: info.exitCode, signal: info.signal })
+    }
+
+    const onDisconnect = (reason: string): void => {
+      if (entry.closed || this.#active !== carrier || carrier.ws.readyState !== WebSocket.OPEN) return
+      void this.#options.logger?.warn('pty', `dshd-pty disconnected during remote attach (${ptyId}): ${reason}`)
+    }
+
+    try {
+      const handle = await ptyClient.attach(ptyId, {
+        initialCreditBytes,
+        autoReplenishCredit: false,
+        onData,
+        onExit,
+        onDisconnect,
+      })
+      if (entry.closed || this.#active !== carrier || carrier.ws.readyState !== WebSocket.OPEN) {
+        await handle.detach().catch(() => undefined)
+        return
+      }
+      entry.handle = handle
+      entry.sessionIdHash = handle.session.sessionIdHash
+      entry.offData = () => {
+        // Initial listener is registered via attach() options and cleaned up on detach().
+      }
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error)
+      entry.finish(undefined, { code: 'INTERNAL_ERROR', message })
+    }
+  }
+
+  async #handleRpcRequest(carrier: ActiveCarrier, req: RpcReqFrame): Promise<void> {
+    if (req.method === 'pty.attach' && this.#options.ptyClient !== undefined) {
+      await this.#handlePtyAttachStream(carrier, req)
+      return
+    }
+
+    const { cleanParams, stepSecretValue } = extractAndStripStepCredentialSecret(req.params, req.stepLease)
+    const stepValidationError = validateStepCredentialLeaseFailClosed(req.stepLease, stepSecretValue)
+    if (stepValidationError !== null) {
+      if ((this.#active === carrier || carrier.draining) && carrier.ws.readyState === WebSocket.OPEN) {
+        this.#sendFrame(carrier, { type: 'rpc_res', id: req.id, ok: false, error: stepValidationError })
+      }
+      return
+    }
+
+    carrier.inFlightRpcs += 1
+    let streamSeq = 0
+    try {
+      const outcome = await this.#options.router.dispatchRpc({
+        method: req.method,
+        params: cleanParams,
+        ...(req.policyEnvelope !== undefined ? { policyEnvelope: req.policyEnvelope } : {}),
+        ...(req.stepLease !== undefined ? { stepLease: req.stepLease } : {}),
+        ...(stepSecretValue !== undefined ? { stepSecretValue } : {}),
+        onStream: (chunk: unknown) => {
+          if ((this.#active !== carrier && !carrier.draining) || carrier.ws.readyState !== WebSocket.OPEN) return
+          const streamFrame: RpcStreamFrame = {
+            type: 'rpc_stream',
+            id: req.id,
+            seq: streamSeq,
+            done: false,
+            chunk,
+          }
+          streamSeq += 1
+          this.#sendFrame(carrier, streamFrame)
+        },
+      })
+
+      if (req.method === 'pty.detach' && outcome.ok) {
+        const ptyId = typeof cleanParams['ptyId'] === 'string' ? cleanParams['ptyId'] : ''
+        const activeBridge = ptyId.length > 0 ? this.#attachedPtys.get(ptyId) : undefined
+        if (activeBridge !== undefined) {
+          this.#attachedPtys.delete(ptyId)
+          activeBridge.handle = null
+          activeBridge.finish({ detached: true, ptyId })
+        }
+      }
+
+      if (req.method === 'pty.credit' && outcome.ok) {
+        const ptyId = typeof cleanParams['ptyId'] === 'string' ? cleanParams['ptyId'] : ''
+        const rawBytes = cleanParams['bytes']
+        const activeBridge = ptyId.length > 0 ? this.#attachedPtys.get(ptyId) : undefined
+        if (
+          activeBridge !== undefined
+          && !activeBridge.closed
+          && activeBridge.handle !== null
+          && typeof rawBytes === 'number'
+          && Number.isFinite(rawBytes)
+          && rawBytes > 0
+        ) {
+          try {
+            activeBridge.handle.sendCredit(Math.floor(rawBytes))
+          } catch (_err) {
+            // Ignore credit send failure on closing PTY socket.
+          }
+        }
+      }
+
+      if ((this.#active === carrier || carrier.draining) && carrier.ws.readyState === WebSocket.OPEN) {
+        if (streamSeq > 0) {
+          this.#sendFrame(carrier, {
+            type: 'rpc_stream',
+            id: req.id,
+            seq: streamSeq,
+            done: true,
+          })
+        }
+        const resFrame: RpcResFrame = outcome.ok
+          ? { type: 'rpc_res', id: req.id, ok: true, result: outcome.result }
+          : { type: 'rpc_res', id: req.id, ok: false, error: outcome.error }
+        this.#sendFrame(carrier, resFrame)
+      }
+    } finally {
+      carrier.inFlightRpcs = Math.max(0, carrier.inFlightRpcs - 1)
+      if (carrier.draining && carrier.inFlightRpcs === 0 && !this.#hasOutboundRpcsOnCarrier(carrier)) {
+        this.#finishDrainingCarrier(carrier)
+      }
     }
   }
 
@@ -1118,9 +2027,59 @@ export class DaemonConnector {
     })
   }
 
+  #evaluateHeartbeatTimeouts(carrier: ActiveCarrier, now: number): boolean {
+    if (this.#active !== carrier || this.#stopping) return false
+    let oldestUnmissedSentAt: number | null = null
+    for (const pending of this.#pendingPings) {
+      if (pending.missed) continue
+      if (now >= pending.deadlineMs) {
+        pending.missed = true
+        this.#consecutiveMisses += 1
+        if (this.#consecutiveMisses >= this.#heartbeat.maxConsecutiveMisses) {
+          const elapsedSincePongMs = Math.max(0, now - this.#lastPongAtMs)
+          this.#lastError = `Heartbeat timeout after ${this.#consecutiveMisses} missed pings (${elapsedSincePongMs}ms since last pong).`
+          carrier.ws.terminate()
+          return true
+        }
+      } else if (oldestUnmissedSentAt === null) {
+        oldestUnmissedSentAt = pending.sentAtMs
+      }
+    }
+    this.#oldestUnackedPingSentAtMs = oldestUnmissedSentAt
+    return false
+  }
+
+  #scheduleNextHeartbeatTimeout(carrier: ActiveCarrier): void {
+    if (this.#pingTimeoutTimer !== null) {
+      clearTimeout(this.#pingTimeoutTimer)
+      this.#pingTimeoutTimer = null
+    }
+    if (this.#active !== carrier || this.#stopping) return
+    const nextPending = this.#pendingPings.find(entry => !entry.missed)
+    if (nextPending === undefined) {
+      this.#oldestUnackedPingSentAtMs = null
+      return
+    }
+    this.#oldestUnackedPingSentAtMs = nextPending.sentAtMs
+    const delayMs = Math.max(0, nextPending.deadlineMs - Date.now())
+    this.#pingTimeoutTimer = setTimeout(() => {
+      this.#pingTimeoutTimer = null
+      const terminated = this.#evaluateHeartbeatTimeouts(carrier, Date.now())
+      if (!terminated) {
+        this.#scheduleNextHeartbeatTimeout(carrier)
+      }
+    }, delayMs)
+    this.#pingTimeoutTimer.unref()
+  }
+
   #startHeartbeat(carrier: ActiveCarrier): void {
     this.#clearHeartbeatTimers()
-    this.#lastTickMs = Date.now()
+    const startedAt = Date.now()
+    this.#lastTickMs = startedAt
+    this.#lastPongAtMs = startedAt
+    this.#oldestUnackedPingSentAtMs = null
+    this.#pendingPings.length = 0
+    this.#consecutiveMisses = 0
 
     this.#pingTimer = setInterval(() => {
       if (this.#active !== carrier || this.#stopping) return
@@ -1129,12 +2088,26 @@ export class DaemonConnector {
       this.#lastTickMs = now
 
       // Detect laptop sleep/wake drift and grant wake re-verification grace before failing link.
-      if (elapsed > this.#heartbeat.pingIntervalMs + this.#heartbeat.wakeDriftGraceMs) {
+      const wakeDriftDetected = elapsed > this.#heartbeat.pingIntervalMs + this.#heartbeat.wakeDriftGraceMs
+      if (wakeDriftDetected) {
         this.#consecutiveMisses = 0
+        this.#pendingPings.length = 0
+        this.#oldestUnackedPingSentAtMs = null
+        if (this.#pingTimeoutTimer !== null) {
+          clearTimeout(this.#pingTimeoutTimer)
+          this.#pingTimeoutTimer = null
+        }
         void this.#options.logger?.info('transport', 'System wake drift detected; resetting heartbeat miss counter', {
           elapsedMs: elapsed,
         })
+      } else {
+        const terminated = this.#evaluateHeartbeatTimeouts(carrier, now)
+        if (terminated) return
       }
+
+      const timeoutMs = wakeDriftDetected
+        ? this.#heartbeat.pingTimeoutMs + this.#heartbeat.wakeDriftGraceMs
+        : this.#heartbeat.pingTimeoutMs
 
       this.#pingSeq += 1
       const seq = this.#pingSeq
@@ -1145,16 +2118,18 @@ export class DaemonConnector {
         carrierEpoch: carrier.carrierEpoch,
       })
 
-      if (this.#pingTimeoutTimer !== null) clearTimeout(this.#pingTimeoutTimer)
-      this.#pingTimeoutTimer = setTimeout(() => {
-        if (this.#active !== carrier) return
-        this.#consecutiveMisses += 1
-        if (this.#consecutiveMisses >= this.#heartbeat.maxConsecutiveMisses) {
-          this.#lastError = `Heartbeat timeout after ${this.#consecutiveMisses} missed pings.`
-          carrier.ws.terminate()
-        }
-      }, this.#heartbeat.pingTimeoutMs)
-      this.#pingTimeoutTimer.unref()
+      this.#pendingPings.push({
+        seq,
+        sentAtMs: now,
+        deadlineMs: now + timeoutMs,
+        missed: false,
+      })
+      if (this.#oldestUnackedPingSentAtMs === null) {
+        this.#oldestUnackedPingSentAtMs = now
+      }
+      if (this.#pingTimeoutTimer === null) {
+        this.#scheduleNextHeartbeatTimeout(carrier)
+      }
     }, this.#heartbeat.pingIntervalMs)
     this.#pingTimer.unref()
   }
@@ -1185,6 +2160,8 @@ export class DaemonConnector {
       clearTimeout(this.#pingTimeoutTimer)
       this.#pingTimeoutTimer = null
     }
+    this.#pendingPings.length = 0
+    this.#oldestUnackedPingSentAtMs = null
   }
 
   #clearTimers(): void {
@@ -1490,7 +2467,9 @@ export class LocalControlIpcServer {
                   profileDir: this.#options.profileDir,
                 })
               } else {
-                const targetPath = req.rpc.params['path']
+                const targetPath = req.rpc.method === 'fs.search'
+                  ? (req.rpc.params['rootPath'] ?? req.rpc.params['path'])
+                  : req.rpc.params['path']
                 if (typeof targetPath !== 'string') {
                   sendReply(false, undefined, `POLICY_DENIED: ${req.rpc.method} requires a string path parameter.`)
                   return

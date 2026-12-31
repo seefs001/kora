@@ -9,7 +9,7 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
 import * as McpClient from './index.ts'
 import type { Config, StreamableHttpConfig } from './index.ts'
-import { hasOAuthWithAuthorizationHeader, SERVER_NAME_PATTERN, StdioSchema, StreamableHttpSchema } from './config.ts'
+import { hasOAuthWithAuthorizationHeader, SERVER_NAME_PATTERN, DaemonSchema, StdioSchema, StreamableHttpSchema } from './config.ts'
 import type { ConfigInput } from './config.ts'
 import { resolveReconnectPolicy } from './connection.ts'
 import { templatedFields } from './credentials.ts'
@@ -71,7 +71,9 @@ export class McpClientHost extends Service {
       throw new Error(`${where}: server name must match ${String(SERVER_NAME_PATTERN)}`)
     }
     const options = { path: [...path] }
-    const config: Config = input.transport === 'stdio' ? StdioSchema(input, options) : StreamableHttpSchema(input, options)
+    const config: Config = input.transport === 'stdio'
+      ? StdioSchema(input, options)
+      : (input.transport === 'daemon' ? DaemonSchema(input, options) : StreamableHttpSchema(input, options))
     if (hasOAuthWithAuthorizationHeader(config)) {
       throw new Error(`${where}: OAuth and an Authorization header cannot be configured together`)
     }

@@ -40,6 +40,10 @@ export const PTY_IPC_TAG_V10_FRAME = 0x02
 
 const DEFAULT_SCROLLBACK_LIMIT_BYTES = 1024 * 1024
 const DATA_CHUNK_MAX_BYTES = 16_384
+/** Hard per-client queued output ceiling before evicting a slow consumer (4 MiB). */
+export const DEFAULT_MAX_CLIENT_PENDING_BYTES = 4 * 1024 * 1024
+/** Default retention TTL for exited PTY sessions with no attached clients (10 minutes). */
+export const DEFAULT_EXITED_SESSION_TTL_MS = 10 * 60_000
 
 /** Public metadata describing one persistent PTY session inside `dshd-pty`. */
 export interface PtySessionInfo {
@@ -301,6 +305,7 @@ interface AttachedClientState {
   readonly socket: Socket
   creditBytes: number
   pendingOutput: Buffer[]
+  pendingOutputBytes: number
 }
 
 interface ManagedPtySession {
@@ -315,6 +320,7 @@ interface ManagedPtySession {
   exitCode: number | null
   signal: number | string | null
   readonly createdAtMs: number
+  exitedAtMs: number | null
   scrollback: Buffer
   readonly clients: Map<Socket, AttachedClientState>
 }
@@ -356,6 +362,10 @@ export interface PtyHostServerOptions {
   readonly profileDir: string
   /** Maximum ring-buffer scrollback retained per session in bytes (defaults to 1 MiB). */
   readonly scrollbackLimitBytes?: number
+  /** Hard pending output ceiling per attached client before kicking slow consumer (defaults to 4 MiB). */
+  readonly maxClientPendingBytes?: number
+  /** Retention TTL in milliseconds for exited PTY sessions before automatic GC (defaults to 10 minutes). */
+  readonly exitedSessionTtlMs?: number
 }
 
 /**
@@ -368,14 +378,18 @@ export class PtyHostServer {
   readonly #pidPath: string
   readonly #ptyDir: string
   readonly #scrollbackLimitBytes: number
+  readonly #maxClientPendingBytes: number
+  readonly #exitedSessionTtlMs: number
   readonly #sessions = new Map<string, ManagedPtySession>()
+  readonly #hashToPtyId = new Map<number, string>()
   readonly #socketHashMap = new Map<Socket, Map<number, string>>()
   #server: Server | null = null
+  #gcTimer: ReturnType<typeof setInterval> | null = null
   #closed = false
 
   /**
    * Create a new {@link PtyHostServer}.
-   * @param options - Profile directory and optional scrollback buffer bound.
+   * @param options - Profile directory and optional scrollback, slow-consumer, and exited-session TTL bounds.
    */
   constructor(options: PtyHostServerOptions) {
     const paths = resolveProfilePaths(options.profileDir)
@@ -384,6 +398,11 @@ export class PtyHostServer {
     this.#socketPath = paths.ptySocketPath
     this.#pidPath = paths.ptyPidPath
     this.#scrollbackLimitBytes = Math.max(4096, options.scrollbackLimitBytes ?? DEFAULT_SCROLLBACK_LIMIT_BYTES)
+    this.#maxClientPendingBytes = Math.max(
+      PTY_V10_CREDIT_WINDOW_BYTES,
+      options.maxClientPendingBytes ?? DEFAULT_MAX_CLIENT_PENDING_BYTES,
+    )
+    this.#exitedSessionTtlMs = Math.max(100, options.exitedSessionTtlMs ?? DEFAULT_EXITED_SESSION_TTL_MS)
   }
 
   /** Absolute path to the `0600` Unix domain socket (`pty-v10.sock`). */
@@ -437,6 +456,12 @@ export class PtyHostServer {
       }, null, 2)}\n`,
       0o600,
     )
+
+    const sweepIntervalMs = Math.min(60_000, Math.max(250, Math.floor(this.#exitedSessionTtlMs / 2)))
+    this.#gcTimer = setInterval(() => {
+      this.#sweepExitedSessions()
+    }, sweepIntervalMs)
+    this.#gcTimer.unref()
   }
 
   /**
@@ -446,6 +471,11 @@ export class PtyHostServer {
   async stop(): Promise<void> {
     if (this.#closed) return
     this.#closed = true
+
+    if (this.#gcTimer !== null) {
+      clearInterval(this.#gcTimer)
+      this.#gcTimer = null
+    }
 
     for (const session of this.#sessions.values()) {
       if (session.alive) {
@@ -457,6 +487,7 @@ export class PtyHostServer {
       session.clients.clear()
     }
     this.#sessions.clear()
+    this.#hashToPtyId.clear()
     this.#socketHashMap.clear()
 
     const srv = this.#server
@@ -626,6 +657,7 @@ export class PtyHostServer {
           return
         }
         case 'list': {
+          this.#sweepExitedSessions()
           reply(true, {
             sessions: Array.from(this.#sessions.values(), s => this.#toSessionInfo(s)),
           })
@@ -643,10 +675,12 @@ export class PtyHostServer {
             return
           }
           const initialCredit = Math.max(1024, req.initialCreditBytes ?? PTY_V10_CREDIT_WINDOW_BYTES)
+          const initialScrollback = session.scrollback.byteLength > 0 ? Buffer.from(session.scrollback) : null
           const clientState: AttachedClientState = {
             socket,
             creditBytes: initialCredit,
-            pendingOutput: session.scrollback.byteLength > 0 ? [Buffer.from(session.scrollback)] : [],
+            pendingOutput: initialScrollback !== null ? [initialScrollback] : [],
+            pendingOutputBytes: initialScrollback !== null ? initialScrollback.byteLength : 0,
           }
           session.clients.set(socket, clientState)
           hashMap.set(session.sessionIdHash, session.ptyId)
@@ -778,9 +812,10 @@ export class PtyHostServer {
     }
     env['TERM'] = env['TERM'] ?? 'xterm-256color'
 
+    this.#sweepExitedSessions()
     const proc = await spawnPtyBackend(shell, args, cwd, cols, rows, env)
     const ptyId = `pty_${randomBytes(8).toString('hex')}`
-    const sessionIdHash = hashPtySessionId(ptyId)
+    const sessionIdHash = this.#allocateSessionHash(ptyId)
 
     const session: ManagedPtySession = {
       ptyId,
@@ -794,17 +829,23 @@ export class PtyHostServer {
       exitCode: null,
       signal: null,
       createdAtMs: Date.now(),
+      exitedAtMs: null,
       scrollback: Buffer.alloc(0),
       clients: new Map(),
     }
     this.#sessions.set(ptyId, session)
+    this.#hashToPtyId.set(sessionIdHash, ptyId)
 
     proc.onData((chunk) => {
       if (chunk.byteLength === 0) return
       this.#appendScrollback(session, chunk)
-      for (const client of session.clients.values()) {
+      for (const client of [...session.clients.values()]) {
         client.pendingOutput.push(chunk)
+        client.pendingOutputBytes += chunk.byteLength
         this.#flushClientOutput(session, client)
+        if (client.pendingOutputBytes > this.#maxClientPendingBytes) {
+          this.#evictSlowClient(session, client)
+        }
       }
     })
 
@@ -812,13 +853,59 @@ export class PtyHostServer {
       session.alive = false
       session.exitCode = info.exitCode
       session.signal = info.signal
-      for (const client of session.clients.values()) {
+      session.exitedAtMs = Date.now()
+      for (const client of [...session.clients.values()]) {
         this.#flushClientOutput(session, client)
         this.#sendExitFrame(session, client.socket)
       }
     })
 
     return session
+  }
+
+  #allocateSessionHash(ptyId: string): number {
+    const start = hashPtySessionId(ptyId) & 0xffff
+    for (let offset = 0; offset < 0x10000; offset += 1) {
+      const candidate = (start + offset) & 0xffff
+      if (!this.#hashToPtyId.has(candidate)) {
+        return candidate
+      }
+    }
+    throw new Error('dshd-pty session hash space exhausted (65536 active sessions).')
+  }
+
+  #evictSlowClient(session: ManagedPtySession, client: AttachedClientState): void {
+    session.clients.delete(client.socket)
+    const hashMap = this.#socketHashMap.get(client.socket)
+    if (hashMap !== undefined && hashMap.get(session.sessionIdHash) === session.ptyId) {
+      hashMap.delete(session.sessionIdHash)
+    }
+    client.pendingOutput.length = 0
+    client.pendingOutputBytes = 0
+    if (!client.socket.destroyed) {
+      client.socket.destroy(
+        new Error(
+          `Slow PTY consumer for "${session.ptyId}" exceeded ${String(this.#maxClientPendingBytes)} bytes pending output limit.`,
+        ),
+      )
+    }
+  }
+
+  #sweepExitedSessions(nowMs: number = Date.now()): void {
+    for (const [ptyId, session] of this.#sessions.entries()) {
+      if (session.alive) continue
+      if (session.clients.size > 0) continue
+      if (session.exitedAtMs === null) {
+        session.exitedAtMs = nowMs
+        continue
+      }
+      if (nowMs - session.exitedAtMs >= this.#exitedSessionTtlMs) {
+        this.#sessions.delete(ptyId)
+        if (this.#hashToPtyId.get(session.sessionIdHash) === ptyId) {
+          this.#hashToPtyId.delete(session.sessionIdHash)
+        }
+      }
+    }
   }
 
   #appendScrollback(session: ManagedPtySession, chunk: Buffer): void {
@@ -845,6 +932,7 @@ export class PtyHostServer {
         client.pendingOutput[0] = head.subarray(budget)
       }
       client.creditBytes -= slice.byteLength
+      client.pendingOutputBytes = Math.max(0, client.pendingOutputBytes - slice.byteLength)
       const v10 = encodePtyV10Frame({
         kind: PTY_V10_FRAME_KINDS.DATA,
         sessionIdHash: session.sessionIdHash,

@@ -12,7 +12,7 @@ import type { Config } from './index.ts'
  * @returns each templated value with its path relative to the configuration.
  */
 export function templatedFields(config: Config): Array<[value: string, field: string]> {
-  if (config.transport === 'stdio') {
+  if (config.transport === 'stdio' || config.transport === 'daemon') {
     return [
       [config.command, 'command'],
       ...config.args.map((arg, index): [string, string] => [arg, `args[${String(index)}]`]),
@@ -112,7 +112,7 @@ export class McpTemplateBinding<T extends Config = Config> {
       return Object.fromEntries(resolved)
     }
     const config = this.config
-    if (config.transport === 'stdio') {
+    if (config.transport === 'stdio' || config.transport === 'daemon') {
       const args: string[] = []
       for (const [index, arg] of config.args.entries()) args.push(await resolve(arg, `args[${index}]`))
       return {

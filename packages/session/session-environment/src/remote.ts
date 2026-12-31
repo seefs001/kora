@@ -62,6 +62,22 @@ export interface RemoteDaemonBinding {
   readonly verified: boolean
 }
 
+/** Least-privilege execution policy hints forwarded to `ctx.daemonRegistry.invoke`. */
+export interface RemoteDaemonPolicyContext {
+  /** Optional session identifier bound into the signed `ExecutionPolicyEnvelope`. */
+  readonly sessionId?: string
+  /** Authoritative grant tier (`read_only` for directory verification). */
+  readonly grantTier?: 'read_only' | 'workspace_write' | 'edit_verify' | 'full_access'
+  /** Remote workspace root path bound into the signed policy envelope. */
+  readonly workspaceRoot?: string
+  /** Permitted write path roots inside `workspaceRoot`. */
+  readonly writePaths?: readonly string[]
+  /** Whether child processes may access the network (default `false`). */
+  readonly allowNetwork?: boolean
+  /** Policy envelope TTL in milliseconds. */
+  readonly ttlMs?: number
+}
+
 /** Minimal structural view of optional `ctx.daemonRegistry` consumed without hard package coupling. */
 export interface OptionalDaemonRegistry {
   /** Look up one registered machine snapshot by identifier. */
@@ -71,7 +87,11 @@ export interface OptionalDaemonRegistry {
     machineId: string,
     method: string,
     params: Readonly<Record<string, unknown>>,
-    opts?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+    opts?: {
+      readonly signal?: AbortSignal
+      readonly timeoutMs?: number
+      readonly policy?: RemoteDaemonPolicyContext
+    },
   ): Promise<unknown>
 }
 
@@ -124,6 +144,7 @@ export async function resolveRemoteDaemonBinding(
   registry: OptionalDaemonRegistry | undefined,
   resource: RemoteDaemonEnvironmentResource,
   signal?: AbortSignal,
+  policy?: RemoteDaemonPolicyContext,
 ): Promise<RemoteDaemonBinding> {
   const machine = registry?.getMachine(resource.machineId)
   const online = machine?.status === 'online'
@@ -135,10 +156,24 @@ export async function resolveRemoteDaemonBinding(
         resource.machineId,
         'fs.stat',
         { path: resource.path },
-        { ...(signal !== undefined ? { signal } : {}), timeoutMs: 5_000 },
+        {
+          ...(signal !== undefined ? { signal } : {}),
+          timeoutMs: 5_000,
+          policy: {
+            grantTier: 'read_only',
+            workspaceRoot: resource.path,
+            writePaths: [],
+            allowNetwork: false,
+            ...policy,
+          },
+        },
       )
       if (isObjectRecord(statResult)) {
-        verified = statResult['type'] === 'directory' || statResult['exists'] === true
+        const isDirectory = statResult['kind'] === 'directory' || statResult['type'] === 'directory'
+        const legacyExistsOnly = statResult['exists'] === true
+          && statResult['kind'] === undefined
+          && statResult['type'] === undefined
+        verified = isDirectory || legacyExistsOnly
       }
     } catch (_error) {
       // Remote validation failure degrades cleanly to an unverified remote binding without local FS fallback.

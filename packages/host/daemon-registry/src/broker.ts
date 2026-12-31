@@ -17,11 +17,13 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { posix, relative, resolve, sep } from 'node:path'
 import type { Duplex } from 'node:stream'
 import { brandNumber, brandString } from '@deepseek-ai/dsh-brand'
 import {
   createNoiseNKResponder,
   DAEMON_WS_CLOSE_CODES,
+  decodePtyV10Frame,
   decodeWireFrame,
   DEFAULT_SCRUBBED_MEMORY_ENV_KEYS,
   derivePairingSas,
@@ -31,6 +33,9 @@ import {
   isValidMachineId,
   parseCarrierEpoch,
   parseDshFsUri,
+  PTY_V10_FRAME_KINDS,
+  PTY_V10_PROTOCOL_VERSION,
+  RELAY_PREIMAGE_PREFIX,
   requiredPermissionForRpcMethod,
   signAuthAckProof,
   signDirectAttachTicket,
@@ -66,11 +71,14 @@ import {
   type MbbStageFrame,
   type MintDirectAttachTicketInput,
   type NoiseTransportSession,
+  type PairingRelayBootstrap,
   type PairingTokenId,
   type PingFrame,
   type PongFrame,
+  type PtyV10FrameOpcode,
   type PtyWireFrame,
   type RemoteDshFsRequest,
+  type RouteId,
   type RpcReqFrame,
   type RpcResFrame,
   type RpcStreamFrame,
@@ -78,10 +86,11 @@ import {
   type Sha256Hex,
   type StepCredentialLease,
   type TransportEndpoint,
+  type WalAckFrame,
   type WalAppendFrame,
   type WireFrame,
 } from '@deepseek-ai/dsh-daemon-protocol'
-import { WebSocketServer, type RawData, type WebSocket } from 'ws'
+import { WebSocket, WebSocketServer, type RawData } from 'ws'
 import type { DshFsHostService } from './dsh-fs.ts'
 import { DaemonRegistryError } from './errors.ts'
 import {
@@ -138,13 +147,13 @@ interface ResolvedHeartbeatConfig {
 
 /** High-level policy constraint inputs automatically signed into an {@link ExecutionPolicyEnvelope}. */
 export interface InvokeRpcPolicyOptions {
-  /** Session identifier owning this RPC call (defaults to `'hub-rpc'`). */
+  /** Session identifier owning this RPC call (defaults to a per-invocation ephemeral ID). */
   readonly sessionId?: string
   /** Optional turn identifier narrowing policy lifetime. */
   readonly turnId?: string
   /** Authoritative grant tier (`read_only`, `workspace_write`, `edit_verify`, `full_access`). */
-  readonly grantTier: GrantTier
-  /** Remote workspace root path (defaults to `'/'`). */
+  readonly grantTier?: GrantTier
+  /** Remote workspace root path (defaults to least-privilege path derived from RPC params). */
   readonly workspaceRoot?: string
   /** Permitted write path roots inside `workspaceRoot`. */
   readonly writePaths?: readonly string[]
@@ -162,6 +171,37 @@ export interface InvokeRpcPolicyOptions {
   readonly stepCredentialLeases?: readonly StepCredentialLease[]
 }
 
+/** Optional scope constraints attached when binding a session to a paired machine. */
+export interface BindMachineSessionOptions {
+  /** Explicitly authorized `dshfs://` URI roots (or physical paths inside Hub DSH-FS roots). */
+  readonly dshFsRoots?: readonly string[]
+  /** Authoritative grant tier active for this session (`read_only` blocks reverse `dshfs.write`). */
+  readonly grantTier?: GrantTier
+  /** Optional expiration timestamp in Unix ms after which the session authorization is revoked. */
+  readonly expiresAtMs?: number
+}
+
+/** Minimal structural session-lifecycle event source used to automatically unbind ended sessions. */
+export interface BrokerSessionLifecycleSource {
+  /** Subscribe to structured lifecycle events (`disposed`, `machine_rebound`, etc.). */
+  onEvent?(
+    listener: (event: {
+      readonly kind: string
+      readonly sessionId: string
+      readonly machineId?: MachineId
+      readonly previousMachineId?: MachineId
+    }) => void,
+  ): CoreDisposer
+  /** Subscribe to committed lifecycle status records (`disposed`, `closed`, etc.). */
+  subscribe?(
+    listener: (record: {
+      readonly sessionId: string
+      readonly status: string
+      readonly machineId?: MachineId
+    }) => void,
+  ): CoreDisposer
+}
+
 /** Options accepted by {@link DaemonBroker.invoke}. */
 export interface InvokeRpcOptions {
   /** Pre-signed Hub {@link ExecutionPolicyEnvelope} to attach verbatim. */
@@ -170,12 +210,42 @@ export interface InvokeRpcOptions {
   readonly policy?: InvokeRpcPolicyOptions
   /** Optional step-scoped external credential lease attached to `rpc_req`. */
   readonly stepLease?: StepCredentialLease
+  /** Optional ephemeral in-memory secret value for `stepLease` (encrypted in transit, never persisted). */
+  readonly stepSecretValue?: string
   /** Per-call RPC timeout in milliseconds (default `30_000`). */
   readonly timeoutMs?: number
   /** Optional cancellation signal aborting the in-flight RPC wait. */
   readonly signal?: AbortSignal
   /** Optional callback receiving incremental {@link RpcStreamFrame} chunks before terminal response. */
   readonly onStream?: (frame: RpcStreamFrame) => void
+}
+
+/** Input parameters for opening an outbound Cloud Hub carrier leg to a stateless `dsh-relay` route. */
+export interface DialRelayRouteInput {
+  /** Relay base WebSocket or HTTP(S) URL (e.g. `wss://relay.example.com` or `ws://127.0.0.1:8443`). */
+  readonly relayUrl: string
+  /** Stateless `rt-<52 lower-base32>` route identifier. */
+  readonly routeId: RouteId
+  /** Unpadded 43-char base64url route preimage secret. */
+  readonly routeSecretB64Url: string
+  /** Optional monotonic hub relay connection epoch (`>= 1`; auto-incremented per route when omitted). */
+  readonly epoch?: number
+  /** Optional timeout in milliseconds for opening the relay WebSocket (default `10_000`). */
+  readonly connectTimeoutMs?: number
+  /** Optional remote address label stored on the carrier connection (default `'relay'`). */
+  readonly remoteLabel?: string
+}
+
+/** Result returned by {@link DaemonBroker.dialRelayRoute}. */
+export interface DialRelayRouteResult {
+  /** Relay WebSocket URL dialed (`/relay/v1/:routeId`). */
+  readonly url: string
+  /** Route identifier dialed. */
+  readonly routeId: RouteId
+  /** Monotonic hub epoch sent in `x-dsh-relay-epoch`. */
+  readonly epoch: number
+  /** Close helper disconnecting this relay WebSocket leg. */
+  readonly close: (code?: number, reason?: string) => void
 }
 
 /** Options constructing a {@link DaemonBroker}. */
@@ -188,12 +258,16 @@ export interface DaemonBrokerOptions {
   readonly storeOptions?: DaemonRegistryStoreOptions
   /** Optional Hub {@link DshFsHostService} serving reverse `dshfs.*` RPCs from daemons. */
   readonly dshFs?: DshFsHostService
+  /** Optional session lifecycle publisher used to auto-unbind sessions when disposed or rebound. */
+  readonly sessionLifecycle?: BrokerSessionLifecycleSource
   /** Authoritative public/reachable Hub URL advertised in endpoints and default token issuance. */
   readonly hubUrl?: string
   /** Optional heartbeat overrides (defaults strictly to {@link UNIFIED_HEARTBEAT_CONFIG}). */
   readonly heartbeat?: HeartbeatOptions
   /** Handshake completion deadline in milliseconds (default `15_000`). */
   readonly handshakeTimeoutMs?: number
+  /** Drain window in milliseconds allowing in-flight RPCs on a previous MBB carrier to complete (default `5_000`). */
+  readonly mbbDrainWindowMs?: number
   /** Maximum concurrent unauthenticated WebSocket carriers globally before rejecting with 503 (default `64`). */
   readonly maxPendingConnections?: number
   /** Maximum concurrent unauthenticated WebSocket carriers per remote IP before rejecting with 429 (default `8`). */
@@ -234,13 +308,40 @@ export interface StandaloneBrokerHandle {
   close(): Promise<void>
 }
 
+/** Handler invoked for authenticated daemon -> Hub reverse RPC calls (e.g. Reverse MCP). */
+export type ReverseRpcHandler = (
+  machineId: MachineId,
+  frame: RpcReqFrame,
+) => Promise<unknown> | unknown
+
 interface PendingRpcEntry {
   readonly id: string
   readonly resolve: (frame: RpcResFrame) => void
   readonly reject: (error: Error) => void
   readonly onStream?: (frame: RpcStreamFrame) => void
-  readonly timer: ReturnType<typeof setTimeout>
+  readonly timer?: ReturnType<typeof setTimeout>
   readonly abortCleanup?: () => void
+}
+
+interface PendingHeartbeatPing {
+  readonly seq: number
+  readonly sentAtMs: number
+  readonly deadlineMs: number
+  missed: boolean
+}
+
+interface BoundMachineSessionState {
+  readonly sessionId: string
+  dshFsRoots?: readonly string[]
+  grantTier?: GrantTier
+  expiresAtMs?: number
+  explicitPin: boolean
+  inFlightCount: number
+}
+
+interface RpcSessionBindingLease {
+  readonly machineId: MachineId
+  readonly sessionId: string
 }
 
 interface CarrierConnection {
@@ -255,12 +356,16 @@ interface CarrierConnection {
   handshakeTimer: ReturnType<typeof setTimeout> | undefined
   heartbeatInterval: ReturnType<typeof setInterval> | undefined
   pendingPingTimer: ReturnType<typeof setTimeout> | undefined
-  pendingPingSeq: number | undefined
+  readonly pendingPings: PendingHeartbeatPing[]
+  lastPongAtMs: number
+  oldestUnackedPingSentAtMs: number | undefined
   pingSeq: number
   consecutiveMisses: number
   lastHeartbeatTickMs: number
   readonly pendingRpcs: Map<string, PendingRpcEntry>
   gracefulTimer: ReturnType<typeof setTimeout> | undefined
+  draining: boolean
+  drainTimer: ReturnType<typeof setTimeout> | undefined
 }
 
 interface StagedCandidateState {
@@ -276,6 +381,35 @@ interface MachineCarrierSlot {
   stagedCandidate: StagedCandidateState | undefined
   /** Uncommitted candidate epoch (`0` when no MBB candidate is staged). */
   candidateEpoch: number
+  /** Previous carriers finishing in-flight RPCs during a bounded MBB drain window. */
+  readonly drainingCarriers: Set<CarrierConnection>
+}
+
+const DEFAULT_MBB_DRAIN_WINDOW_MS = 5_000
+const STEP_CREDENTIAL_SECRET_PARAM_KEY = '__dshStepCredentialSecret' as const
+
+function buildHubRelayWsUrl(relayUrl: string, routeId: RouteId): string {
+  const parsed = new URL(relayUrl)
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:' && parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new DaemonRegistryError('POLICY_INVALID', `Unsupported relay URL protocol "${parsed.protocol}".`)
+  }
+  const wsProtocol = parsed.protocol === 'http:' || parsed.protocol === 'ws:' ? 'ws:' : 'wss:'
+  return `${wsProtocol}//${parsed.host}/relay/v1/${routeId}`
+}
+
+function attachStepCredentialSecret(
+  params: Readonly<Record<string, unknown>>,
+  stepLease?: StepCredentialLease,
+  stepSecretValue?: string,
+): Readonly<Record<string, unknown>> {
+  const secret = stepSecretValue ?? stepLease?.secretValue
+  if (stepLease === undefined || typeof secret !== 'string' || secret.length === 0) {
+    return params
+  }
+  return {
+    ...params,
+    [STEP_CREDENTIAL_SECRET_PARAM_KEY]: secret,
+  }
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -354,6 +488,221 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     throw new DaemonRegistryError('POLICY_INVALID', 'Request body must be a JSON object.')
   }
   return parsed
+}
+
+const READ_ONLY_RPC_METHODS: ReadonlySet<string> = new Set([
+  'fs.stat',
+  'fs.read',
+  'fs.readFile',
+  'fs.listDir',
+  'fs.readdir',
+  'fs.search',
+  'git.probeFact',
+  'git.status',
+  'git.diff',
+  'git.branches',
+  'git.patchExport',
+  'worktree.list',
+  'worktree.diffPatch',
+  'sandbox.probeCapabilities',
+  'pty.ping',
+  'pty.list',
+  'pty.snapshot',
+  'jobs.list',
+  'jobs.output',
+  'jobs.readOutput',
+  'spill.read',
+  'spill.readChunk',
+  'spill.stat',
+  'lsp.status',
+  'lsp.request',
+  'acp.listEngines',
+  'acp.probe',
+  'acp.probeEngines',
+  'acp.status',
+  'acp.usage',
+])
+
+const FILE_TARGETED_FS_METHODS: ReadonlySet<string> = new Set([
+  'fs.read',
+  'fs.readFile',
+  'fs.write',
+  'fs.writeFile',
+  'fs.patch',
+  'fs.rm',
+  'fs.rename',
+])
+
+const NON_PATH_MUTATING_RPC_METHODS: ReadonlySet<string> = new Set([
+  'jobs.kill',
+  'pty.write',
+  'pty.resize',
+  'pty.kill',
+  'spill.write',
+  'spill.delete',
+  'spill.release',
+  'lsp.notify',
+  'lsp.stop',
+  'acp.prompt',
+  'acp.sendMessage',
+  'acp.cancel',
+  'acp.interrupt',
+  'acp.dispose',
+  'acp.close',
+])
+
+function isReadOnlyRpcCall(method: string, params: Readonly<Record<string, unknown>>): boolean {
+  if (READ_ONLY_RPC_METHODS.has(method)) return true
+  if (method === 'git.exec') {
+    return params['write'] === false
+  }
+  if (method === 'ptc.batch') {
+    const calls = params['calls']
+    if (!Array.isArray(calls) || calls.length === 0) return true
+    return calls.every((entry) => {
+      if (!isObjectRecord(entry) || typeof entry['method'] !== 'string') return false
+      const subParams = isObjectRecord(entry['params']) ? entry['params'] : {}
+      return isReadOnlyRpcCall(entry['method'], subParams)
+    })
+  }
+  return requiredPermissionForRpcMethod(method) === undefined
+}
+
+function normalizeAbsolutePosixPath(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || trimmed.startsWith('dshfs://')) return undefined
+  const unified = trimmed.replaceAll('\\', '/')
+  if (!unified.startsWith('/')) return undefined
+  const normalized = posix.normalize(unified)
+  if (!normalized.startsWith('/')) return undefined
+  if (normalized.length > 1 && normalized.endsWith('/')) {
+    return normalized.slice(0, -1)
+  }
+  return normalized
+}
+
+function commonPosixAncestor(paths: readonly string[]): string {
+  const first = paths[0]
+  if (first === undefined) return '/'
+  let commonParts = first.split('/').filter(seg => seg.length > 0)
+  for (let i = 1; i < paths.length; i += 1) {
+    const nextPath = paths[i]
+    if (nextPath === undefined) continue
+    const parts = nextPath.split('/').filter(seg => seg.length > 0)
+    let matched = 0
+    while (matched < commonParts.length && matched < parts.length && commonParts[matched] === parts[matched]) {
+      matched += 1
+    }
+    commonParts = commonParts.slice(0, matched)
+  }
+  return commonParts.length === 0 ? '/' : `/${commonParts.join('/')}`
+}
+
+function collectRpcCandidatePaths(
+  method: string,
+  params: Readonly<Record<string, unknown>>,
+): { readonly rootCandidates: string[]; readonly writeCandidates: string[] } {
+  const rootCandidates: string[] = []
+  const writeCandidates: string[] = []
+
+  const addRoot = (raw: unknown, useParentDir = false): string | undefined => {
+    if (typeof raw !== 'string') return undefined
+    const norm = normalizeAbsolutePosixPath(raw)
+    if (norm === undefined) return undefined
+    const rootCandidate = useParentDir && norm !== '/' ? posix.dirname(norm) : norm
+    rootCandidates.push(rootCandidate)
+    return norm
+  }
+
+  if (method === 'ptc.batch' && Array.isArray(params['calls'])) {
+    for (const entry of params['calls']) {
+      if (!isObjectRecord(entry) || typeof entry['method'] !== 'string') continue
+      const subMethod = entry['method']
+      const subParams = isObjectRecord(entry['params']) ? entry['params'] : {}
+      const sub = collectRpcCandidatePaths(subMethod, subParams)
+      rootCandidates.push(...sub.rootCandidates)
+      if (!isReadOnlyRpcCall(subMethod, subParams)) {
+        writeCandidates.push(...sub.writeCandidates)
+      }
+    }
+    return { rootCandidates, writeCandidates }
+  }
+
+  const isFileFs = FILE_TARGETED_FS_METHODS.has(method)
+  if (method === 'fs.rename') {
+    const fromNorm = addRoot(params['from'], true)
+    const toNorm = addRoot(params['to'], true)
+    if (fromNorm !== undefined) writeCandidates.push(fromNorm)
+    if (toNorm !== undefined) writeCandidates.push(toNorm)
+    return { rootCandidates, writeCandidates }
+  }
+
+  const pathNorm = addRoot(params['path'], isFileFs)
+  if (
+    pathNorm !== undefined
+    && (method === 'fs.write' || method === 'fs.writeFile' || method === 'fs.patch' || method === 'fs.mkdir' || method === 'fs.rm')
+  ) {
+    writeCandidates.push(pathNorm)
+  }
+
+  addRoot(params['rootPath'])
+  const cwdNorm = addRoot(params['cwd'])
+  const repoNorm = addRoot(params['repoPath'])
+  const targetDirNorm = addRoot(params['targetDir'])
+  const worktreeNorm = addRoot(params['worktreePath'])
+  const workspaceNorm = addRoot(params['workspaceRoot'])
+
+  if (method === 'worktree.create') {
+    if (repoNorm !== undefined) writeCandidates.push(repoNorm)
+    if (cwdNorm !== undefined) writeCandidates.push(cwdNorm)
+    if (targetDirNorm !== undefined) writeCandidates.push(targetDirNorm)
+  } else if (method === 'worktree.remove') {
+    if (repoNorm !== undefined) writeCandidates.push(repoNorm)
+    if (cwdNorm !== undefined) writeCandidates.push(cwdNorm)
+    if (worktreeNorm !== undefined) writeCandidates.push(worktreeNorm)
+  } else if (!NON_PATH_MUTATING_RPC_METHODS.has(method)) {
+    const dirTarget = cwdNorm ?? repoNorm ?? worktreeNorm ?? workspaceNorm
+    if (dirTarget !== undefined) writeCandidates.push(dirTarget)
+  }
+
+  return { rootCandidates, writeCandidates }
+}
+
+function normalizeAuthorizedDshFsRoot(
+  rawRoot: string,
+  dshFsRoots?: { readonly fsRoot: string; readonly roRoot: string; readonly runRoot: string },
+): string | undefined {
+  const trimmed = rawRoot.trim()
+  if (trimmed.length === 0) return undefined
+  if (trimmed.startsWith('dshfs://')) {
+    const parsed = parseDshFsUri(trimmed)
+    return parsed.ok ? parsed.normalizedUri : undefined
+  }
+  if (dshFsRoots === undefined) return undefined
+  const resolvedTarget = resolve(trimmed)
+  const areas: readonly (readonly ['fs' | 'ro' | 'run', string])[] = [
+    ['fs', resolve(dshFsRoots.fsRoot)],
+    ['ro', resolve(dshFsRoots.roRoot)],
+    ['run', resolve(dshFsRoots.runRoot)],
+  ]
+  for (const [area, physicalRoot] of areas) {
+    const rel = relative(physicalRoot, resolvedTarget)
+    if (rel === '') return `dshfs://${area}`
+    if (rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('/')) {
+      const posixRel = rel.split(sep).filter(seg => seg.length > 0).join('/')
+      return `dshfs://${area}/${posixRel}`
+    }
+  }
+  return undefined
+}
+
+function isDshFsUriWithinRoots(normalizedUri: string, authorizedRoots: readonly string[]): boolean {
+  for (const root of authorizedRoots) {
+    if (normalizedUri === root || normalizedUri.startsWith(`${root}/`)) {
+      return true
+    }
+  }
+  return false
 }
 
 function parseRemoteDshFsRequest(method: string, params: Readonly<Record<string, unknown>>): RemoteDshFsRequest | null {
@@ -442,6 +791,142 @@ function isWildcardBindHost(host: string): boolean {
     || normalized === '[0:0:0:0:0:0:0:0]'
 }
 
+function mapPtyV10KindToOpcode(kind: number): PtyV10FrameOpcode | null {
+  switch (kind) {
+    case PTY_V10_FRAME_KINDS.DATA:
+      return 'data'
+    case PTY_V10_FRAME_KINDS.RESIZE:
+      return 'resize'
+    case PTY_V10_FRAME_KINDS.CREDIT_GRANT:
+      return 'credit_grant'
+    case PTY_V10_FRAME_KINDS.EXIT:
+      return 'exit'
+    case PTY_V10_FRAME_KINDS.PING:
+      return 'ping'
+    case PTY_V10_FRAME_KINDS.PONG:
+      return 'pong'
+    default:
+      return null
+  }
+}
+
+function isTailscaleIp(ip: string): boolean {
+  const cleaned = ip.trim().replace(/^::ffff:/iu, '')
+  if (cleaned.toLowerCase().startsWith('fd7a:115c:a1e0:')) return true
+  const parts = cleaned.split('.').map(part => Number.parseInt(part, 10))
+  return parts.length === 4
+    && parts.every(n => Number.isInteger(n) && n >= 0 && n <= 255)
+    && parts[0] === 100
+    && (parts[1] ?? -1) >= 64
+    && (parts[1] ?? 999) <= 127
+}
+
+function deriveInitialCandidateEndpoints(remoteIp: string, hubUrl: string): TransportEndpoint[] {
+  const endpoints: TransportEndpoint[] = [toWssEndpoint(hubUrl)]
+  const normalizedIp = remoteIp.trim().replace(/^::ffff:/iu, '')
+  if (normalizedIp.length > 0 && isTailscaleIp(normalizedIp)) {
+    endpoints.unshift({
+      kind: 'tailscale_direct',
+      tier: 1,
+      priority: 'tier_1a',
+      ip: normalizedIp,
+      port: 0,
+    })
+  }
+  return endpoints
+}
+
+function sanitizeOptionalHostPath(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || trimmed.length > 1024 || trimmed.includes('\0')) return undefined
+  return trimmed
+}
+
+function sanitizeCandidateEndpoints(raw: unknown): TransportEndpoint[] {
+  if (!Array.isArray(raw)) return []
+  const result: TransportEndpoint[] = []
+  for (const item of raw) {
+    if (!isObjectRecord(item)) continue
+    const kind = item['kind']
+    if (kind === 'local_ipc') {
+      const transport = item['transport']
+      const address = sanitizeOptionalHostPath(item['address'])
+      if ((transport === 'unix_0600_socket' || transport === 'win_128bit_named_pipe') && address !== undefined) {
+        result.push({
+          kind: 'local_ipc',
+          tier: 0,
+          transport,
+          address,
+          ...(item['electronBridge'] === 'utility_process_message_port_main'
+            ? { electronBridge: 'utility_process_message_port_main' as const }
+            : {}),
+          ...(item['maxSocketPathBytes'] === 103 ? { maxSocketPathBytes: 103 as const } : {}),
+          neverDegradeToNetwork: true,
+        })
+      }
+      continue
+    }
+    if (kind === 'tailscale_direct') {
+      const ip = typeof item['ip'] === 'string' ? item['ip'].trim() : ''
+      const port = typeof item['port'] === 'number' && Number.isInteger(item['port']) && item['port'] >= 0 && item['port'] <= 65535
+        ? item['port']
+        : 0
+      if (ip.length > 0 && ip.length <= 128) {
+        const magicDnsHost = typeof item['magicDnsHost'] === 'string' && item['magicDnsHost'].trim().length > 0
+          ? item['magicDnsHost'].trim()
+          : undefined
+        const browserFastPathWssUrl = typeof item['browserFastPathWssUrl'] === 'string'
+          && item['browserFastPathWssUrl'].startsWith('wss://')
+          ? item['browserFastPathWssUrl'] as `wss://${string}`
+          : undefined
+        const interfaceName = typeof item['interfaceName'] === 'string' && item['interfaceName'].trim().length > 0
+          ? item['interfaceName'].trim()
+          : undefined
+        result.push({
+          kind: 'tailscale_direct',
+          tier: 1,
+          priority: 'tier_1a',
+          ip,
+          port,
+          ...(magicDnsHost !== undefined ? { magicDnsHost } : {}),
+          ...(browserFastPathWssUrl !== undefined ? { browserFastPathWssUrl } : {}),
+          ...(interfaceName !== undefined ? { interfaceName } : {}),
+        })
+      }
+      continue
+    }
+    if (kind === 'lan_direct') {
+      const ip = typeof item['ip'] === 'string' ? item['ip'].trim() : ''
+      const port = typeof item['port'] === 'number' && Number.isInteger(item['port']) && item['port'] >= 0 && item['port'] <= 65535
+        ? item['port']
+        : 0
+      if (ip.length > 0 && ip.length <= 128) {
+        result.push({
+          kind: 'lan_direct',
+          tier: 1,
+          priority: 'tier_1a',
+          ip,
+          port,
+        })
+      }
+      continue
+    }
+    if (kind === 'hub_wss') {
+      const url = typeof item['url'] === 'string' ? item['url'].trim() : ''
+      if (url.startsWith('wss://')) {
+        result.push({
+          kind: 'hub_wss',
+          tier: 1,
+          priority: 'tier_1b',
+          url: url as `wss://${string}`,
+        })
+      }
+    }
+  }
+  return result
+}
+
 function mapRpcErrorCode(code: string): ExecutionWorldRpcErrorCode {
   switch (code) {
     case 'POLICY_SIGNATURE_INVALID':
@@ -469,6 +954,7 @@ export class DaemonBroker implements DaemonRegistryService {
   private readonly dshFs: DshFsHostService | undefined
   private readonly heartbeat: ResolvedHeartbeatConfig
   private readonly handshakeTimeoutMs: number
+  private readonly mbbDrainWindowMs: number
   private readonly maxPendingConnections: number
   private readonly maxPendingPerIp: number
   private readonly maxUpgradesPerMinutePerIp: number
@@ -477,13 +963,18 @@ export class DaemonBroker implements DaemonRegistryService {
   private readonly wss: WebSocketServer
   private readonly slots = new Map<MachineId, MachineCarrierSlot>()
   private readonly connections = new Set<CarrierConnection>()
+  private readonly relayRouteEpochs = new Map<RouteId, number>()
   private readonly upgradeAttemptsByIp = new Map<string, number[]>()
-  private readonly machineSessions = new Map<MachineId, Set<string>>()
+  private readonly machineSessions = new Map<MachineId, Map<string, BoundMachineSessionState>>()
+  private readonly lifecycleDisposers = new Set<CoreDisposer>()
   private minAuthEpoch = 0
   private readonly sandboxProviders = new Map<string, SandboxProviderContract>()
   private readonly changeListeners = new Set<(event: MachineNodeChangeEvent) => void>()
   private readonly ptyListeners = new Set<(machineId: MachineId, frame: PtyWireFrame) => void>()
-  private readonly walListeners = new Set<(machineId: MachineId, frame: WalAppendFrame) => void>()
+  private readonly walListeners = new Set<
+    (machineId: MachineId, frame: WalAppendFrame) => WalAckFrame | void | Promise<WalAckFrame | void>
+  >()
+  private readonly reverseRpcHandlers = new Map<string, ReverseRpcHandler>()
 
   /**
    * Create a new {@link DaemonBroker}.
@@ -500,6 +991,9 @@ export class DaemonBroker implements DaemonRegistryService {
     this.dshFs = options.dshFs
     this.hubUrl = options.hubUrl ?? 'http://127.0.0.1:3080'
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
+    this.mbbDrainWindowMs = options.mbbDrainWindowMs !== undefined
+      ? Math.max(0, Math.floor(options.mbbDrainWindowMs))
+      : DEFAULT_MBB_DRAIN_WINDOW_MS
     this.maxPendingConnections = Math.max(1, options.maxPendingConnections ?? DEFAULT_MAX_PENDING_CONNECTIONS)
     this.maxPendingPerIp = Math.max(1, options.maxPendingPerIp ?? DEFAULT_MAX_PENDING_PER_IP)
     this.maxUpgradesPerMinutePerIp = Math.max(
@@ -525,8 +1019,56 @@ export class DaemonBroker implements DaemonRegistryService {
         highestEpoch: record.highestCarrierEpoch,
         stagedCandidate: undefined,
         candidateEpoch: 0,
+        drainingCarriers: new Set(),
       })
     }
+    if (options.sessionLifecycle !== undefined) {
+      this.attachSessionLifecycle(options.sessionLifecycle)
+    }
+  }
+
+  /**
+   * Attach a session-lifecycle publisher so disposed or rebound sessions are automatically
+   * unbound from paired machines via {@link unbindMachineSession}.
+   * @param lifecycle - Session lifecycle event source.
+   * @returns Synchronous disposer detaching the subscriptions.
+   */
+  attachSessionLifecycle(lifecycle: BrokerSessionLifecycleSource): CoreDisposer {
+    const disposers: CoreDisposer[] = []
+    if (lifecycle.onEvent !== undefined) {
+      disposers.push(lifecycle.onEvent((event) => {
+        if (event.kind === 'disposed' || event.kind === 'closed') {
+          if (event.machineId !== undefined) {
+            this.unbindMachineSession(event.machineId, event.sessionId)
+          } else {
+            this.unbindSessionAcrossAllMachines(event.sessionId)
+          }
+          return
+        }
+        if (event.kind === 'machine_rebound' && event.previousMachineId !== undefined) {
+          this.unbindMachineSession(event.previousMachineId, event.sessionId)
+        }
+      }))
+    }
+    if (lifecycle.subscribe !== undefined) {
+      disposers.push(lifecycle.subscribe((record) => {
+        if (record.status === 'disposed' || record.status === 'closed') {
+          if (record.machineId !== undefined) {
+            this.unbindMachineSession(record.machineId, record.sessionId)
+          } else {
+            this.unbindSessionAcrossAllMachines(record.sessionId)
+          }
+        }
+      }))
+    }
+    const disposeAll: CoreDisposer = () => {
+      for (const dispose of disposers) {
+        dispose()
+      }
+      this.lifecycleDisposers.delete(disposeAll)
+    }
+    this.lifecycleDisposers.add(disposeAll)
+    return disposeAll
   }
 
   /**
@@ -621,20 +1163,43 @@ export class DaemonBroker implements DaemonRegistryService {
   }
 
   /**
-   * Authorize `machineId` to access `dshfs://run/<sessionId>/...` via reverse `dshfs.*` RPCs.
-   * Automatically recorded when Hub dispatches an RPC with a signed `policyEnvelope`.
+   * Authorize `machineId` to access scoped `dshfs://` roots via reverse `dshfs.*` RPCs.
+   * Automatically acquired for the duration of signed RPC calls and released on completion.
    * @param machineId - Paired daemon machine identifier.
    * @param sessionId - Authorized session identifier.
+   * @param options - Optional active `dshFsRoots`, `grantTier`, and expiration metadata.
    */
-  bindMachineSession(machineId: MachineId, sessionId: string): void {
+  bindMachineSession(
+    machineId: MachineId,
+    sessionId: string,
+    options?: BindMachineSessionOptions,
+  ): void {
     const normalized = sessionId.trim()
     if (normalized.length === 0) return
     let bound = this.machineSessions.get(machineId)
     if (bound === undefined) {
-      bound = new Set<string>()
+      bound = new Map<string, BoundMachineSessionState>()
       this.machineSessions.set(machineId, bound)
     }
-    bound.add(normalized)
+    const normalizedRoots = options?.dshFsRoots !== undefined
+      ? this.normalizeDshFsRoots(options.dshFsRoots)
+      : undefined
+    const existing = bound.get(normalized)
+    if (existing !== undefined) {
+      existing.explicitPin = true
+      if (normalizedRoots !== undefined) existing.dshFsRoots = normalizedRoots
+      if (options?.grantTier !== undefined) existing.grantTier = options.grantTier
+      if (options?.expiresAtMs !== undefined) existing.expiresAtMs = options.expiresAtMs
+      return
+    }
+    bound.set(normalized, {
+      sessionId: normalized,
+      ...(normalizedRoots !== undefined ? { dshFsRoots: normalizedRoots } : {}),
+      ...(options?.grantTier !== undefined ? { grantTier: options.grantTier } : {}),
+      ...(options?.expiresAtMs !== undefined ? { expiresAtMs: options.expiresAtMs } : {}),
+      explicitPin: true,
+      inFlightCount: 0,
+    })
   }
 
   /**
@@ -650,6 +1215,93 @@ export class DaemonBroker implements DaemonRegistryService {
     if (bound.size === 0) {
       this.machineSessions.delete(machineId)
     }
+  }
+
+  private unbindSessionAcrossAllMachines(sessionId: string): void {
+    const normalized = sessionId.trim()
+    if (normalized.length === 0) return
+    for (const machineId of [...this.machineSessions.keys()]) {
+      this.unbindMachineSession(machineId, normalized)
+    }
+  }
+
+  private unbindAllMachineSessions(machineId: MachineId): void {
+    const bound = this.machineSessions.get(machineId)
+    if (bound === undefined) return
+    for (const sessionId of [...bound.keys()]) {
+      this.unbindMachineSession(machineId, sessionId)
+    }
+  }
+
+  private normalizeDshFsRoots(rawRoots: readonly string[]): readonly string[] {
+    const out: string[] = []
+    for (const raw of rawRoots) {
+      const normalized = normalizeAuthorizedDshFsRoot(raw, this.dshFs?.roots)
+      if (normalized !== undefined && !out.includes(normalized)) {
+        out.push(normalized)
+      }
+    }
+    return out
+  }
+
+  private acquireRpcSessionBinding(
+    machineId: MachineId,
+    sessionId: string,
+    options?: BindMachineSessionOptions,
+  ): RpcSessionBindingLease | undefined {
+    const normalized = sessionId.trim()
+    if (normalized.length === 0) return undefined
+    let bound = this.machineSessions.get(machineId)
+    if (bound === undefined) {
+      bound = new Map<string, BoundMachineSessionState>()
+      this.machineSessions.set(machineId, bound)
+    }
+    const normalizedRoots = options?.dshFsRoots !== undefined
+      ? this.normalizeDshFsRoots(options.dshFsRoots)
+      : undefined
+    const existing = bound.get(normalized)
+    if (existing !== undefined) {
+      existing.inFlightCount += 1
+      if (normalizedRoots !== undefined) existing.dshFsRoots = normalizedRoots
+      if (options?.grantTier !== undefined) existing.grantTier = options.grantTier
+      if (options?.expiresAtMs !== undefined) {
+        existing.expiresAtMs = existing.expiresAtMs !== undefined
+          ? Math.max(existing.expiresAtMs, options.expiresAtMs)
+          : options.expiresAtMs
+      }
+    } else {
+      bound.set(normalized, {
+        sessionId: normalized,
+        ...(normalizedRoots !== undefined ? { dshFsRoots: normalizedRoots } : {}),
+        ...(options?.grantTier !== undefined ? { grantTier: options.grantTier } : {}),
+        ...(options?.expiresAtMs !== undefined ? { expiresAtMs: options.expiresAtMs } : {}),
+        explicitPin: false,
+        inFlightCount: 1,
+      })
+    }
+    return { machineId, sessionId: normalized }
+  }
+
+  private releaseRpcSessionBinding(lease: RpcSessionBindingLease | undefined): void {
+    if (lease === undefined) return
+    const bound = this.machineSessions.get(lease.machineId)
+    const state = bound?.get(lease.sessionId)
+    if (state === undefined) return
+    state.inFlightCount = Math.max(0, state.inFlightCount - 1)
+    if (!state.explicitPin && state.inFlightCount === 0) {
+      this.unbindMachineSession(lease.machineId, lease.sessionId)
+    }
+  }
+
+  private pruneExpiredMachineSessions(machineId: MachineId, nowMs: number): Map<string, BoundMachineSessionState> | undefined {
+    const bound = this.machineSessions.get(machineId)
+    if (bound === undefined) return undefined
+    for (const [sid, state] of [...bound.entries()]) {
+      if (state.expiresAtMs !== undefined && nowMs > state.expiresAtMs && state.inFlightCount === 0) {
+        this.unbindMachineSession(machineId, sid)
+      }
+    }
+    return this.machineSessions.get(machineId)
   }
 
   /**
@@ -902,16 +1554,23 @@ export class DaemonBroker implements DaemonRegistryService {
           const policyRaw = isObjectRecord(body['policy']) ? body['policy'] : undefined
           const grantTierRaw = policyRaw?.['grantTier']
           const policy: InvokeRpcPolicyOptions | undefined = policyRaw !== undefined
-            && (grantTierRaw === 'read_only'
+            && (grantTierRaw === undefined
+              || grantTierRaw === 'read_only'
               || grantTierRaw === 'workspace_write'
               || grantTierRaw === 'edit_verify'
               || grantTierRaw === 'full_access')
             ? {
-              grantTier: grantTierRaw,
+              ...(grantTierRaw !== undefined ? { grantTier: grantTierRaw } : {}),
               ...(typeof policyRaw['sessionId'] === 'string' ? { sessionId: policyRaw['sessionId'] } : {}),
               ...(typeof policyRaw['workspaceRoot'] === 'string' ? { workspaceRoot: policyRaw['workspaceRoot'] } : {}),
               ...(Array.isArray(policyRaw['writePaths'])
                 ? { writePaths: policyRaw['writePaths'].filter((item): item is string => typeof item === 'string') }
+                : {}),
+              ...(Array.isArray(policyRaw['readOnlyPaths'])
+                ? { readOnlyPaths: policyRaw['readOnlyPaths'].filter((item): item is string => typeof item === 'string') }
+                : {}),
+              ...(Array.isArray(policyRaw['dshFsRoots'])
+                ? { dshFsRoots: policyRaw['dshFsRoots'].filter((item): item is string => typeof item === 'string') }
                 : {}),
               ...(typeof policyRaw['nmemAgentId'] === 'string' ? { nmemAgentId: policyRaw['nmemAgentId'] } : {}),
               ...(typeof policyRaw['allowNetwork'] === 'boolean' ? { allowNetwork: policyRaw['allowNetwork'] } : {}),
@@ -1105,51 +1764,80 @@ export class DaemonBroker implements DaemonRegistryService {
     const { carrier, record } = this.requireCallableCarrier(machineId)
     this.assertRpcPermissionAllowed(record, method)
     let policyEnvelope = opts.policyEnvelope
-    if (policyEnvelope === undefined && opts.policy !== undefined) {
+    if (policyEnvelope === undefined) {
       const p = opts.policy
+      const inferredReadOnly = isReadOnlyRpcCall(method, params)
+      const grantTier: GrantTier = p?.grantTier ?? (inferredReadOnly ? 'read_only' : 'workspace_write')
+      const derived = collectRpcCandidatePaths(method, params)
+      const explicitWorkspace = p?.workspaceRoot !== undefined
+        ? normalizeAbsolutePosixPath(p.workspaceRoot) ?? p.workspaceRoot
+        : undefined
+      const workspaceRoot = explicitWorkspace ?? commonPosixAncestor(derived.rootCandidates)
+      let writePaths: readonly string[]
+      if (grantTier === 'read_only') {
+        writePaths = []
+      } else if (p?.writePaths !== undefined) {
+        writePaths = p.writePaths
+      } else {
+        writePaths = [...new Set(derived.writeCandidates)]
+      }
+      const paramSessionId = typeof params['sessionId'] === 'string' && params['sessionId'].trim().length > 0
+        ? params['sessionId'].trim()
+        : undefined
+      const sessionId = p?.sessionId?.trim() || paramSessionId || `rpc_${randomBytes(8).toString('hex')}`
       policyEnvelope = await this.issuePolicyEnvelope({
         machineId,
-        sessionId: p.sessionId ?? 'hub-rpc',
-        ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
-        grantTier: p.grantTier,
-        workspaceRoot: p.workspaceRoot ?? '/',
-        writePaths: p.writePaths ?? [],
-        ...(p.readOnlyPaths !== undefined ? { readOnlyPaths: p.readOnlyPaths } : {}),
-        allowNetwork: p.allowNetwork ?? false,
-        ...(p.stepCredentialLeases !== undefined ? { stepCredentialLeases: p.stepCredentialLeases } : {}),
+        sessionId,
+        ...(p?.turnId !== undefined ? { turnId: p.turnId } : {}),
+        grantTier,
+        workspaceRoot,
+        writePaths,
+        ...(p?.readOnlyPaths !== undefined ? { readOnlyPaths: p.readOnlyPaths } : {}),
+        allowNetwork: p?.allowNetwork ?? false,
+        ...(p?.stepCredentialLeases !== undefined ? { stepCredentialLeases: p.stepCredentialLeases } : {}),
         nmemEnvScrub: {
           scrubKeys: [...DEFAULT_SCRUBBED_MEMORY_ENV_KEYS],
-          ...(p.nmemAgentId !== undefined ? { injectNmemAgentId: p.nmemAgentId } : {}),
+          ...(p?.nmemAgentId !== undefined ? { injectNmemAgentId: p.nmemAgentId } : {}),
         },
-        ttlMs: p.ttlMs ?? 60_000,
+        ttlMs: p?.ttlMs ?? 60_000,
       })
     }
-    if (policyEnvelope !== undefined) {
-      this.bindMachineSession(machineId, policyEnvelope.payload.sessionId)
-    }
+    const bindingLease = this.acquireRpcSessionBinding(machineId, policyEnvelope.payload.sessionId, {
+      ...(opts.policy?.dshFsRoots !== undefined ? { dshFsRoots: opts.policy.dshFsRoots } : {}),
+      grantTier: policyEnvelope.payload.grantTier,
+      expiresAtMs: policyEnvelope.payload.expiresAtMs,
+    })
 
     const requestId = `rpc_${randomUUID()}`
     const timeoutMs = opts.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
     const deadlineMs = this.now() + timeoutMs
+    const wireParams = attachStepCredentialSecret(params, opts.stepLease, opts.stepSecretValue)
     const frame: RpcReqFrame = {
       type: 'rpc_req',
       id: requestId,
       method,
-      params,
-      ...(policyEnvelope !== undefined ? { policyEnvelope } : {}),
+      params: wireParams,
+      policyEnvelope,
       ...(opts.stepLease !== undefined ? { stepLease: opts.stepLease } : {}),
       deadlineMs,
       carrierEpoch: carrier.carrierEpoch,
     }
 
-    const response = await this.sendRpcFrame(carrier, frame, timeoutMs, opts.signal, opts.onStream)
-    if (!response.ok) {
-      throw new DaemonRegistryError(
-        'RPC_REMOTE_ERROR',
-        response.error?.message ?? `Remote RPC "${method}" failed on "${machineId}".`,
-      )
+    try {
+      const response = await this.sendRpcFrame(carrier, frame, timeoutMs, opts.signal, opts.onStream)
+      if (!response.ok) {
+        throw new DaemonRegistryError(
+          'RPC_REMOTE_ERROR',
+          response.error?.message ?? `Remote RPC "${method}" failed on "${machineId}".`,
+        )
+      }
+      return response.result
+    } finally {
+      this.releaseRpcSessionBinding(bindingLease)
+      if (method === 'acp.dispose' || method === 'acp.close') {
+        this.unbindMachineSession(machineId, policyEnvelope.payload.sessionId)
+      }
     }
-    return response.result
   }
 
   /**
@@ -1166,35 +1854,48 @@ export class DaemonBroker implements DaemonRegistryService {
   ): Promise<ExecutionWorldRpcResponse> {
     const { carrier, record } = this.requireCallableCarrier(machineId)
     this.assertRpcPermissionAllowed(record, request.method)
-    this.bindMachineSession(machineId, request.policyEnvelope.payload.sessionId)
+    const bindingLease = this.acquireRpcSessionBinding(machineId, request.policyEnvelope.payload.sessionId, {
+      grantTier: request.policyEnvelope.payload.grantTier,
+      expiresAtMs: request.policyEnvelope.payload.expiresAtMs,
+    })
+    const stepLease = request.stepLease ?? request.policyEnvelope.payload.stepCredentialLeases[0]
+    const wireParams = attachStepCredentialSecret(request.params, stepLease, request.stepSecretValue)
     const frame: RpcReqFrame = {
       type: 'rpc_req',
       id: request.requestId,
       method: request.method,
-      params: request.params,
+      params: wireParams,
       policyEnvelope: request.policyEnvelope,
+      ...(stepLease !== undefined ? { stepLease } : {}),
       deadlineMs: this.now() + DEFAULT_RPC_TIMEOUT_MS,
       carrierEpoch: carrier.carrierEpoch,
     }
-    const res = await this.sendRpcFrame(carrier, frame, DEFAULT_RPC_TIMEOUT_MS, signal)
-    if (!res.ok) {
+    try {
+      const res = await this.sendRpcFrame(carrier, frame, DEFAULT_RPC_TIMEOUT_MS, signal)
+      if (!res.ok) {
+        return {
+          ok: false,
+          requestId: request.requestId,
+          error: {
+            code: mapRpcErrorCode(res.error?.code ?? 'INTERNAL_ERROR'),
+            message: res.error?.message ?? 'Remote RPC failed.',
+            retryable: false,
+          },
+        }
+      }
       return {
-        ok: false,
+        ok: true,
         requestId: request.requestId,
-        error: {
-          code: mapRpcErrorCode(res.error?.code ?? 'INTERNAL_ERROR'),
-          message: res.error?.message ?? 'Remote RPC failed.',
-          retryable: false,
+        result: {
+          kind: 'json',
+          payloadJson: JSON.stringify(res.result ?? null),
         },
       }
-    }
-    return {
-      ok: true,
-      requestId: request.requestId,
-      result: {
-        kind: 'json',
-        payloadJson: JSON.stringify(res.result ?? null),
-      },
+    } finally {
+      this.releaseRpcSessionBinding(bindingLease)
+      if (request.method === 'acp.close') {
+        this.unbindMachineSession(machineId, request.policyEnvelope.payload.sessionId)
+      }
     }
   }
 
@@ -1214,53 +1915,114 @@ export class DaemonBroker implements DaemonRegistryService {
   ): Promise<ExecutionWorldRpcResponse> {
     const { carrier, record } = this.requireCallableCarrier(machineId)
     this.assertRpcPermissionAllowed(record, request.method)
-    this.bindMachineSession(machineId, request.policyEnvelope.payload.sessionId)
+    const bindingLease = this.acquireRpcSessionBinding(machineId, request.policyEnvelope.payload.sessionId, {
+      grantTier: request.policyEnvelope.payload.grantTier,
+      expiresAtMs: request.policyEnvelope.payload.expiresAtMs,
+    })
+    const stepLease = request.stepLease ?? request.policyEnvelope.payload.stepCredentialLeases[0]
+    const wireParams = attachStepCredentialSecret(request.params, stepLease, request.stepSecretValue)
     const frame: RpcReqFrame = {
       type: 'rpc_req',
       id: request.requestId,
       method: request.method,
-      params: request.params,
+      params: wireParams,
       policyEnvelope: request.policyEnvelope,
-      deadlineMs: this.now() + DEFAULT_RPC_TIMEOUT_MS,
+      ...(stepLease !== undefined ? { stepLease } : {}),
       carrierEpoch: carrier.carrierEpoch,
     }
-    const res = await this.sendRpcFrame(carrier, frame, DEFAULT_RPC_TIMEOUT_MS, signal, (streamFrame) => {
-      if (streamFrame.done) {
-        onEvent({ kind: 'stream_end', requestId: request.requestId, reason: 'completed' })
-        return
-      }
-      if (streamFrame.binaryBase64 !== undefined) {
-        onEvent({
-          kind: 'subprocess_output',
-          requestId: request.requestId,
-          channel: 'stdout',
-          chunk: Buffer.from(streamFrame.binaryBase64, 'base64'),
-          seq: streamFrame.seq,
+    let offPtyListener: CoreDisposer | undefined
+    if (request.method === 'pty.attach') {
+      const targetPtyId = typeof request.params['ptyId'] === 'string' ? request.params['ptyId'] : ''
+      if (targetPtyId.length > 0) {
+        offPtyListener = this.onPtyFrame((srcMachineId, ptyFrame) => {
+          if (srcMachineId !== machineId || ptyFrame.ptyId !== targetPtyId) return
+          try {
+            const decoded = decodePtyV10Frame(ptyFrame.frameBytes)
+            const opcode = mapPtyV10KindToOpcode(decoded.kind)
+            if (opcode === null) return
+            onEvent({
+              kind: 'pty_v10_frame',
+              requestId: request.requestId,
+              header: {
+                version: PTY_V10_PROTOCOL_VERSION,
+                opcode,
+                streamId: decoded.sessionIdHash,
+                payloadLength: decoded.payload.byteLength,
+              },
+              payload: decoded.payload,
+            })
+          } catch (_decodeErr) {
+            // Ignore malformed PTY binary frames on stream dispatch.
+          }
         })
-        return
-      }
-      if (isObjectRecord(streamFrame.chunk) && typeof streamFrame.chunk['kind'] === 'string') {
-        onEvent(streamFrame.chunk as ExecutionWorldRpcStreamEvent)
-      }
-    })
-    if (!res.ok) {
-      return {
-        ok: false,
-        requestId: request.requestId,
-        error: {
-          code: mapRpcErrorCode(res.error?.code ?? 'INTERNAL_ERROR'),
-          message: res.error?.message ?? 'Remote RPC stream failed.',
-          retryable: false,
-        },
       }
     }
-    return {
-      ok: true,
-      requestId: request.requestId,
-      result: {
-        kind: 'json',
-        payloadJson: JSON.stringify(res.result ?? null),
-      },
+    try {
+      // Long-lived RPC streams (PTY attach, ACP turns, streaming jobs) are bounded by carrier
+      // heartbeat liveness and caller AbortSignal rather than the 30s single-shot RPC timeout.
+      const res = await this.sendRpcFrame(carrier, frame, null, signal, (streamFrame) => {
+        if (streamFrame.done) {
+          onEvent({ kind: 'stream_end', requestId: request.requestId, reason: 'completed' })
+          return
+        }
+        if (streamFrame.binaryBase64 !== undefined) {
+          onEvent({
+            kind: 'subprocess_output',
+            requestId: request.requestId,
+            channel: 'stdout',
+            chunk: Buffer.from(streamFrame.binaryBase64, 'base64'),
+            seq: streamFrame.seq,
+          })
+          return
+        }
+        if (isObjectRecord(streamFrame.chunk) && typeof streamFrame.chunk['kind'] === 'string') {
+          if (
+            streamFrame.chunk['kind'] === 'pty_v10_frame'
+            && isObjectRecord(streamFrame.chunk['header'])
+            && typeof streamFrame.chunk['payloadBase64'] === 'string'
+          ) {
+            const payload = Buffer.from(streamFrame.chunk['payloadBase64'], 'base64')
+            onEvent({
+              kind: 'pty_v10_frame',
+              requestId: request.requestId,
+              header: streamFrame.chunk['header'] as unknown as {
+                readonly version: typeof PTY_V10_PROTOCOL_VERSION
+                readonly opcode: PtyV10FrameOpcode
+                readonly streamId: number
+                readonly payloadLength: number
+              },
+              payload,
+            })
+            return
+          }
+          onEvent(streamFrame.chunk as ExecutionWorldRpcStreamEvent)
+        }
+      })
+      if (!res.ok) {
+        return {
+          ok: false,
+          requestId: request.requestId,
+          error: {
+            code: mapRpcErrorCode(res.error?.code ?? 'INTERNAL_ERROR'),
+            message: res.error?.message ?? 'Remote RPC stream failed.',
+            retryable: false,
+          },
+        }
+      }
+      return {
+        ok: true,
+        requestId: request.requestId,
+        result: {
+          kind: 'json',
+          payloadJson: JSON.stringify(res.result ?? null),
+        },
+      }
+    } finally {
+      offPtyListener?.()
+      this.releaseRpcSessionBinding(bindingLease)
+      if (request.method === 'acp.close') {
+        this.unbindMachineSession(machineId, request.policyEnvelope.payload.sessionId)
+      }
     }
   }
 
@@ -1272,7 +2034,7 @@ export class DaemonBroker implements DaemonRegistryService {
    * @param destroyEpoch - Optional ephemeral destroy fence epoch to tombstone.
    */
   async revokeMachine(machineId: MachineId, reason?: string, destroyEpoch?: number): Promise<void> {
-    this.machineSessions.delete(machineId)
+    this.unbindAllMachineSessions(machineId)
     const updated = this.store.revokeMachine(machineId, reason, destroyEpoch)
     const slot = this.slots.get(machineId)
     if (slot !== undefined) {
@@ -1282,6 +2044,15 @@ export class DaemonBroker implements DaemonRegistryService {
       if (staged !== undefined) {
         this.closeCarrier(
           staged,
+          DAEMON_WS_CLOSE_CODES.REVOKED,
+          'Machine revoked',
+          new DaemonRegistryError('MACHINE_REVOKED', `Machine "${machineId}" was revoked.`),
+        )
+      }
+      for (const draining of [...slot.drainingCarriers]) {
+        slot.drainingCarriers.delete(draining)
+        this.closeCarrier(
+          draining,
           DAEMON_WS_CLOSE_CODES.REVOKED,
           'Machine revoked',
           new DaemonRegistryError('MACHINE_REVOKED', `Machine "${machineId}" was revoked.`),
@@ -1329,14 +2100,161 @@ export class DaemonBroker implements DaemonRegistryService {
   }
 
   /**
+   * Send an outbound binary `pty_frame` (e.g. `CREDIT_GRANT`, `STDIN`, `RESIZE`, `PING`)
+   * directly over the authenticated encrypted daemon carrier.
+   * @param machineId - Target paired machine identifier.
+   * @param ptyId - Target PTY session identifier.
+   * @param frameBytes - Complete PTY v10 binary frame (`9-byte header + payload`).
+   */
+  sendPtyFrame(machineId: MachineId, ptyId: string, frameBytes: Uint8Array): void {
+    const { carrier, record } = this.requireCallableCarrier(machineId)
+    this.assertRpcPermissionAllowed(record, 'pty.attach')
+    const wireFrame: PtyWireFrame = {
+      type: 'pty_frame',
+      ptyId,
+      carrierEpoch: carrier.carrierEpoch,
+      frameBytes,
+    }
+    this.sendEncryptedFrame(carrier, wireFrame)
+  }
+
+  /**
+   * Register a handler for authenticated daemon -> Hub reverse RPC calls (e.g. `reverseMcp.call`
+   * or a prefix ending in `.` such as `reverseMcp.`).
+   * @param methodOrPrefix - Exact RPC method name or dot-terminated method prefix.
+   * @param handler - Callback returning JSON-serializable result or throwing a structured error.
+   * @returns Synchronous unsubscribe disposer.
+   */
+  registerReverseRpcHandler(methodOrPrefix: string, handler: ReverseRpcHandler): CoreDisposer {
+    const key = methodOrPrefix.trim()
+    if (key.length === 0) {
+      throw new RangeError('Reverse RPC method or prefix must be non-empty.')
+    }
+    this.reverseRpcHandlers.set(key, handler)
+    return () => {
+      if (this.reverseRpcHandlers.get(key) === handler) {
+        this.reverseRpcHandlers.delete(key)
+      }
+    }
+  }
+
+  /**
    * Subscribe to inbound `wal_append` frames received from `worker_leased` daemons.
+   * Listeners may optionally return a {@link WalAckFrame} which the broker automatically
+   * transmits back to the sender over its encrypted carrier.
    * @param listener - Callback receiving `(machineId, frame)`.
    * @returns Synchronous unsubscribe disposer.
    */
-  onWalAppend(listener: (machineId: MachineId, frame: WalAppendFrame) => void): CoreDisposer {
+  onWalAppend(
+    listener: (machineId: MachineId, frame: WalAppendFrame) => WalAckFrame | void | Promise<WalAckFrame | void>,
+  ): CoreDisposer {
     this.walListeners.add(listener)
     return () => {
       this.walListeners.delete(listener)
+    }
+  }
+
+  /**
+   * Send a `wal_ack` durability acknowledgement frame back to a paired daemon over its active encrypted carrier.
+   * @param machineId - Target paired machine identifier.
+   * @param ack - {@link WalAckFrame} produced by the Cloud Hub Turn WAL store.
+   * @returns `true` if transmitted onto an open authenticated carrier, `false` otherwise.
+   */
+  sendWalAck(machineId: MachineId, ack: WalAckFrame): boolean {
+    const slot = this.slots.get(machineId)
+    const active = slot?.active
+    if (active === undefined || active.phase !== 'authenticated' || active.ws.readyState !== active.ws.OPEN) {
+      return false
+    }
+    try {
+      this.sendEncryptedFrame(active, ack)
+      return true
+    } catch (_err) {
+      return false
+    }
+  }
+
+  /**
+   * Open an outbound Cloud Hub WebSocket carrier leg to a stateless zero-DB `dsh-relay`
+   * route (`/relay/v1/:routeId`) as `role: 'hub'`, attaching it into the exact same
+   * `Noise_NK` responder handshake and authenticated frame pipeline as direct `/api/daemon/ws` upgrades.
+   * @param input - Relay URL, stateless `rt-*` route ID, preimage secret, and optional epoch.
+   * @returns Connected relay handle with close disposer.
+   */
+  async dialRelayRoute(input: DialRelayRouteInput | PairingRelayBootstrap): Promise<DialRelayRouteResult> {
+    const routeId = input.routeId
+    const prevEpoch = this.relayRouteEpochs.get(routeId) ?? 0
+    const requestedEpoch = 'epoch' in input && input.epoch !== undefined ? input.epoch : prevEpoch + 1
+    if (!Number.isSafeInteger(requestedEpoch) || requestedEpoch < 1) {
+      throw new DaemonRegistryError('POLICY_INVALID', `Invalid relay epoch "${String(requestedEpoch)}".`)
+    }
+    const epoch = Math.max(prevEpoch + 1, requestedEpoch)
+    this.relayRouteEpochs.set(routeId, epoch)
+
+    const url = buildHubRelayWsUrl(input.relayUrl, routeId)
+    const connectTimeoutMs = 'connectTimeoutMs' in input && input.connectTimeoutMs !== undefined
+      ? Math.max(500, Math.floor(input.connectTimeoutMs))
+      : 10_000
+    const remoteLabel = 'remoteLabel' in input && input.remoteLabel !== undefined && input.remoteLabel.length > 0
+      ? input.remoteLabel
+      : `relay:${routeId}`
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${RELAY_PREIMAGE_PREFIX}${input.routeSecretB64Url}`,
+      'x-dsh-relay-role': 'hub',
+      'x-dsh-relay-epoch': String(epoch),
+    }
+
+    const ws = await new Promise<WebSocket>((resolveWs, rejectWs) => {
+      const socket = new WebSocket(url, { headers })
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        socket.terminate()
+        rejectWs(new DaemonRegistryError('MACHINE_OFFLINE', `Timed out dialing dsh-relay route "${routeId}" (${connectTimeoutMs}ms).`))
+      }, connectTimeoutMs)
+      timer.unref()
+
+      socket.once('open', () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolveWs(socket)
+      })
+      socket.once('error', (err) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        rejectWs(new DaemonRegistryError('MACHINE_OFFLINE', `Failed dialing dsh-relay route "${routeId}": ${err.message}`))
+      })
+      socket.once('close', (code, reason) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        rejectWs(
+          new DaemonRegistryError(
+            'MACHINE_OFFLINE',
+            `dsh-relay closed before open (code=${String(code)}${reason.length > 0 ? `: ${reason.toString('utf8')}` : ''}).`,
+          ),
+        )
+      })
+    })
+
+    this.attachWebSocket(ws, remoteLabel)
+    return {
+      url,
+      routeId,
+      epoch,
+      close: (code = 1000, reason = 'hub_relay_close') => {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          try {
+            ws.close(code, reason)
+          } catch (_err) {
+            ws.terminate()
+          }
+        }
+      },
     }
   }
 
@@ -1357,8 +2275,14 @@ export class DaemonBroker implements DaemonRegistryService {
       slot.active = undefined
       slot.stagedCandidate = undefined
       slot.candidateEpoch = 0
+      slot.drainingCarriers.clear()
     }
+    for (const dispose of [...this.lifecycleDisposers]) {
+      dispose()
+    }
+    this.lifecycleDisposers.clear()
     this.machineSessions.clear()
+    this.reverseRpcHandlers.clear()
     this.upgradeAttemptsByIp.clear()
     await new Promise<void>((resolve) => {
       this.wss.close(() => { resolve() })
@@ -1379,6 +2303,7 @@ export class DaemonBroker implements DaemonRegistryService {
         highestEpoch: persistedHighestEpoch,
         stagedCandidate: undefined,
         candidateEpoch: 0,
+        drainingCarriers: new Set(),
       }
       this.slots.set(machineId, slot)
     } else if (persistedHighestEpoch > slot.highestEpoch) {
@@ -1441,7 +2366,7 @@ export class DaemonBroker implements DaemonRegistryService {
   private sendRpcFrame(
     conn: CarrierConnection,
     frame: RpcReqFrame,
-    timeoutMs: number,
+    timeoutMs: number | null,
     signal?: AbortSignal,
     onStream?: (frame: RpcStreamFrame) => void,
   ): Promise<RpcResFrame> {
@@ -1452,15 +2377,20 @@ export class DaemonBroker implements DaemonRegistryService {
       const cleanup = (): void => {
         const entry = conn.pendingRpcs.get(frame.id)
         if (entry !== undefined) {
-          clearTimeout(entry.timer)
+          if (entry.timer !== undefined) clearTimeout(entry.timer)
           entry.abortCleanup?.()
           conn.pendingRpcs.delete(frame.id)
         }
+        if (conn.draining && conn.pendingRpcs.size === 0) {
+          this.finishDrainingCarrier(conn, 1000, 'MBB drained')
+        }
       }
-      const timer = setTimeout(() => {
-        cleanup()
-        reject(new DaemonRegistryError('RPC_TIMEOUT', `RPC "${frame.method}" timed out after ${String(timeoutMs)}ms.`))
-      }, timeoutMs)
+      const timer = timeoutMs !== null && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? setTimeout(() => {
+          cleanup()
+          reject(new DaemonRegistryError('RPC_TIMEOUT', `RPC "${frame.method}" timed out after ${String(timeoutMs)}ms.`))
+        }, timeoutMs)
+        : undefined
 
       let abortCleanup: (() => void) | undefined
       if (signal !== undefined) {
@@ -1485,7 +2415,7 @@ export class DaemonBroker implements DaemonRegistryService {
           reject(err)
         },
         ...(onStream !== undefined ? { onStream } : {}),
-        timer,
+        ...(timer !== undefined ? { timer } : {}),
         ...(abortCleanup !== undefined ? { abortCleanup } : {}),
       })
 
@@ -1511,12 +2441,16 @@ export class DaemonBroker implements DaemonRegistryService {
       handshakeTimer: undefined,
       heartbeatInterval: undefined,
       pendingPingTimer: undefined,
-      pendingPingSeq: undefined,
+      pendingPings: [],
+      lastPongAtMs: this.now(),
+      oldestUnackedPingSentAtMs: undefined,
       pingSeq: 0,
       consecutiveMisses: 0,
       lastHeartbeatTickMs: this.now(),
       pendingRpcs: new Map(),
       gracefulTimer: undefined,
+      draining: false,
+      drainTimer: undefined,
     }
     this.connections.add(conn)
 
@@ -1713,6 +2647,23 @@ export class DaemonBroker implements DaemonRegistryService {
       return
     }
 
+    // Validate carrierEpoch monotonicity BEFORE claiming the one-time pairing token
+    // so stale-epoch races do not burn single-use pairing tokens.
+    const existingRecord = this.store.getMachineRecord(machineId)
+    const slot = this.getOrCreateSlot(machineId, existingRecord?.highestCarrierEpoch ?? 0)
+    if (carrierEpoch <= slot.highestEpoch) {
+      this.sendAuthAckAndClose(
+        conn,
+        machineId,
+        carrierEpoch,
+        slot.active?.carrierId ?? frame.carrierId,
+        'CARRIER_FENCED',
+        `Stale carrierEpoch ${String(carrierEpoch)} <= active epoch ${String(slot.highestEpoch)}.`,
+        STALE_EPOCH_CLOSE_CODE,
+      )
+      return
+    }
+
     const claim = this.store.claimPairingToken({
       tokenId: frame.tokenId,
       machineId,
@@ -1731,21 +2682,6 @@ export class DaemonBroker implements DaemonRegistryService {
         closeCode = DAEMON_WS_CLOSE_CODES.REVOKED
       }
       this.sendAuthAckAndClose(conn, machineId, carrierEpoch, frame.carrierId, claim.errorCode, claim.message, closeCode)
-      return
-    }
-
-    const existingRecord = this.store.getMachineRecord(machineId)
-    const slot = this.getOrCreateSlot(machineId, existingRecord?.highestCarrierEpoch ?? 0)
-    if (carrierEpoch <= slot.highestEpoch) {
-      this.sendAuthAckAndClose(
-        conn,
-        machineId,
-        carrierEpoch,
-        slot.active?.carrierId ?? frame.carrierId,
-        'CARRIER_FENCED',
-        `Stale carrierEpoch ${String(carrierEpoch)} <= active epoch ${String(slot.highestEpoch)}.`,
-        STALE_EPOCH_CLOSE_CODE,
-      )
       return
     }
 
@@ -1784,7 +2720,7 @@ export class DaemonBroker implements DaemonRegistryService {
       tags,
       capabilities: frame.capabilities,
       activeEndpoint: toWssEndpoint(this.hubUrl),
-      candidateEndpoints: [],
+      candidateEndpoints: deriveInitialCandidateEndpoints(conn.remoteIp, this.hubUrl),
       pairedAtMs: nowMs,
       lastSeenAtMs: nowMs,
       ...(frame.destroyEpoch !== undefined ? { destroyEpoch: frame.destroyEpoch } : {}),
@@ -1949,12 +2885,25 @@ export class DaemonBroker implements DaemonRegistryService {
     }
   }
 
+  private finishDrainingCarrier(conn: CarrierConnection, code: number, reason: string, rpcError?: Error): void {
+    if (conn.drainTimer !== undefined) {
+      clearTimeout(conn.drainTimer)
+      conn.drainTimer = undefined
+    }
+    conn.draining = false
+    if (conn.machineId !== undefined) {
+      this.slots.get(conn.machineId)?.drainingCarriers.delete(conn)
+    }
+    this.closeCarrier(conn, code, reason, rpcError)
+  }
+
   private promoteActiveCarrier(
     slot: MachineCarrierSlot,
     nextConn: CarrierConnection,
     machineId: MachineId,
     carrierId: string,
     carrierEpoch: CarrierEpoch,
+    options: { readonly allowMbbDrain?: boolean } = {},
   ): void {
     this.clearHandshakeTimer(nextConn)
     const previous = slot.active
@@ -1976,23 +2925,46 @@ export class DaemonBroker implements DaemonRegistryService {
     nextConn.machineId = machineId
     nextConn.carrierId = carrierId
     nextConn.carrierEpoch = carrierEpoch
+    nextConn.draining = false
     slot.active = nextConn
     slot.highestEpoch = carrierEpoch
     this.startHeartbeat(nextConn)
 
     if (previous !== undefined && previous !== nextConn) {
-      this.closeCarrier(
-        previous,
-        STALE_EPOCH_CLOSE_CODE,
-        'Superseded by higher carrierEpoch',
-        new DaemonRegistryError('CARRIER_FENCED', `Carrier for "${machineId}" was replaced by epoch ${String(carrierEpoch)}.`),
-      )
+      if (options.allowMbbDrain === true && previous.pendingRpcs.size > 0 && this.mbbDrainWindowMs > 0) {
+        // Bounded MBB drain window: let already in-flight RPCs complete cleanly on the superseded carrier
+        // while all new RPCs and business frames route exclusively over `slot.active`.
+        this.stopHeartbeat(previous)
+        previous.draining = true
+        slot.drainingCarriers.add(previous)
+        if (previous.drainTimer !== undefined) clearTimeout(previous.drainTimer)
+        previous.drainTimer = setTimeout(() => {
+          this.finishDrainingCarrier(
+            previous,
+            STALE_EPOCH_CLOSE_CODE,
+            'MBB drain window expired',
+            new DaemonRegistryError(
+              'CARRIER_FENCED',
+              `Superseded MBB carrier for "${machineId}" drain window expired after ${String(this.mbbDrainWindowMs)}ms.`,
+            ),
+          )
+        }, this.mbbDrainWindowMs)
+        previous.drainTimer.unref()
+      } else {
+        this.closeCarrier(
+          previous,
+          STALE_EPOCH_CLOSE_CODE,
+          'Superseded by higher carrierEpoch',
+          new DaemonRegistryError('CARRIER_FENCED', `Carrier for "${machineId}" was replaced by epoch ${String(carrierEpoch)}.`),
+        )
+      }
     }
   }
 
   private async handleAuthenticatedFrame(conn: CarrierConnection, frame: WireFrame): Promise<void> {
     const machineId = conn.machineId
     if (machineId === undefined) return
+    const slot = this.slots.get(machineId)
 
     switch (frame.type) {
       case 'ping':
@@ -2014,6 +2986,9 @@ export class DaemonBroker implements DaemonRegistryService {
         this.handleGracefulShutdown(conn, machineId, frame)
         return
       case 'rpc_res': {
+        if (slot === undefined || (slot.active !== conn && !slot.drainingCarriers.has(conn))) {
+          return
+        }
         const pending = conn.pendingRpcs.get(frame.id)
         if (pending !== undefined) {
           pending.resolve(frame)
@@ -2021,6 +2996,9 @@ export class DaemonBroker implements DaemonRegistryService {
         return
       }
       case 'rpc_stream': {
+        if (slot === undefined || (slot.active !== conn && !slot.drainingCarriers.has(conn))) {
+          return
+        }
         const pending = conn.pendingRpcs.get(frame.id)
         if (pending?.onStream !== undefined) {
           pending.onStream(frame)
@@ -2028,6 +3006,15 @@ export class DaemonBroker implements DaemonRegistryService {
         return
       }
       case 'rpc_req': {
+        if (slot === undefined || slot.active !== conn) {
+          this.sendReverseRpcError(
+            conn,
+            frame.id,
+            'CARRIER_FENCED',
+            `Carrier "${conn.carrierId ?? 'unknown'}" is not the active promoted carrier for "${machineId}".`,
+          )
+          return
+        }
         const record = this.store.getMachineRecord(machineId)
         if (record === undefined || record.node.status === 'revoked' || record.revocationEpoch > 0) {
           this.sendReverseRpcError(conn, frame.id, 'MACHINE_REVOKED', `Machine "${machineId}" is revoked.`)
@@ -2046,6 +3033,9 @@ export class DaemonBroker implements DaemonRegistryService {
         return
       }
       case 'pty_frame': {
+        if (slot === undefined || slot.active !== conn) {
+          return
+        }
         const record = this.store.getMachineRecord(machineId)
         if (
           record === undefined
@@ -2061,6 +3051,9 @@ export class DaemonBroker implements DaemonRegistryService {
         return
       }
       case 'wal_append': {
+        if (slot === undefined || slot.active !== conn) {
+          return
+        }
         const record = this.store.getMachineRecord(machineId)
         if (
           record === undefined
@@ -2071,7 +3064,14 @@ export class DaemonBroker implements DaemonRegistryService {
           return
         }
         for (const listener of [...this.walListeners]) {
-          listener(machineId, frame)
+          const maybeAck = await listener(machineId, frame)
+          if (maybeAck !== undefined && maybeAck.type === 'wal_ack') {
+            try {
+              this.sendEncryptedFrame(conn, maybeAck)
+            } catch (_err) {
+              // Ignore send error on closing carrier.
+            }
+          }
         }
         return
       }
@@ -2098,13 +3098,22 @@ export class DaemonBroker implements DaemonRegistryService {
   }
 
   private handlePong(conn: CarrierConnection, machineId: MachineId, frame: PongFrame): void {
-    if (conn.pendingPingSeq === frame.seq && conn.pendingPingTimer !== undefined) {
-      clearTimeout(conn.pendingPingTimer)
-      conn.pendingPingTimer = undefined
-      conn.pendingPingSeq = undefined
-    }
-    conn.consecutiveMisses = 0
     const nowMs = this.now()
+    conn.lastPongAtMs = nowMs
+    conn.consecutiveMisses = 0
+
+    let writeIdx = 0
+    for (const entry of conn.pendingPings) {
+      if (entry.seq > frame.seq) {
+        conn.pendingPings[writeIdx] = entry
+        writeIdx += 1
+      }
+    }
+    conn.pendingPings.length = writeIdx
+    const oldest = conn.pendingPings.find(entry => !entry.missed)
+    conn.oldestUnackedPingSentAtMs = oldest?.sentAtMs
+    this.scheduleNextHeartbeatTimeout(conn)
+
     const rttMs = Math.max(0, nowMs - frame.sentAtMs)
     this.store.updateMachineStatus(machineId, 'online', { rttMs, lastSeenAtMs: nowMs })
   }
@@ -2141,7 +3150,9 @@ export class DaemonBroker implements DaemonRegistryService {
     if (candidateConn === undefined || candidateConn.phase !== 'authenticated') return
 
     const promotedEpoch = brandNumber<CarrierEpoch>(frame.carrierEpoch)
-    this.promoteActiveCarrier(slot, candidateConn, machineId, frame.promotedCarrierId, promotedEpoch)
+    this.promoteActiveCarrier(slot, candidateConn, machineId, frame.promotedCarrierId, promotedEpoch, {
+      allowMbbDrain: true,
+    })
     const updated = this.store.updateMachineStatus(machineId, 'online', {
       carrierEpoch: promotedEpoch,
       lastSeenAtMs: this.now(),
@@ -2207,26 +3218,107 @@ export class DaemonBroker implements DaemonRegistryService {
         this.sendReverseRpcError(conn, frame.id, 'UNSUPPORTED_CAPABILITY', 'Hub DSH-FS service is not mounted.')
         return
       }
+      const record = this.store.getMachineRecord(machineId)
+      if (record === undefined) {
+        this.sendReverseRpcError(conn, frame.id, 'MACHINE_NOT_FOUND', `Machine "${machineId}" is not registered.`)
+        return
+      }
       const parsed = parseRemoteDshFsRequest(frame.method, frame.params)
       if (parsed === null) {
         this.sendReverseRpcError(conn, frame.id, 'POLICY_DENIED', `Invalid remote DSH-FS request payload for "${frame.method}".`)
         return
       }
-      const sessionId = typeof frame.params['sessionId'] === 'string' ? frame.params['sessionId'].trim() : ''
+      const requiredPerm: DaemonPermission = parsed.method === 'dshfs.write' ? 'fs.write' : 'fs.read'
+      try {
+        this.assertPermissionAllowed(record, requiredPerm, `reverse RPC "${parsed.method}"`)
+      } catch (error) {
+        this.sendReverseRpcError(
+          conn,
+          frame.id,
+          'POLICY_DENIED',
+          error instanceof Error ? error.message : String(error),
+        )
+        return
+      }
+
       const parsedUri = parseDshFsUri(parsed.uri)
-      if (parsedUri.ok && parsedUri.area === 'run') {
-        const isBoundSession = sessionId.length > 0 && (this.machineSessions.get(machineId)?.has(sessionId) ?? false)
-        if (!isBoundSession) {
+      if (!parsedUri.ok) {
+        this.sendReverseRpcError(conn, frame.id, 'DSH_FS_INVALID_URI', parsedUri.message)
+        return
+      }
+
+      const nowMs = this.now()
+      const activeSessions = this.pruneExpiredMachineSessions(machineId, nowMs)
+      const requestedSessionId = typeof frame.params['sessionId'] === 'string' ? frame.params['sessionId'].trim() : ''
+      let matchedBinding: BoundMachineSessionState | undefined
+
+      if (requestedSessionId.length > 0) {
+        const candidate = activeSessions?.get(requestedSessionId)
+        if (candidate === undefined) {
           this.sendReverseRpcError(
             conn,
             frame.id,
             'POLICY_DENIED',
-            `Session "${sessionId}" is not bound to machine "${machineId}" for "${parsedUri.normalizedUri}".`,
+            `Session "${requestedSessionId}" is not bound to machine "${machineId}" for "${parsedUri.normalizedUri}".`,
+          )
+          return
+        }
+        matchedBinding = candidate
+      } else {
+        if (parsedUri.area === 'run') {
+          this.sendReverseRpcError(
+            conn,
+            frame.id,
+            'POLICY_DENIED',
+            `Session ID is required on machine "${machineId}" to access "${parsedUri.normalizedUri}".`,
+          )
+          return
+        }
+        if (activeSessions !== undefined) {
+          for (const candidate of activeSessions.values()) {
+            const candidateRoots = candidate.dshFsRoots ?? [`dshfs://run/${candidate.sessionId}`]
+            if (
+              isDshFsUriWithinRoots(parsedUri.normalizedUri, candidateRoots)
+              && !(parsed.method === 'dshfs.write' && candidate.grantTier === 'read_only')
+            ) {
+              matchedBinding = candidate
+              break
+            }
+          }
+        }
+        if (matchedBinding === undefined) {
+          this.sendReverseRpcError(
+            conn,
+            frame.id,
+            'POLICY_DENIED',
+            `Machine "${machineId}" has no active session authorization for "${parsedUri.normalizedUri}".`,
           )
           return
         }
       }
-      const dshFsRes = await this.dshFs.handleRemoteRequest(machineId, sessionId, parsed)
+
+      if (parsed.method === 'dshfs.write' && matchedBinding.grantTier === 'read_only') {
+        this.sendReverseRpcError(
+          conn,
+          frame.id,
+          'POLICY_DENIED',
+          `Remote write to "${parsedUri.normalizedUri}" rejected under read_only grant for session "${matchedBinding.sessionId}".`,
+        )
+        return
+      }
+
+      const authorizedRoots = matchedBinding.dshFsRoots ?? [`dshfs://run/${matchedBinding.sessionId}`]
+      if (!isDshFsUriWithinRoots(parsedUri.normalizedUri, authorizedRoots)) {
+        this.sendReverseRpcError(
+          conn,
+          frame.id,
+          'POLICY_DENIED',
+          `Remote DSH-FS access to "${parsedUri.normalizedUri}" is outside active dshFsRoots for session "${matchedBinding.sessionId}".`,
+        )
+        return
+      }
+
+      const dshFsRes = await this.dshFs.handleRemoteRequest(machineId, matchedBinding.sessionId, parsed)
       const resFrame: RpcResFrame = dshFsRes.ok
         ? { type: 'rpc_res', id: frame.id, ok: true, result: dshFsRes }
         : {
@@ -2246,6 +3338,81 @@ export class DaemonBroker implements DaemonRegistryService {
       }
       return
     }
+
+    if (frame.method === 'daemon.reportNodeMetadata' || frame.method === 'daemon.reportEndpoints') {
+      const record = this.store.getMachineRecord(machineId)
+      if (record === undefined) {
+        this.sendReverseRpcError(conn, frame.id, 'MACHINE_NOT_FOUND', `Machine "${machineId}" is not registered.`)
+        return
+      }
+      const reportedEndpoints = sanitizeCandidateEndpoints(frame.params['candidateEndpoints'])
+      const defaultCwd = sanitizeOptionalHostPath(frame.params['defaultCwd'])
+      const workspaceRoot = sanitizeOptionalHostPath(frame.params['workspaceRoot'])
+      const homeDir = sanitizeOptionalHostPath(frame.params['homeDir'])
+      const nextNode: MachineNode = {
+        ...record.node,
+        ...(reportedEndpoints.length > 0 ? { candidateEndpoints: reportedEndpoints } : {}),
+        ...(defaultCwd !== undefined ? { defaultCwd } : {}),
+        ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
+        ...(homeDir !== undefined ? { homeDir } : {}),
+        lastSeenAtMs: this.now(),
+      }
+      record.node = nextNode
+      this.store.saveMachine(record)
+      this.emitMachineChange({ kind: 'endpoint_switched', machine: nextNode })
+      const resFrame: RpcResFrame = {
+        type: 'rpc_res',
+        id: frame.id,
+        ok: true,
+        result: {
+          updated: true,
+          candidateEndpointCount: nextNode.candidateEndpoints.length,
+        },
+      }
+      try {
+        this.sendEncryptedFrame(conn, resFrame)
+      } catch (_error) {
+        // Carrier closed before reverse response could be written.
+      }
+      return
+    }
+
+    let matchedHandler = this.reverseRpcHandlers.get(frame.method)
+    if (matchedHandler === undefined) {
+      let bestPrefixLen = 0
+      for (const [key, candidate] of this.reverseRpcHandlers.entries()) {
+        if (key.endsWith('.') && frame.method.startsWith(key) && key.length > bestPrefixLen) {
+          matchedHandler = candidate
+          bestPrefixLen = key.length
+        }
+      }
+    }
+    if (matchedHandler !== undefined) {
+      try {
+        const result = await matchedHandler(machineId, frame)
+        const resFrame: RpcResFrame = {
+          type: 'rpc_res',
+          id: frame.id,
+          ok: true,
+          result,
+        }
+        try {
+          this.sendEncryptedFrame(conn, resFrame)
+        } catch (_error) {
+          // Carrier closed before reverse response could be written.
+        }
+      } catch (error) {
+        const code = (
+          typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+        )
+          ? error.code
+          : 'INTERNAL_ERROR'
+        const message = error instanceof Error ? error.message : String(error)
+        this.sendReverseRpcError(conn, frame.id, code, message)
+      }
+      return
+    }
+
     this.sendReverseRpcError(conn, frame.id, 'UNSUPPORTED_CAPABILITY', `Unsupported reverse RPC method "${frame.method}".`)
   }
 
@@ -2263,9 +3430,62 @@ export class DaemonBroker implements DaemonRegistryService {
     }
   }
 
+  private evaluateHeartbeatTimeouts(conn: CarrierConnection, nowMs: number): boolean {
+    if (conn.phase !== 'authenticated' || conn.ws.readyState !== conn.ws.OPEN) {
+      return false
+    }
+    let oldestUnmissedSentAt: number | undefined
+    for (const pending of conn.pendingPings) {
+      if (pending.missed) continue
+      if (nowMs >= pending.deadlineMs) {
+        pending.missed = true
+        conn.consecutiveMisses += 1
+        if (conn.consecutiveMisses >= this.heartbeat.maxConsecutiveMisses) {
+          this.closeCarrier(
+            conn,
+            1001,
+            'Heartbeat timeout',
+            new DaemonRegistryError('MACHINE_OFFLINE', 'Daemon carrier missed consecutive heartbeats.'),
+          )
+          return true
+        }
+      } else if (oldestUnmissedSentAt === undefined) {
+        oldestUnmissedSentAt = pending.sentAtMs
+      }
+    }
+    conn.oldestUnackedPingSentAtMs = oldestUnmissedSentAt
+    return false
+  }
+
+  private scheduleNextHeartbeatTimeout(conn: CarrierConnection): void {
+    if (conn.pendingPingTimer !== undefined) {
+      clearTimeout(conn.pendingPingTimer)
+      conn.pendingPingTimer = undefined
+    }
+    if (conn.phase !== 'authenticated' || conn.ws.readyState !== conn.ws.OPEN) return
+    const nextPending = conn.pendingPings.find(entry => !entry.missed)
+    if (nextPending === undefined) {
+      conn.oldestUnackedPingSentAtMs = undefined
+      return
+    }
+    conn.oldestUnackedPingSentAtMs = nextPending.sentAtMs
+    const delayMs = Math.max(0, nextPending.deadlineMs - this.now())
+    conn.pendingPingTimer = setTimeout(() => {
+      conn.pendingPingTimer = undefined
+      const closed = this.evaluateHeartbeatTimeouts(conn, this.now())
+      if (!closed) {
+        this.scheduleNextHeartbeatTimeout(conn)
+      }
+    }, delayMs)
+  }
+
   private startHeartbeat(conn: CarrierConnection): void {
     this.stopHeartbeat(conn)
-    conn.lastHeartbeatTickMs = this.now()
+    const startedAtMs = this.now()
+    conn.lastHeartbeatTickMs = startedAtMs
+    conn.lastPongAtMs = startedAtMs
+    conn.oldestUnackedPingSentAtMs = undefined
+    conn.pendingPings.length = 0
     conn.consecutiveMisses = 0
 
     conn.heartbeatInterval = setInterval(() => {
@@ -2277,13 +3497,25 @@ export class DaemonBroker implements DaemonRegistryService {
       const elapsed = nowMs - conn.lastHeartbeatTickMs
       conn.lastHeartbeatTickMs = nowMs
       const wakeDriftDetected = elapsed > this.heartbeat.pingIntervalMs + this.heartbeat.wakeDriftGraceMs
+      if (wakeDriftDetected) {
+        conn.consecutiveMisses = 0
+        conn.pendingPings.length = 0
+        conn.oldestUnackedPingSentAtMs = undefined
+        if (conn.pendingPingTimer !== undefined) {
+          clearTimeout(conn.pendingPingTimer)
+          conn.pendingPingTimer = undefined
+        }
+      } else {
+        const closed = this.evaluateHeartbeatTimeouts(conn, nowMs)
+        if (closed) return
+      }
+
       const timeoutMs = wakeDriftDetected
         ? this.heartbeat.pingTimeoutMs + this.heartbeat.wakeDriftGraceMs
         : this.heartbeat.pingTimeoutMs
 
       conn.pingSeq += 1
       const seq = conn.pingSeq
-      conn.pendingPingSeq = seq
       const ping: PingFrame = {
         type: 'ping',
         seq,
@@ -2297,19 +3529,18 @@ export class DaemonBroker implements DaemonRegistryService {
         return
       }
 
-      if (conn.pendingPingTimer !== undefined) clearTimeout(conn.pendingPingTimer)
-      conn.pendingPingTimer = setTimeout(() => {
-        if (conn.pendingPingSeq !== seq) return
-        conn.consecutiveMisses += 1
-        if (conn.consecutiveMisses >= this.heartbeat.maxConsecutiveMisses) {
-          this.closeCarrier(
-            conn,
-            1001,
-            'Heartbeat timeout',
-            new DaemonRegistryError('MACHINE_OFFLINE', 'Daemon carrier missed consecutive heartbeats.'),
-          )
-        }
-      }, timeoutMs)
+      conn.pendingPings.push({
+        seq,
+        sentAtMs: nowMs,
+        deadlineMs: nowMs + timeoutMs,
+        missed: false,
+      })
+      if (conn.oldestUnackedPingSentAtMs === undefined) {
+        conn.oldestUnackedPingSentAtMs = nowMs
+      }
+      if (conn.pendingPingTimer === undefined) {
+        this.scheduleNextHeartbeatTimeout(conn)
+      }
     }, this.heartbeat.pingIntervalMs)
   }
 
@@ -2322,6 +3553,8 @@ export class DaemonBroker implements DaemonRegistryService {
       clearTimeout(conn.pendingPingTimer)
       conn.pendingPingTimer = undefined
     }
+    conn.pendingPings.length = 0
+    conn.oldestUnackedPingSentAtMs = undefined
     if (conn.gracefulTimer !== undefined) {
       clearTimeout(conn.gracefulTimer)
       conn.gracefulTimer = undefined
@@ -2345,6 +3578,11 @@ export class DaemonBroker implements DaemonRegistryService {
   private closeCarrier(conn: CarrierConnection, code: number, reason: string, rpcError?: Error): void {
     this.clearHandshakeTimer(conn)
     this.stopHeartbeat(conn)
+    if (conn.drainTimer !== undefined) {
+      clearTimeout(conn.drainTimer)
+      conn.drainTimer = undefined
+    }
+    conn.draining = false
     conn.phase = 'closed'
     this.rejectAllPendingRpcs(
       conn,
@@ -2363,6 +3601,11 @@ export class DaemonBroker implements DaemonRegistryService {
   private onCarrierClosed(conn: CarrierConnection): void {
     this.clearHandshakeTimer(conn)
     this.stopHeartbeat(conn)
+    if (conn.drainTimer !== undefined) {
+      clearTimeout(conn.drainTimer)
+      conn.drainTimer = undefined
+    }
+    conn.draining = false
     conn.phase = 'closed'
     this.connections.delete(conn)
     this.rejectAllPendingRpcs(conn, new DaemonRegistryError('MACHINE_OFFLINE', 'Daemon carrier disconnected.'))
@@ -2372,12 +3615,14 @@ export class DaemonBroker implements DaemonRegistryService {
     const slot = this.slots.get(machineId)
     if (slot === undefined) return
 
+    slot.drainingCarriers.delete(conn)
     if (slot.stagedCandidate?.carrier === conn) {
       slot.stagedCandidate = undefined
       slot.candidateEpoch = 0
     }
     if (slot.active === conn) {
       slot.active = undefined
+      this.unbindAllMachineSessions(machineId)
       const record = this.store.getMachineRecord(machineId)
       if (record !== undefined && record.node.status !== 'revoked' && record.node.status !== 'archived') {
         const previousStatus = record.node.status

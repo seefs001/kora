@@ -53,10 +53,71 @@ export interface ToolGuidance {
   readonly retirement?: string
 }
 
+/** Tool family noun for declarative sandbox escalation handled by {@link ToolExecutionPipeline}. */
+export type ToolSandboxEscalationSubject = 'command' | 'operation' | 'program'
+
+/** Parameter schema fields for the canonical `sandbox_permissions` / `justification` pair. */
+export interface ToolSandboxEscalationSchemaFields {
+  readonly sandbox_permissions: {
+    readonly type: 'string'
+    readonly enum: readonly ['workspace-write', 'danger-full-access']
+    readonly description: string
+  }
+  readonly justification: {
+    readonly type: 'string'
+    readonly description: string
+  }
+}
+
+function escalationSchemaPair(
+  subject: string,
+  permissionsDescription?: string,
+  justificationDescription?: string,
+): ToolSandboxEscalationSchemaFields {
+  return Object.freeze({
+    sandbox_permissions: Object.freeze({
+      type: 'string' as const,
+      enum: Object.freeze(['workspace-write', 'danger-full-access'] as const),
+      description: permissionsDescription
+        ?? `The narrowest wider sandbox mode for a one-shot retry of the exact ${subject} the sandbox just denied; the retry asks the user for approval.`,
+    }),
+    justification: Object.freeze({
+      type: 'string' as const,
+      description: justificationDescription
+        ?? `Required with sandbox_permissions: one sentence for the user explaining why this exact ${subject} needs the wider access. Use the language of the user’s current request.`,
+    }),
+  })
+}
+
+/** Canonical sandbox escalation parameter schemas by tool family, matching `@deepseek-ai/dsh-sandbox`. */
+export const SANDBOX_ESCALATION_SCHEMA_FIELDS: Readonly<
+  Record<ToolSandboxEscalationSubject, ToolSandboxEscalationSchemaFields>
+> = Object.freeze({
+  command: escalationSchemaPair('command'),
+  operation: escalationSchemaPair(
+    'operation',
+    undefined,
+    'Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request.',
+  ),
+  program: escalationSchemaPair(
+    'program',
+    'Wider sandbox mode for this complete program execution; requires justification and approval.',
+    'Reason this complete program needs wider access, shown to the user for approval. Use the language of the user’s current request.',
+  ),
+})
+
 /** A registered tool: its schema plus the execution function. */
 export interface ToolDefinition extends ToolSchema {
   /** Mandatory canonical output declaration. */
   readonly output: ToolOutputDefinition
+  /**
+   * Optional declarative sandbox escalation family handled centrally by {@link ToolExecutionPipeline}.
+   * When set, the pipeline validates `sandbox_permissions`/`justification`, requests one-shot
+   * approval via `ctx.approval`, registers the approved mode on `exec.token` for the duration of
+   * dispatch (inheritable by nested calls via `parent: exec.parent?.token`), and appends canonical
+   * `[sandbox: ...]` denial + escalation hint markers on sandbox denial errors.
+   */
+  readonly sandboxEscalation?: ToolSandboxEscalationSubject
   /**
    * Run one accepted call and return only its canonical lossless-JSON value.
    * Async work must observe or forward `exec.signal` and settle only after its

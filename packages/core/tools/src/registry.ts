@@ -82,6 +82,25 @@ export interface ToolBatchInput {
   }
 }
 
+/** Result returned by a scoped pre-batch hook (`ctx.tools.preBatch`). */
+export type ToolPreBatchResult =
+  | void
+  | ToolBatchInput
+  | {
+    /** Optional replacement batch input (e.g. aliased calls or default concurrency). */
+    readonly input?: ToolBatchInput
+    /** Optional teardown callback invoked in reverse registration order after the batch settles. */
+    readonly cleanup?: () => void | Promise<void>
+  }
+
+/**
+ * Scoped pre-batch hook managed via `ScopedLayers` (`ctx.tools.preBatch`).
+ * Runs before `executeToolBatch` in outer-to-inner scope order without mutating `ctx.tools.execute`.
+ */
+export type ToolPreBatchHook = (
+  input: Readonly<ToolBatchInput>,
+) => ToolPreBatchResult | Promise<ToolPreBatchResult>
+
 /** One settled result correlated with its original model call. */
 export interface ToolCallResult {
   readonly callId: ToolCallId

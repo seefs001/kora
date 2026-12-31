@@ -79,10 +79,10 @@ export function isSurfaceEvent(event: SessionEvent): event is SurfaceEvent {
  * Narrow an event to an append-origin surface event: one that entered the
  * surface at its own log position and was never itself a replacement copy.
  *
- * The model-visible surface deliberately shadows replaced ranges, so it is the
- * wrong source for a human transcript — a landed replacement would erase
- * conversation the user already saw. Append-origin events are that transcript's
- * durable source material; replacement copies stay model-only.
+ * The model-visible surface deliberately shadows replaced ranges, so ordinary
+ * model-only replacements (such as `compact-checkpoint`) stay out of the human
+ * transcript while first-class user message revisions (`isUserMessageRevisionEvent`)
+ * update their target message in place and supersede shadowed branches.
  * @param event - event to test.
  * @returns true when the event appended to the surface tail.
  */
@@ -367,3 +367,22 @@ export function validateSurfaceMetadata(event: SessionEvent): SurfaceOp | undefi
   if (op !== undefined) assertSourceEventReferences(event, [])
   return op
 }
+
+export type {
+  CreateRetryTriggerOptions,
+  MessageRevisionPlan,
+  MessageRevisionRange,
+  MessageRevisionTimeline,
+  RetryTriggerSource,
+  UserMessageRevision,
+} from './revision.ts'
+export {
+  createRetryTriggerMessage,
+  isRetryTriggerEvent,
+  isRetryTriggerMessage,
+  isRevisionContinuationRetryEvent,
+  isSeqInRevisionRanges,
+  isUserMessageRevisionEvent,
+  planUserMessageRevision,
+  projectMessageRevisions,
+} from './revision.ts'

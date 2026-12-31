@@ -12,7 +12,7 @@ import { watch } from 'chokidar'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import z from '@deepseek-ai/schemastery'
-import { FileSystem, FsError, type FsVersion } from '@deepseek-ai/dsh-fs'
+import { FileSystem, FsError, FsTargetKey, type FsVersion } from '@deepseek-ai/dsh-fs'
 import type {
   FsDeleteOutcome,
   FsMoveOutcome,
@@ -26,6 +26,15 @@ import type {
   FsWriteBytesOutcome,
   FsWriteOutcome,
 } from '@deepseek-ai/dsh-fs'
+import {
+  assertDshFsNotReadOnly,
+  finalizeDshFsMutation,
+  hasDshFsGovernance,
+  prepareDshFsMutation,
+  previewLiteralEdit,
+  previewPatchHunks,
+  readOptionalBeforeText,
+} from './dsh-fs-guard.ts'
 import { expandHomePrefix, localFileOperation, readByteWindow, streamWholeText } from './fsio.ts'
 import { fileOperations, type FileOperationHooks, type SharedFileOperations } from '@deepseek-ai/dsh-util-file-operations'
 
@@ -203,27 +212,150 @@ export class LocalFileSystem extends FileSystem {
   }
 
   override writeText(target: FsTarget, content: string, options: FsWriteOptions, signal?: AbortSignal): Promise<FsWriteOutcome> {
-    return this.withLock(target.targetKey, () => this.files.writeText(target, content, options, signal))
+    return this.withLock(target.targetKey, async () => {
+      const targetPath = this.processPath(target)
+      if (!hasDshFsGovernance(this.ctx, targetPath)) {
+        return this.files.writeText(target, content, options, signal)
+      }
+      const beforeText = await readOptionalBeforeText(targetPath)
+      const prepared = await prepareDshFsMutation({
+        ctx: this.ctx,
+        canonicalPath: targetPath,
+        displayPath: target.displayPath,
+        beforeText,
+        afterText: content,
+      })
+      const effectiveTarget = prepared !== undefined && prepared.finalPath !== targetPath
+        ? { targetKey: FsTargetKey(prepared.finalPath), displayPath: target.displayPath }
+        : target
+      const finalText = prepared?.finalText ?? content
+      const outcome = await this.files.writeText(effectiveTarget, finalText, options, signal)
+      await finalizeDshFsMutation(prepared)
+      return outcome
+    })
   }
 
   override writeBytes(target: FsTarget, data: Uint8Array, options: FsWriteOptions, signal?: AbortSignal): Promise<FsWriteBytesOutcome> {
-    return this.withLock(target.targetKey, () => this.files.writeBytes(target, data, options, signal))
+    return this.withLock(target.targetKey, async () => {
+      const targetPath = this.processPath(target)
+      if (!hasDshFsGovernance(this.ctx, targetPath)) {
+        return this.files.writeBytes(target, data, options, signal)
+      }
+      const beforeText = await readOptionalBeforeText(targetPath)
+      const decoded = new TextDecoder('utf-8', { fatal: false }).decode(data)
+      const prepared = await prepareDshFsMutation({
+        ctx: this.ctx,
+        canonicalPath: targetPath,
+        displayPath: target.displayPath,
+        beforeText,
+        afterText: decoded,
+      })
+      const effectiveTarget = prepared !== undefined && prepared.finalPath !== targetPath
+        ? { targetKey: FsTargetKey(prepared.finalPath), displayPath: target.displayPath }
+        : target
+      const effectiveData = prepared !== undefined && prepared.finalText !== decoded
+        ? new TextEncoder().encode(prepared.finalText)
+        : data
+      const outcome = await this.files.writeBytes(effectiveTarget, effectiveData, options, signal)
+      await finalizeDshFsMutation(prepared)
+      return outcome
+    })
   }
 
   override editText(
     target: FsTarget, edit: FsEditRequest, expected?: { version: FsVersion }, signal?: AbortSignal,
   ): Promise<FsEditOutcome> {
-    return this.withLock(target.targetKey, () => this.files.editText(target, edit, expected, signal))
+    return this.withLock(target.targetKey, async () => {
+      const targetPath = this.processPath(target)
+      if (!hasDshFsGovernance(this.ctx, targetPath)) {
+        return this.files.editText(target, edit, expected, signal)
+      }
+      await assertDshFsNotReadOnly(this.ctx, targetPath, target.displayPath)
+      const beforeText = await readOptionalBeforeText(targetPath)
+      const candidateAfter = beforeText !== undefined ? previewLiteralEdit(beforeText, edit) : undefined
+      if (candidateAfter === undefined || beforeText === undefined) {
+        return this.files.editText(target, edit, expected, signal)
+      }
+      const prepared = await prepareDshFsMutation({
+        ctx: this.ctx,
+        canonicalPath: targetPath,
+        displayPath: target.displayPath,
+        beforeText,
+        afterText: candidateAfter,
+      })
+      let outcome: FsEditOutcome
+      if (prepared !== undefined && (prepared.finalText !== candidateAfter || prepared.finalPath !== targetPath)) {
+        const effectiveTarget = prepared.finalPath !== targetPath
+          ? { targetKey: FsTargetKey(prepared.finalPath), displayPath: target.displayPath }
+          : target
+        const writeOptions: FsWriteOptions = expected !== undefined
+          ? { createMode: 0o666, expected: { kind: 'replaceIfVersion', version: expected.version } }
+          : { createMode: 0o666 }
+        const written = await this.files.writeText(effectiveTarget, prepared.finalText, writeOptions, signal)
+        outcome = {
+          version: written.version,
+          before: beforeText.replaceAll('\r\n', '\n'),
+          after: prepared.finalText.replaceAll('\r\n', '\n'),
+        }
+      } else {
+        outcome = await this.files.editText(target, edit, expected, signal)
+      }
+      await finalizeDshFsMutation(prepared)
+      return outcome
+    })
   }
 
   override patchText(
     target: FsTarget, hunks: readonly PatchHunk[], expected?: { version: FsVersion }, signal?: AbortSignal,
   ): Promise<FsEditOutcome> {
-    return this.withLock(target.targetKey, () => this.files.patchText(target, hunks, expected, signal))
+    return this.withLock(target.targetKey, async () => {
+      const targetPath = this.processPath(target)
+      if (!hasDshFsGovernance(this.ctx, targetPath)) {
+        return this.files.patchText(target, hunks, expected, signal)
+      }
+      await assertDshFsNotReadOnly(this.ctx, targetPath, target.displayPath)
+      const beforeText = await readOptionalBeforeText(targetPath)
+      const candidateAfter = beforeText !== undefined ? previewPatchHunks(beforeText, hunks) : undefined
+      if (candidateAfter === undefined || beforeText === undefined) {
+        return this.files.patchText(target, hunks, expected, signal)
+      }
+      const prepared = await prepareDshFsMutation({
+        ctx: this.ctx,
+        canonicalPath: targetPath,
+        displayPath: target.displayPath,
+        beforeText,
+        afterText: candidateAfter,
+      })
+      let outcome: FsEditOutcome
+      if (prepared !== undefined && (prepared.finalText !== candidateAfter || prepared.finalPath !== targetPath)) {
+        const effectiveTarget = prepared.finalPath !== targetPath
+          ? { targetKey: FsTargetKey(prepared.finalPath), displayPath: target.displayPath }
+          : target
+        const writeOptions: FsWriteOptions = expected !== undefined
+          ? { createMode: 0o666, expected: { kind: 'replaceIfVersion', version: expected.version } }
+          : { createMode: 0o666 }
+        const written = await this.files.writeText(effectiveTarget, prepared.finalText, writeOptions, signal)
+        outcome = {
+          version: written.version,
+          before: beforeText.replaceAll('\r\n', '\n'),
+          after: prepared.finalText.replaceAll('\r\n', '\n'),
+        }
+      } else {
+        outcome = await this.files.patchText(target, hunks, expected, signal)
+      }
+      await finalizeDshFsMutation(prepared)
+      return outcome
+    })
   }
 
   override deleteFile(target: FsTarget, expected?: { version: FsVersion }, signal?: AbortSignal): Promise<FsDeleteOutcome> {
-    return this.withLock(target.targetKey, () => this.files.deleteFile(target, expected, signal))
+    return this.withLock(target.targetKey, async () => {
+      const targetPath = this.processPath(target)
+      if (hasDshFsGovernance(this.ctx, targetPath)) {
+        await assertDshFsNotReadOnly(this.ctx, targetPath, target.displayPath)
+      }
+      return this.files.deleteFile(target, expected, signal)
+    })
   }
 
   override async moveFile(
@@ -232,7 +364,45 @@ export class LocalFileSystem extends FileSystem {
     if (source.targetKey === destination.targetKey) {
       throw new FsError(`cannot move "${source.displayPath}" to itself`, 'FS_SAME_TARGET')
     }
-    return this.withLocks([source.targetKey, destination.targetKey], () => this.files.moveFile(source, destination, options, signal))
+    return this.withLocks([source.targetKey, destination.targetKey], async () => {
+      const sourcePath = this.processPath(source)
+      const destPath = this.processPath(destination)
+      if (hasDshFsGovernance(this.ctx, sourcePath)) {
+        await assertDshFsNotReadOnly(this.ctx, sourcePath, source.displayPath)
+      }
+      let prepared: Awaited<ReturnType<typeof prepareDshFsMutation>>
+      let candidateMoved: string | undefined
+      if (hasDshFsGovernance(this.ctx, destPath)) {
+        await assertDshFsNotReadOnly(this.ctx, destPath, destination.displayPath)
+        const sourceRaw = await readOptionalBeforeText(sourcePath)
+        candidateMoved = sourceRaw !== undefined
+          ? (options.hunks !== undefined ? previewPatchHunks(sourceRaw, options.hunks) : sourceRaw)
+          : undefined
+        if (candidateMoved !== undefined) {
+          const destBefore = await readOptionalBeforeText(destPath)
+          prepared = await prepareDshFsMutation({
+            ctx: this.ctx,
+            canonicalPath: destPath,
+            displayPath: destination.displayPath,
+            beforeText: destBefore,
+            afterText: candidateMoved,
+          })
+        }
+      }
+      const outcome = await this.files.moveFile(source, destination, options, signal)
+      if (prepared !== undefined) {
+        if (candidateMoved !== undefined && prepared.finalText !== candidateMoved) {
+          const effectiveTarget = prepared.finalPath !== destPath
+            ? { targetKey: FsTargetKey(prepared.finalPath), displayPath: destination.displayPath }
+            : destination
+          const written = await this.files.writeText(effectiveTarget, prepared.finalText, { createMode: 0o666 }, signal)
+          outcome.destination.version = written.version
+          outcome.destination.after = written.after
+        }
+        await finalizeDshFsMutation(prepared)
+      }
+      return outcome
+    })
   }
 }
 

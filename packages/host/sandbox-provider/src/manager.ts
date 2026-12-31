@@ -1083,6 +1083,25 @@ export class EphemeralSandboxManager implements SandboxProviderContract {
         { method: 'worktree.diffPatch', params: { worktreePath: entry.workspacePath, cwd: entry.workspacePath } },
         { method: 'git.diff', params: { cwd: entry.workspacePath } },
       ]
+      const harvestRpcOpts: {
+        readonly timeoutMs: number
+        readonly policy: {
+          readonly sessionId: string
+          readonly grantTier: 'read_only'
+          readonly workspaceRoot: string
+          readonly writePaths: readonly string[]
+          readonly allowNetwork: false
+        }
+      } = {
+        timeoutMs: this.#archiveRpcTimeoutMs,
+        policy: {
+          sessionId: `sandbox_archive_${entry.sandboxId}`,
+          grantTier: 'read_only',
+          workspaceRoot: entry.workspacePath,
+          writePaths: [],
+          allowNetwork: false,
+        },
+      }
       for (const call of rpcMethods) {
         let res: unknown
         try {
@@ -1090,7 +1109,7 @@ export class EphemeralSandboxManager implements SandboxProviderContract {
             entry.machineId,
             call.method,
             call.params,
-            { timeoutMs: this.#archiveRpcTimeoutMs },
+            harvestRpcOpts,
           )
         } catch (_rpcErr) {
           // Try next harvest strategy (fallback RPC or adapter-local export).

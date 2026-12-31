@@ -13,7 +13,7 @@ import { storageBackendServiceKey } from '@deepseek-ai/dsh-storage'
 import { DomainError } from './error.ts'
 import { descriptorOf } from './spec.ts'
 import type { DomainSpec } from './spec.ts'
-import { DomainImpl, type BoundedTableConfig, type Domain } from './domain.ts'
+import { DomainImpl, type BoundedTableConfig, type Domain, type DomainMetadata } from './domain.ts'
 
 export { DomainError } from './error.ts'
 export type { DomainErrorCode, DomainErrorOptions, InvalidRecordDetail } from './error.ts'
@@ -23,7 +23,7 @@ export type {
   TableKeyOf, TableValueOf, GlobalValueOf,
 } from './spec.ts'
 export type { DomainChanged } from './events.ts'
-export type { Domain, DomainGlobal, DomainGlobalHandleOf, KvTable } from './domain.ts'
+export type { Domain, DomainGlobal, DomainGlobalHandleOf, DomainMetadata, KvTable } from './domain.ts'
 
 declare module '@deepseek-ai/dsh-storage' {
   interface StorageForms {
@@ -236,6 +236,27 @@ export class DomainFacility {
    */
   get(name: string): DomainImpl | undefined {
     return this.domains.get(name)
+  }
+
+  /**
+   * Names of all currently open domains in lexical order.
+   * @returns sorted snapshot of open domain names.
+   */
+  listNames(): readonly string[] {
+    return [...this.domains.keys()].toSorted()
+  }
+
+  /**
+   * Read-only structural metadata for all currently open domains in lexical order.
+   * @returns sorted snapshot of open domain metadata objects.
+   */
+  listMetadata(): readonly DomainMetadata[] {
+    const out: DomainMetadata[] = []
+    for (const name of this.listNames()) {
+      const domain = this.domains.get(name)
+      if (domain !== undefined) out.push(domain.metadata())
+    }
+    return out
   }
 
   /**

@@ -45,6 +45,13 @@ export const PTY_V10_CREDIT_WINDOW_BYTES = 262_144 as const
 /** Maximum permitted revocation latency for step-scoped external credential leases (10s). */
 export const STEP_CREDENTIAL_MAX_REVOKE_LATENCY_MS = 10_000 as const
 
+/**
+ * Reserved encrypted-frame parameter carrier key transporting an ephemeral in-memory
+ * `StepCredentialLease` secret value inside `Noise_NK`-encrypted `rpc_req` frames.
+ * MUST be stripped by `dshd` before invoking any handler and NEVER persisted to disk or logs.
+ */
+export const STEP_CREDENTIAL_SECRET_PARAM_KEY = '__dshStepCredentialSecret' as const
+
 /** Default environment keys scrubbed before launching any Agent/ACP subprocess on `dshd`. */
 export const DEFAULT_SCRUBBED_MEMORY_ENV_KEYS = ['NMEM_AGENT_ID'] as const
 
@@ -75,6 +82,11 @@ export interface StepCredentialLease {
   readonly maxRevokeLatencyMs: typeof STEP_CREDENTIAL_MAX_REVOKE_LATENCY_MS
   /** Structural invariant: leased credentials are never written to daemon disk. */
   readonly persistence: 'memory_only_no_disk'
+  /**
+   * Optional memory-only secret value transported exclusively over `Noise_NK`-encrypted frames
+   * (or direct in-memory dispatch) and stripped before disk/log serialization.
+   */
+  readonly secretValue?: string
 }
 
 /**
@@ -477,6 +489,21 @@ export type ExecutionWorldRpcCall =
   }
   | {
     readonly domain: 'pty'
+    readonly method: 'pty.write'
+    readonly params: { readonly ptyId: string; readonly data: string; readonly encoding?: 'utf8' | 'base64' }
+  }
+  | {
+    readonly domain: 'pty'
+    readonly method: 'pty.snapshot'
+    readonly params: { readonly ptyId: string; readonly lines?: number }
+  }
+  | {
+    readonly domain: 'pty'
+    readonly method: 'pty.credit'
+    readonly params: { readonly ptyId: string; readonly bytes: number }
+  }
+  | {
+    readonly domain: 'pty'
     readonly method: 'pty.resize'
     readonly params: { readonly ptyId: string; readonly cols: number; readonly rows: number }
   }
@@ -583,8 +610,30 @@ export type ExecutionWorldRpcCall =
   // 12. acp (daemon-local ACP CLI runners with Reverse MCP Proxy)
   | {
     readonly domain: 'acp'
+    readonly method: 'acp.listEngines'
+    readonly params: Record<never, never>
+  }
+  | {
+    readonly domain: 'acp'
     readonly method: 'acp.probeEngines'
     readonly params: Record<never, never>
+  }
+  | {
+    readonly domain: 'acp'
+    readonly method: 'acp.ensureReverseMcp'
+    readonly params: {
+      readonly sessionId: string
+      readonly dshSessionId?: string
+      readonly providerId?: string
+      readonly servers?: readonly string[]
+      readonly reverseMcpTools?: readonly string[]
+      readonly token?: string
+      readonly tokenScope?: string
+      readonly leaseEpoch?: number
+      readonly leaseId?: string
+      readonly expiresAtMs?: number
+      readonly tunnel?: string
+    }
   }
   | {
     readonly domain: 'acp'
@@ -599,8 +648,61 @@ export type ExecutionWorldRpcCall =
   }
   | {
     readonly domain: 'acp'
+    readonly method: 'acp.prompt'
+    readonly params: {
+      readonly agentInstanceId: string
+      readonly prompt: string
+      readonly leaseEpoch?: number
+      readonly timeoutMs?: number
+    }
+  }
+  | {
+    readonly domain: 'acp'
     readonly method: 'acp.sendMessage'
     readonly params: { readonly agentInstanceId: string; readonly message: string }
+  }
+  | {
+    readonly domain: 'acp'
+    readonly method: 'acp.respond'
+    readonly params: {
+      readonly agentInstanceId: string
+      readonly wireId: string | number
+      readonly result?: unknown
+      readonly error?: { readonly code: number; readonly message: string; readonly data?: unknown }
+    }
+  }
+  | {
+    readonly domain: 'acp'
+    readonly method: 'acp.rpc'
+    readonly params: {
+      readonly agentInstanceId: string
+      readonly method: string
+      readonly params?: Readonly<Record<string, unknown>>
+    }
+  }
+  | {
+    readonly domain: 'acp'
+    readonly method: 'acp.listSessions'
+    readonly params: {
+      readonly agentInstanceId?: string
+      readonly cwd?: string
+      readonly method?: string
+      readonly params?: Readonly<Record<string, unknown>>
+    }
+  }
+  | {
+    readonly domain: 'acp'
+    readonly method: 'acp.notify'
+    readonly params: {
+      readonly agentInstanceId: string
+      readonly method: string
+      readonly params?: Readonly<Record<string, unknown>>
+    }
+  }
+  | {
+    readonly domain: 'acp'
+    readonly method: 'acp.cancel'
+    readonly params: { readonly agentInstanceId: string }
   }
   | {
     readonly domain: 'acp'
@@ -609,8 +711,23 @@ export type ExecutionWorldRpcCall =
   }
   | {
     readonly domain: 'acp'
+    readonly method: 'acp.dispose'
+    readonly params: { readonly agentInstanceId: string }
+  }
+  | {
+    readonly domain: 'acp'
     readonly method: 'acp.close'
     readonly params: { readonly agentInstanceId: string }
+  }
+  | {
+    readonly domain: 'acp'
+    readonly method: 'acp.status'
+    readonly params: { readonly agentInstanceId?: string }
+  }
+  | {
+    readonly domain: 'acp'
+    readonly method: 'acp.usage'
+    readonly params: { readonly agentInstanceId?: string }
   }
 
 /** Complete Hub -> `dshd` Execution World RPC request envelope. */
@@ -619,6 +736,10 @@ export type ExecutionWorldRpcRequest = ExecutionWorldRpcCall & {
   readonly requestId: string
   /** Mandatory Ed25519-signed policy envelope enforced locally before execution. */
   readonly policyEnvelope: ExecutionPolicyEnvelope
+  /** Optional step-scoped in-memory external credential lease attached to this RPC. */
+  readonly stepLease?: StepCredentialLease
+  /** Optional ephemeral in-memory secret value for `stepLease` (encrypted in transit, never persisted). */
+  readonly stepSecretValue?: string
 }
 
 /** Structured RPC failure codes returned by `dshd`. */
@@ -970,6 +1091,29 @@ const RPC_DOMAIN_PREFIX_PERMISSIONS: readonly (readonly [string, DaemonPermissio
 ]
 
 const UNSAFE_GIT_REF_META_RE = /[\s\\;|&$`]/u
+
+/**
+ * Canonical relative skill subdirectories scanned over formal `fs.listDir` + `fs.read`
+ * Execution World RPCs against concrete absolute remote roots (workspace cwd and remote home).
+ * Remote skill discovery uses the `fs` RPC domain rather than an undeclared `skills.*` domain.
+ */
+export const REMOTE_SKILL_DISCOVERY_SUBDIRS = [
+  '.dsh/skills',
+  '.agents/skills',
+  '.claude/skills',
+] as const
+
+/** Structured error metadata returned when remote skill discovery over `fs.*` RPCs fails or degrades. */
+export interface RemoteSkillDiscoveryError {
+  /** Machine-readable error code (e.g. `MACHINE_OFFLINE`, `POLICY_DENIED`, `MISSING_WORKSPACE_ROOT`, `RPC_TIMEOUT`). */
+  readonly code: string
+  /** Human-readable diagnostic summary. */
+  readonly message: string
+  /** Remaining backoff window in milliseconds before the next automatic retry. */
+  readonly retryAfterMs: number
+  /** Consecutive failure count driving exponential negative-cache backoff. */
+  readonly failures: number
+}
 
 /**
  * Map an Execution World RPC method name to the required {@link DaemonPermission}

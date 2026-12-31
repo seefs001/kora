@@ -100,6 +100,8 @@ export interface RelayServerOptions {
   readonly evictionCloseCode?: 1013 | 4029
   /** Maximum routes evicted per memory-guard sweep pass (default `4`). */
   readonly maxEvictionsPerSweep?: number
+  /** Cooldown window in milliseconds between eviction sweeps (default `5_000`; `0` disables). */
+  readonly evictionCooldownMs?: number
   /** Memory limit override in bytes for cgroup/RSS OOM guard. */
   readonly memoryLimitBytes?: number
   /** High-water memory ratio triggering eviction (default `0.85`). */
@@ -290,6 +292,7 @@ export class DshRelayServer {
     const guardOptions: RelayMemoryGuardOptions = {
       evictHighRatio: options.evictHighRatio ?? DEFAULT_EVICT_HIGH_RATIO,
       recoverLowRatio: options.recoverLowRatio ?? DEFAULT_RECOVER_LOW_RATIO,
+      ...(options.evictionCooldownMs !== undefined ? { evictionCooldownMs: options.evictionCooldownMs } : {}),
       ...(options.memoryLimitBytes !== undefined ? { memoryLimitBytes: options.memoryLimitBytes } : {}),
       ...(options.readMemoryUsageBytes !== undefined ? { readMemoryUsageBytes: options.readMemoryUsageBytes } : {}),
       now: this.#now,
@@ -460,6 +463,10 @@ export class DshRelayServer {
   } {
     const evictedRouteIds: RouteId[] = []
     let snapshot = this.#memoryGuard.sample()
+    const nowMs = this.#now()
+    if (!snapshot.evicting || this.#memoryGuard.isInEvictionCooldown(nowMs)) {
+      return { evictedRouteIds, snapshot }
+    }
     const targetFreeBytes = Math.max(
       0,
       snapshot.usedBytes - Math.floor(snapshot.limitBytes * snapshot.recoverLowRatio),
@@ -470,15 +477,18 @@ export class DshRelayServer {
     while (snapshot.evicting && this.#routes.size > 0 && sweeps < this.#maxEvictionsPerSweep) {
       const candidates: EvictionCandidate[] = []
       for (const route of this.#routes.values()) {
+        const isPaired = route.hub !== null && route.daemon !== null
+        const bufferedBytes =
+          route.pendingForDaemonBytes
+          + route.pendingForHubBytes
+          + peerBufferedBytes(route.hub)
+          + peerBufferedBytes(route.daemon)
+        if (isPaired && bufferedBytes <= 0) continue
         candidates.push({
           routeId: route.routeId,
-          bufferedBytes:
-            route.pendingForDaemonBytes
-            + route.pendingForHubBytes
-            + peerBufferedBytes(route.hub)
-            + peerBufferedBytes(route.daemon),
+          bufferedBytes,
           lastActivityAtMs: route.lastActivityAtMs,
-          paired: route.hub !== null && route.daemon !== null,
+          paired: isPaired,
         })
       }
       const victim = selectEvictionCandidate(candidates)
@@ -497,6 +507,10 @@ export class DshRelayServer {
       if (targetFreeBytes > 0 && freedBytes >= targetFreeBytes) {
         break
       }
+    }
+
+    if (evictedRouteIds.length > 0) {
+      this.#memoryGuard.recordEviction(this.#now())
     }
 
     return { evictedRouteIds, snapshot }
@@ -784,8 +798,11 @@ export class DshRelayServer {
       return
     }
 
-    // Target peer is unpaired or backed up above high-water: enforce hard cap BEFORE pushing.
-    if (pendingBytes + payload.byteLength > this.#maxPendingBytes) {
+    // When the peer is connected and the pending queue is empty, permit at least 1 legal
+    // frame (up to maxMessageBytes) to enter the queue and engage source TCP backpressure
+    // rather than closing valid large frames with 1009 during transient destination congestion.
+    const allowSingleLargePairedFrame = destOpen && pendingQueue.length === 0 && payload.byteLength <= this.#maxMessageBytes
+    if (!allowSingleLargePairedFrame && pendingBytes + payload.byteLength > this.#maxPendingBytes) {
       if (source.role === 'hub') {
         route.pendingForDaemon = []
         route.pendingForDaemonBytes = 0

@@ -28,6 +28,14 @@ export type SessionLifecycleEventKind =
   | 'machine_rebound'
   | 'queued_machine_offline'
 
+/** Structured error summary preserved on `turn_finished` lifecycle events. */
+export interface SessionLifecycleErrorDetail {
+  /** Human-readable error message. */
+  readonly message: string
+  /** Optional machine-readable error code. */
+  readonly code?: string
+}
+
 /** Structured lifecycle event payload delivered to {@link SessionLifecycleHostService.onEvent} listeners. */
 export interface SessionLifecycleEvent {
   /** Lifecycle transition event category. */
@@ -42,8 +50,14 @@ export interface SessionLifecycleEvent {
   readonly previousMachineId?: MachineId
   /** Optional turn identifier for `turn_started` / `turn_finished`. */
   readonly turnId?: string
-  /** Optional human- or machine-readable detail reason. */
+  /** Optional human- or machine-readable detail reason (e.g. `TurnEndReason.kind`). */
   readonly reason?: string
+  /** Optional structured error detail when `kind === 'turn_finished'` and `reason === 'error'`. */
+  readonly error?: SessionLifecycleErrorDetail
+  /** Optional human-readable reason message (e.g. error or cancellation detail). */
+  readonly reasonMessage?: string
+  /** Optional raw structured `turn/end` reason snapshot preserving full diagnostic fields. */
+  readonly turnEndReason?: Readonly<Record<string, unknown>>
 }
 
 /** Input accepted by {@link SessionLifecycleHostService.emitEvent} (`tsMs` defaults to current time). */
@@ -53,6 +67,184 @@ export type SessionLifecycleEventInput = Omit<SessionLifecycleEvent, 'tsMs'> & {
 }
 
 const DEFAULT_MAX_HISTORY = 256
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function extractSessionId(session: unknown): string | undefined {
+  if (!isRecord(session)) return undefined
+  const header = session['header']
+  if (isRecord(header)) {
+    const headerId = nonEmptyString(header['id'])
+    if (headerId !== undefined) return headerId
+  }
+  return nonEmptyString(session['id']) ?? nonEmptyString(session['sessionId'])
+}
+
+function extractTurnId(data: unknown): string | undefined {
+  if (!isRecord(data)) return undefined
+  const rawTurn = data['turn'] ?? data['turnId']
+  if (typeof rawTurn === 'number' && Number.isFinite(rawTurn)) return String(rawTurn)
+  return nonEmptyString(rawTurn)
+}
+
+function extractTurnEndDetails(rawReason: unknown): {
+  readonly reason: string
+  readonly error?: SessionLifecycleErrorDetail
+  readonly reasonMessage?: string
+  readonly turnEndReason?: Readonly<Record<string, unknown>>
+} {
+  if (typeof rawReason === 'string') {
+    const kind = nonEmptyString(rawReason) ?? 'completed'
+    return { reason: kind }
+  }
+  if (!isRecord(rawReason)) {
+    return { reason: 'completed' }
+  }
+
+  const kind = nonEmptyString(rawReason['kind']) ?? 'completed'
+  const turnEndReason: Record<string, unknown> = { ...rawReason, kind }
+
+  let error: SessionLifecycleErrorDetail | undefined
+  const rawError = rawReason['error']
+  if (isRecord(rawError)) {
+    const message = nonEmptyString(rawError['message'])
+    const code = nonEmptyString(rawError['code'])
+    if (message !== undefined) {
+      error = { message, ...(code !== undefined ? { code } : {}) }
+    } else if (code !== undefined) {
+      error = { message: code, code }
+    }
+  } else if (typeof rawError === 'string') {
+    const message = nonEmptyString(rawError)
+    if (message !== undefined) error = { message }
+  }
+
+  let reasonMessage = error?.message ?? nonEmptyString(rawReason['message'])
+  if (reasonMessage === undefined) {
+    const nestedReason = rawReason['reason']
+    if (typeof nestedReason === 'string') {
+      reasonMessage = nonEmptyString(nestedReason)
+    } else if (isRecord(nestedReason)) {
+      reasonMessage = nonEmptyString(nestedReason['reason'])
+        ?? nonEmptyString(nestedReason['message'])
+        ?? nonEmptyString(nestedReason['kind'])
+    }
+  }
+
+  if (kind === 'error' && error === undefined && reasonMessage !== undefined) {
+    error = { message: reasonMessage }
+  }
+  if (error !== undefined && !isRecord(turnEndReason['error'])) {
+    turnEndReason['error'] = error
+  }
+  if (reasonMessage !== undefined && nonEmptyString(turnEndReason['message']) === undefined) {
+    turnEndReason['message'] = reasonMessage
+  }
+
+  return {
+    reason: kind,
+    ...(error !== undefined ? { error } : {}),
+    ...(reasonMessage !== undefined ? { reasonMessage } : {}),
+    turnEndReason,
+  }
+}
+
+interface CoreSessionEventEmitterLike {
+  on?: (event: string, listener: (...args: readonly unknown[]) => void) => (() => void) | undefined
+}
+
+/**
+ * Attach the single authoritative bridge translating core Cordis session events
+ * (`session/created`, `session/event` `turn/start` & `turn/end`, and `session/disposed`)
+ * into structured {@link SessionLifecycleHostService.emitEvent} calls.
+ * @param ctx - Cordis context emitting core `session/*` events.
+ * @param target - Lifecycle service receiving bridged events.
+ * @returns Idempotent disposer detaching all listeners.
+ */
+export function attachCoreSessionLifecycleBridge(
+  ctx: Context,
+  target: Pick<SessionLifecycleHostService, 'emitEvent'>,
+): CoreDisposer {
+  const emitter = ctx as unknown as CoreSessionEventEmitterLike
+  if (typeof emitter?.on !== 'function') {
+    return () => {}
+  }
+
+  const disposers: Array<() => void> = []
+
+  const register = (event: string, listener: (...args: readonly unknown[]) => void): void => {
+    const off = emitter.on?.(event, listener)
+    if (typeof off === 'function') disposers.push(off)
+  }
+
+  register('session/created', (session) => {
+    const sessionId = extractSessionId(session)
+    if (sessionId === undefined) return
+    target.emitEvent({ kind: 'created', sessionId })
+  })
+
+  register('session/event', (session, event) => {
+    const sessionId = extractSessionId(session)
+    if (sessionId === undefined || !isRecord(event)) return
+    const type = event['type']
+    const rawTime = event['time']
+    const tsMs = typeof rawTime === 'number' && Number.isFinite(rawTime) ? rawTime : undefined
+    const data = event['data']
+    const turnId = extractTurnId(data)
+
+    if (type === 'turn/start') {
+      target.emitEvent({
+        kind: 'turn_started',
+        sessionId,
+        ...(turnId !== undefined ? { turnId } : {}),
+        ...(tsMs !== undefined ? { tsMs } : {}),
+      })
+      return
+    }
+
+    if (type === 'turn/end') {
+      const rawReason = isRecord(data) ? data['reason'] : undefined
+      const details = extractTurnEndDetails(rawReason)
+      target.emitEvent({
+        kind: 'turn_finished',
+        sessionId,
+        ...(turnId !== undefined ? { turnId } : {}),
+        ...(tsMs !== undefined ? { tsMs } : {}),
+        reason: details.reason,
+        ...(details.error !== undefined ? { error: details.error } : {}),
+        ...(details.reasonMessage !== undefined ? { reasonMessage: details.reasonMessage } : {}),
+        ...(details.turnEndReason !== undefined ? { turnEndReason: details.turnEndReason } : {}),
+      })
+    }
+  })
+
+  register('session/disposed', (session) => {
+    const sessionId = extractSessionId(session)
+    if (sessionId === undefined) return
+    target.emitEvent({ kind: 'disposed', sessionId })
+  })
+
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    for (const off of disposers.splice(0, disposers.length)) {
+      try {
+        off()
+      } catch {
+        // Ignore teardown listener removal errors.
+      }
+    }
+  }
+}
 
 /**
  * Standalone session lifecycle state store and structured event emitter backing `ctx.sessionLifecycle`.
@@ -223,14 +415,52 @@ export class SessionLifecycleHostService implements CoreSessionLifecycleService 
 /** Cordis service wrapper installing {@link SessionLifecycleHostService} as `ctx.sessionLifecycle`. */
 export class CordisSessionLifecycleService extends Service implements CoreSessionLifecycleService {
   private readonly inner: SessionLifecycleHostService
+  private detachCoreBridge: CoreDisposer | null = null
 
   /**
-   * Create and register `ctx.sessionLifecycle` on a Cordis context.
+   * Create and register `ctx.sessionLifecycle` on a Cordis context and attach the
+   * authoritative core session event bridge when `ctx.on` is available.
    * @param ctx - Cordis context owning the service lifecycle.
    */
   constructor(ctx: Context) {
     super(ctx, 'sessionLifecycle')
     this.inner = new SessionLifecycleHostService()
+    this.attachSessionBridge(ctx)
+  }
+
+  /**
+   * Whether this `ctx.sessionLifecycle` service is actively bridged to core
+   * `session/event` (`turn/start`, `turn/end`) and `session/disposed` emissions.
+   */
+  get sessionBridgeActive(): boolean {
+    return this.detachCoreBridge !== null
+  }
+
+  /**
+   * Idempotently attach the single authoritative core `session/*` event bridge
+   * writing real `created`, `turn_started`, `turn_finished` (with full error/reason details),
+   * and `disposed` transitions into `emitEvent()`.
+   * @param targetCtx - Cordis context emitting core session events (defaults to `this.ctx`).
+   * @returns Synchronous disposer detaching the bridge.
+   */
+  attachSessionBridge(targetCtx: Context = this.ctx): CoreDisposer {
+    if (this.detachCoreBridge !== null) return this.detachCoreBridge
+    const emitter = targetCtx as unknown as CoreSessionEventEmitterLike
+    if (typeof emitter?.on !== 'function') {
+      return () => {}
+    }
+    const rawDispose = attachCoreSessionLifecycleBridge(targetCtx, this.inner)
+    const detach: CoreDisposer = () => {
+      if (this.detachCoreBridge === detach) {
+        this.detachCoreBridge = null
+      }
+      rawDispose()
+    }
+    this.detachCoreBridge = detach
+    if (typeof targetCtx.effect === 'function') {
+      targetCtx.effect(() => detach, 'daemon-registry: sessionLifecycle core bridge')
+    }
+    return detach
   }
 
   /**

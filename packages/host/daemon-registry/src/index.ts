@@ -80,10 +80,12 @@ export type {
   DaemonRegistryErrorCode,
 } from './errors.ts'
 export {
+  attachCoreSessionLifecycleBridge,
   CordisSessionLifecycleService,
   SessionLifecycleHostService,
 } from './session-lifecycle.ts'
 export type {
+  SessionLifecycleErrorDetail,
   SessionLifecycleEvent,
   SessionLifecycleEventInput,
   SessionLifecycleEventKind,
@@ -372,7 +374,8 @@ export class CordisDaemonRegistryService extends Service implements DaemonRegist
  */
 export function apply(ctx: Context, config: Config = {}): void {
   const dshFsService = new CordisDshFsService(ctx, config.dshFs)
-  new CordisSessionLifecycleService(ctx)
+  const sessionLifecycleService = new CordisSessionLifecycleService(ctx)
+  sessionLifecycleService.attachSessionBridge(ctx)
 
   const broker = new DaemonBroker({
     storeOptions: {

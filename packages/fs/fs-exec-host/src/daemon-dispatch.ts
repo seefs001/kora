@@ -8,7 +8,32 @@
  * @module @deepseek-ai/dsh-fs-exec-host/daemon-dispatch
  */
 
+import { posix } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+
+/** Least-privilege execution policy hints forwarded to `ctx.daemonRegistry.invoke`. */
+export interface DaemonFsPolicyContext {
+  /** Session identifier bound into the signed `ExecutionPolicyEnvelope`. */
+  readonly sessionId?: string
+  /** Optional turn identifier narrowing policy lifetime. */
+  readonly turnId?: string
+  /** Authoritative grant tier override (`read_only`, `workspace_write`, `edit_verify`, `full_access`). */
+  readonly grantTier?: 'read_only' | 'workspace_write' | 'edit_verify' | 'full_access'
+  /** Remote workspace root path bound into the signed policy envelope. */
+  readonly workspaceRoot?: string
+  /** Permitted write path roots inside `workspaceRoot`. */
+  readonly writePaths?: readonly string[]
+  /** Optional read-only path exclusions inside `workspaceRoot`. */
+  readonly readOnlyPaths?: readonly string[]
+  /** Optional Hub-authorized DSH-FS roots associated with this execution. */
+  readonly dshFsRoots?: readonly string[]
+  /** Optional verified `NMEM_AGENT_ID` to inject after scrubbing ambient keys. */
+  readonly nmemAgentId?: string
+  /** Whether child processes may access the network (default `false`). */
+  readonly allowNetwork?: boolean
+  /** Policy envelope TTL in milliseconds. */
+  readonly ttlMs?: number
+}
 
 /** Minimal structural RPC invoker matching `ctx.daemonRegistry.invoke`. */
 export interface DaemonFsRpcInvoker {
@@ -19,7 +44,11 @@ export interface DaemonFsRpcInvoker {
     machineId: string,
     method: string,
     params: Readonly<Record<string, unknown>>,
-    opts?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+    opts?: {
+      readonly signal?: AbortSignal
+      readonly timeoutMs?: number
+      readonly policy?: DaemonFsPolicyContext
+    },
   ): Promise<unknown>
 }
 
@@ -29,6 +58,8 @@ export interface DaemonFsRpcOptions {
   readonly signal?: AbortSignal
   /** Optional RPC timeout in milliseconds. */
   readonly timeoutMs?: number
+  /** Optional execution policy overrides merged with least-privilege defaults. */
+  readonly policy?: DaemonFsPolicyContext
 }
 
 /** Bound remote daemon dispatcher exposing `fs.*`, `git.*`, and `worktree.*` RPC helpers. */
@@ -101,34 +132,144 @@ export function getDaemonFsDispatcher(ctx: Context): DaemonFsRpcInvoker | undefi
   return isDaemonFsRpcInvoker(candidate) ? candidate : undefined
 }
 
+function normalizePosixRoot(rawPath: string | undefined, useParentDir = false): string | undefined {
+  if (typeof rawPath !== 'string') return undefined
+  const trimmed = rawPath.trim()
+  if (trimmed.length === 0 || trimmed.startsWith('dshfs://')) return undefined
+  const unified = trimmed.replaceAll('\\', '/')
+  if (!unified.startsWith('/')) return undefined
+  const normalized = posix.normalize(unified)
+  const clean = normalized.length > 1 && normalized.endsWith('/') ? normalized.slice(0, -1) : normalized
+  if (useParentDir && clean !== '/') {
+    return posix.dirname(clean)
+  }
+  return clean
+}
+
+function commonPosixRoot(paths: readonly (string | undefined)[]): string {
+  const normalized = paths.filter((entry): entry is string => entry !== undefined && entry.startsWith('/'))
+  const first = normalized[0]
+  if (first === undefined) return '/'
+  let common = first.split('/').filter(seg => seg.length > 0)
+  for (let i = 1; i < normalized.length; i += 1) {
+    const nextPath = normalized[i]
+    if (nextPath === undefined) continue
+    const parts = nextPath.split('/').filter(seg => seg.length > 0)
+    let matched = 0
+    while (matched < common.length && matched < parts.length && common[matched] === parts[matched]) {
+      matched += 1
+    }
+    common = common.slice(0, matched)
+  }
+  return common.length === 0 ? '/' : `/${common.join('/')}`
+}
+
 /**
  * Create a bound remote daemon filesystem/Git/worktree dispatcher when `machineId` is remote
  * and `ctx.daemonRegistry` is mounted. Returns `undefined` when local so callers fall through untouched.
  * @param ctx - Cordis context to inspect.
  * @param machineId - Optional target remote machine identifier; omitted/empty yields `undefined`.
+ * @param defaultPolicy - Optional base execution policy context applied to every dispatched RPC.
  * @returns Bound {@link RemoteDaemonFsClient}, or `undefined` when local.
  */
-export function createDaemonFsDispatch(ctx: Context, machineId: string | undefined): RemoteDaemonFsClient | undefined {
+export function createDaemonFsDispatch(
+  ctx: Context,
+  machineId: string | undefined,
+  defaultPolicy?: DaemonFsPolicyContext,
+): RemoteDaemonFsClient | undefined {
   if (machineId === undefined || machineId.trim().length === 0) return undefined
   const registry = getDaemonFsDispatcher(ctx)
   if (registry === undefined) return undefined
 
-  const call = (method: string, params: Readonly<Record<string, unknown>>, opts?: DaemonFsRpcOptions): Promise<unknown> =>
-    registry.invoke(machineId, method, params, opts)
+  const call = (
+    method: string,
+    params: Readonly<Record<string, unknown>>,
+    derivedPolicy: DaemonFsPolicyContext,
+    opts?: DaemonFsRpcOptions,
+  ): Promise<unknown> =>
+    registry.invoke(machineId, method, params, {
+      ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
+      ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      policy: {
+        ...derivedPolicy,
+        ...defaultPolicy,
+        ...opts?.policy,
+      },
+    })
 
   return {
     machineId,
-    read: (params, opts) => call('fs.read', params, opts),
-    write: (params, opts) => call('fs.write', params, opts),
-    stat: (params, opts) => call('fs.stat', params, opts),
-    listDir: (params, opts) => call('fs.listDir', params, opts),
-    search: (params, opts) => call('fs.search', params, opts),
-    patch: (params, opts) => call('fs.patch', params, opts),
-    gitStatus: (params, opts) => call('git.status', { priority: 'normal', ...params }, opts),
-    gitDiff: (params, opts) => call('git.diff', { priority: 'normal', ...params }, opts),
-    gitProbeFact: (params, opts) => call('git.probeFact', { priority: 'normal', ...params }, opts),
-    worktreeCreate: (params, opts) => call('worktree.create', params, opts),
-    worktreeList: (params, opts) => call('worktree.list', params, opts),
-    worktreeRemove: (params, opts) => call('worktree.remove', params, opts),
+    read: (params, opts) => call('fs.read', params, {
+      grantTier: 'read_only',
+      workspaceRoot: normalizePosixRoot(params.path, true) ?? '/',
+      writePaths: [],
+      allowNetwork: false,
+    }, opts),
+    write: (params, opts) => call('fs.write', params, {
+      grantTier: 'workspace_write',
+      workspaceRoot: normalizePosixRoot(params.path, true) ?? '/',
+      writePaths: [params.path],
+      allowNetwork: false,
+    }, opts),
+    stat: (params, opts) => call('fs.stat', params, {
+      grantTier: 'read_only',
+      workspaceRoot: normalizePosixRoot(params.path) ?? '/',
+      writePaths: [],
+      allowNetwork: false,
+    }, opts),
+    listDir: (params, opts) => call('fs.listDir', params, {
+      grantTier: 'read_only',
+      workspaceRoot: normalizePosixRoot(params.path) ?? '/',
+      writePaths: [],
+      allowNetwork: false,
+    }, opts),
+    search: (params, opts) => call('fs.search', params, {
+      grantTier: 'read_only',
+      workspaceRoot: normalizePosixRoot(params.rootPath) ?? '/',
+      writePaths: [],
+      allowNetwork: false,
+    }, opts),
+    patch: (params, opts) => call('fs.patch', params, {
+      grantTier: 'workspace_write',
+      workspaceRoot: normalizePosixRoot(params.path, true) ?? '/',
+      writePaths: [params.path],
+      allowNetwork: false,
+    }, opts),
+    gitStatus: (params, opts) => call('git.status', { priority: 'normal', ...params }, {
+      grantTier: 'read_only',
+      workspaceRoot: normalizePosixRoot(params.repoPath) ?? '/',
+      writePaths: [],
+      allowNetwork: false,
+    }, opts),
+    gitDiff: (params, opts) => call('git.diff', { priority: 'normal', ...params }, {
+      grantTier: 'read_only',
+      workspaceRoot: normalizePosixRoot(params.repoPath) ?? '/',
+      writePaths: [],
+      allowNetwork: false,
+    }, opts),
+    gitProbeFact: (params, opts) => call('git.probeFact', { priority: 'normal', ...params }, {
+      grantTier: 'read_only',
+      workspaceRoot: normalizePosixRoot(params.repoPath) ?? '/',
+      writePaths: [],
+      allowNetwork: false,
+    }, opts),
+    worktreeCreate: (params, opts) => call('worktree.create', params, {
+      grantTier: 'workspace_write',
+      workspaceRoot: commonPosixRoot([normalizePosixRoot(params.repoPath), normalizePosixRoot(params.targetDir)]),
+      writePaths: [...new Set([params.repoPath, params.targetDir])],
+      allowNetwork: false,
+    }, opts),
+    worktreeList: (params, opts) => call('worktree.list', params, {
+      grantTier: 'read_only',
+      workspaceRoot: normalizePosixRoot(params.repoPath) ?? '/',
+      writePaths: [],
+      allowNetwork: false,
+    }, opts),
+    worktreeRemove: (params, opts) => call('worktree.remove', params, {
+      grantTier: 'workspace_write',
+      workspaceRoot: commonPosixRoot([normalizePosixRoot(params.repoPath), normalizePosixRoot(params.worktreePath)]),
+      writePaths: [...new Set([params.repoPath, params.worktreePath])],
+      allowNetwork: false,
+    }, opts),
   }
 }

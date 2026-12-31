@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process'
 import { access } from 'node:fs/promises'
 import { constants, realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
-import type { DaemonSandboxCapability } from '@deepseek-ai/dsh-daemon-protocol'
+import type { DaemonSandboxCapability, ExecutionPolicyPayload } from '@deepseek-ai/dsh-daemon-protocol'
 import { assertPathAccess, buildSanitizedEnv } from '../policy.ts'
 import { ExecutionWorldError, type ExecutionCallContext } from './errors.ts'
 
@@ -281,10 +281,21 @@ export async function runSanitizedSubprocess(
   )
 }
 
+function policyRequiresSandbox(policy: ExecutionPolicyPayload | undefined): boolean {
+  if (policy === undefined) return false
+  if (!policy.allowNetwork) return true
+  if (policy.grantTier !== 'full_access') return true
+  if (policy.readOnlyPaths !== undefined && policy.readOnlyPaths.length > 0) return true
+  const hasUnrestrictedWrite = policy.writePaths.some(entry => entry.trim() === '/')
+  return !hasUnrestrictedWrite
+}
+
 /**
  * Execute a subprocess under policy cwd validation, `NMEM_AGENT_ID` env scrubbing,
  * step-scoped in-memory credential injection, and timeout enforcement.
- * Rejects calls under `read_only` execution grants.
+ * Rejects calls under `read_only` execution grants, and routes any policy with network
+ * restrictions, read-only path exclusions, or scoped write roots through the OS sandbox
+ * backend (failing closed with `POLICY_DENIED` when no OS sandbox is available).
  * @param params - Command, args, cwd, env, and timeout configuration.
  * @param ctx - Active execution call context.
  * @returns Captured {@link SubprocessExecResult}.
@@ -295,6 +306,9 @@ export async function handleSubprocessExec(
 ): Promise<SubprocessExecResult> {
   if (ctx.policy !== undefined && ctx.policy.grantTier === 'read_only') {
     throw new ExecutionWorldError('POLICY_DENIED', 'subprocess.exec is forbidden under read_only execution grant.')
+  }
+  if (policyRequiresSandbox(ctx.policy)) {
+    return handleSandboxExec(params, ctx)
   }
   return runSanitizedSubprocess(params, ctx)
 }

@@ -10,7 +10,7 @@ import z from '@deepseek-ai/schemastery'
 import { scopeOf } from '@deepseek-ai/dsh-scope'
 import { resolveReconnectPolicy, startConnection } from './connection.ts'
 import type { ReconnectConfig } from './connection.ts'
-import { hasOAuthWithAuthorizationHeader, StdioSchema, StreamableHttpSchema } from './config.ts'
+import { hasOAuthWithAuthorizationHeader, DaemonSchema, StdioSchema, StreamableHttpSchema } from './config.ts'
 import type { ConfigInput } from './config.ts'
 import { registerServerContext } from './server-context.ts'
 import { registerStatusCell } from './status.ts'
@@ -122,11 +122,53 @@ export interface StreamableHttpConfig {
   catalogDescriptionMaxLength: number
 }
 
-/** Configuration for one stdio or Streamable HTTP MCP server. */
-export type Config = StdioConfig | StreamableHttpConfig
+/** Config for connecting to a daemon-hosted stdio MCP server over Execution World RPC. */
+export interface DaemonConfig {
+  /** Selects remote daemon stdio MCP transport. */
+  transport: 'daemon'
+  /**
+   * Stable local namespace for this server's model-facing tool names
+   * (`mcp__<serverName>__<rawName>`). Must match `[A-Za-z0-9_-]{1,32}` and be
+   * unique among live mcp-client instances in the same registration scope.
+   */
+  serverName: string
+  /** Executable used to start the server on the remote daemon. */
+  command: string
+  /** Arguments passed directly on the remote daemon, without shell interpolation. */
+  args: string[]
+  /** Extra env vars for the remote server; values may use `${credential:…}` templates. */
+  env: Record<string, string>
+  /** Concrete working directory / workspaceRoot on the remote daemon. */
+  cwd: string
+  /** Optional explicit target daemon machineId; omission selects by tags or first online machine. */
+  machineId?: string
+  /** Optional daemon machine tags required when machineId is omitted. */
+  machineTags?: string[]
+  /** Timeout per tool call or resource request in milliseconds. */
+  toolCallTimeoutMs: number
+  /** Optional budget for one connection attempt plus its initial tool sync, in milliseconds. */
+  startupTimeoutMs?: number
+  /** Budget for transport closure and local cleanup, in milliseconds (default 5000). */
+  closeTimeoutMs: number
+  /** Resolve `${credential:…}` in transport strings at runtime and redact resolved values from diagnostics (default false). */
+  expandTemplates: boolean
+  /** Fail plugin activation when the initial connection or tool synchronization fails. */
+  failOnStartupError: boolean
+  /** Maximum UTF-8 bytes of attributed server instructions (default 32768). */
+  maxInstructionBytes?: number
+  /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
+  reconnect?: ReconnectConfig
+  /** `on-demand` lists the server's tools for agents to load instead of registering them (default `eager`). */
+  toolLoading: 'eager' | 'on-demand'
+  /** Maximum characters of each tool's summary in an on-demand server's prompt catalog (default 160). */
+  catalogDescriptionMaxLength: number
+}
+
+/** Configuration for one stdio, Streamable HTTP, or daemon MCP server. */
+export type Config = StdioConfig | StreamableHttpConfig | DaemonConfig
 
 /** Validate one server's configuration and resolve its defaults. */
-export const Config = z.union([StdioSchema, StreamableHttpSchema]) as z<ConfigInput, Config>
+export const Config = z.union([StdioSchema, StreamableHttpSchema, DaemonSchema]) as z<ConfigInput, Config>
 
 // ---- Plugin apply ----
 

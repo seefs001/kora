@@ -21,11 +21,17 @@ export const CGROUP_V2_MEMORY_CURRENT_PATH = '/sys/fs/cgroup/memory.current' as 
 /** Default Linux cgroup v2 hard memory ceiling file. */
 export const CGROUP_V2_MEMORY_MAX_PATH = '/sys/fs/cgroup/memory.max' as const
 
+/** Default Linux cgroup v2 memory statistics file (used to subtract reclaimable page cache). */
+export const CGROUP_V2_MEMORY_STAT_PATH = '/sys/fs/cgroup/memory.stat' as const
+
 /** Default high-water memory ratio triggering eviction (`85%`). */
 export const DEFAULT_EVICT_HIGH_RATIO = 0.85 as const
 
 /** Default low-water memory ratio ending eviction (`70%`). */
 export const DEFAULT_RECOVER_LOW_RATIO = 0.70 as const
+
+/** Default cooldown window in milliseconds between eviction sweeps to prevent avalanche evictions. */
+export const DEFAULT_EVICTION_COOLDOWN_MS = 5_000 as const
 
 /** Source used to compute relay memory pressure. */
 export type MemoryPressureSource = 'cgroup_v2' | 'process_rss' | 'custom'
@@ -46,6 +52,8 @@ export interface MemoryPressureSnapshot {
   readonly evictHighRatio: number
   /** Configured low-water threshold ending eviction. */
   readonly recoverLowRatio: number
+  /** Reclaimable page cache bytes subtracted from raw cgroup `memory.current` when available. */
+  readonly reclaimableCacheBytes?: number
   /** Sample timestamp in Unix milliseconds. */
   readonly sampledAtMs: number
 }
@@ -74,6 +82,10 @@ export interface RelayMemoryGuardOptions {
   readonly cgroupCurrentPath?: string
   /** Optional cgroup v2 `memory.max` path override. */
   readonly cgroupMaxPath?: string
+  /** Optional cgroup v2 `memory.stat` path override for subtracting reclaimable page cache. */
+  readonly cgroupStatPath?: string
+  /** Minimum cooldown window in milliseconds between eviction sweeps (default `5_000`; `0` disables). */
+  readonly evictionCooldownMs?: number
   /** Optional custom memory usage sampler (in bytes) for deterministic testing. */
   readonly readMemoryUsageBytes?: () => number
   /** Optional wall-clock override (default `Date.now`). */
@@ -92,15 +104,47 @@ function readPositiveIntFile(filePath: string): number | null {
   }
 }
 
+function readReclaimablePageCacheBytes(statPath: string): number {
+  if (!existsSync(statPath)) return 0
+  try {
+    const raw = readFileSync(statPath, 'utf8')
+    let inactiveFile: number | null = null
+    let fileCache: number | null = null
+    let slabReclaimable = 0
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim()
+      if (trimmed.length === 0) continue
+      const spaceIdx = trimmed.indexOf(' ')
+      if (spaceIdx <= 0) continue
+      const key = trimmed.slice(0, spaceIdx)
+      const value = Number.parseInt(trimmed.slice(spaceIdx + 1).trim(), 10)
+      if (!Number.isFinite(value) || value < 0) continue
+      if (key === 'inactive_file') {
+        inactiveFile = value
+      } else if (key === 'file') {
+        fileCache = value
+      } else if (key === 'slab_reclaimable') {
+        slabReclaimable = value
+      }
+    }
+    const pageCache = inactiveFile !== null ? inactiveFile : (fileCache ?? 0)
+    return Math.max(0, pageCache + slabReclaimable)
+  } catch (_readErr) {
+    return 0
+  }
+}
+
 /**
  * Deterministically select the highest-priority route to evict under memory pressure:
- * 1. Unpaired routes (`paired === false`, only one peer connected) are evicted BEFORE active paired routes.
- * 2. Within each tier, highest `bufferedBytes` first (reclaims the largest queued backpressure buffers first).
- * 3. Tie-broken by oldest `lastActivityAtMs` (evicts oldest idle routes first).
- * 4. Deterministic lexical tie-break on `routeId`.
+ * 1. Healthy paired routes with `bufferedBytes <= 0` are skipped so empty routes are never
+ *    avalanche-evicted when memory pressure comes from non-buffer sources.
+ * 2. Unpaired routes (`paired === false`, only one peer connected) are evicted BEFORE active paired routes.
+ * 3. Within each tier, highest `bufferedBytes` first (reclaims the largest queued backpressure buffers first).
+ * 4. Tie-broken by oldest `lastActivityAtMs` (evicts oldest idle routes first).
+ * 5. Deterministic lexical tie-break on `routeId`.
  *
  * @param candidates - Active route summaries.
- * @returns Selected victim candidate, or `null` when no routes exist.
+ * @returns Selected victim candidate, or `null` when no evictable routes exist.
  */
 export function selectEvictionCandidate(
   candidates: readonly EvictionCandidate[],
@@ -108,11 +152,14 @@ export function selectEvictionCandidate(
   if (candidates.length === 0) return null
   let victim: EvictionCandidate | null = null
   for (const candidate of candidates) {
+    const candidateUnpaired = candidate.paired === false
+    if (!candidateUnpaired && candidate.bufferedBytes <= 0) {
+      continue
+    }
     if (victim === null) {
       victim = candidate
       continue
     }
-    const candidateUnpaired = candidate.paired === false
     const victimUnpaired = victim.paired === false
     if (candidateUnpaired !== victimUnpaired) {
       if (candidateUnpaired) {
@@ -146,10 +193,13 @@ export class RelayMemoryGuard {
   readonly #recoverLowRatio: number
   readonly #cgroupCurrentPath: string
   readonly #cgroupMaxPath: string
+  readonly #cgroupStatPath: string
+  readonly #evictionCooldownMs: number
   readonly #readMemoryUsageBytes: (() => number) | undefined
   readonly #now: () => number
 
   #evicting = false
+  #lastEvictionAtMs: number | null = null
   #lastSnapshot: MemoryPressureSnapshot
 
   /**
@@ -179,6 +229,10 @@ export class RelayMemoryGuard {
     this.#recoverLowRatio = recoverLowRatio
     this.#cgroupCurrentPath = options.cgroupCurrentPath ?? CGROUP_V2_MEMORY_CURRENT_PATH
     this.#cgroupMaxPath = options.cgroupMaxPath ?? CGROUP_V2_MEMORY_MAX_PATH
+    this.#cgroupStatPath = options.cgroupStatPath ?? CGROUP_V2_MEMORY_STAT_PATH
+    this.#evictionCooldownMs = options.evictionCooldownMs !== undefined
+      ? Math.max(0, Math.floor(options.evictionCooldownMs))
+      : DEFAULT_EVICTION_COOLDOWN_MS
     this.#readMemoryUsageBytes = options.readMemoryUsageBytes
     this.#now = options.now ?? Date.now
     this.#lastSnapshot = this.sample()
@@ -195,14 +249,35 @@ export class RelayMemoryGuard {
   }
 
   /**
-   * Sample current memory usage & limit (preferring Linux cgroup v2 when present),
-   * advance the hysteresis eviction latch, and return a fresh {@link MemoryPressureSnapshot}.
+   * Check whether an eviction cooldown window is currently active so consecutive sweeps
+   * allow memory reclamation/GC to settle before evicting additional routes.
+   * @param nowMs - Optional reference timestamp in Unix milliseconds.
+   * @returns `true` while within the configured cooldown period after the previous eviction.
+   */
+  isInEvictionCooldown(nowMs: number = this.#now()): boolean {
+    if (this.#evictionCooldownMs <= 0 || this.#lastEvictionAtMs === null) return false
+    return (nowMs - this.#lastEvictionAtMs) < this.#evictionCooldownMs
+  }
+
+  /**
+   * Record that an eviction sweep evicted at least one route, starting the cooldown timer.
+   * @param nowMs - Optional reference timestamp in Unix milliseconds.
+   */
+  recordEviction(nowMs: number = this.#now()): void {
+    this.#lastEvictionAtMs = nowMs
+  }
+
+  /**
+   * Sample current memory usage & limit (preferring Linux cgroup v2 when present, subtracting
+   * reclaimable page cache from `memory.stat`), advance the hysteresis eviction latch, and
+   * return a fresh {@link MemoryPressureSnapshot}.
    * @returns Current {@link MemoryPressureSnapshot}.
    */
   sample(): MemoryPressureSnapshot {
     let source: MemoryPressureSource
     let usedBytes: number
     let limitBytes: number
+    let reclaimableCacheBytes = 0
 
     if (this.#readMemoryUsageBytes !== undefined) {
       source = 'custom'
@@ -213,7 +288,8 @@ export class RelayMemoryGuard {
       const cgroupMax = readPositiveIntFile(this.#cgroupMaxPath)
       if (cgroupCurrent !== null && (this.#memoryLimitBytes !== undefined || cgroupMax !== null)) {
         source = 'cgroup_v2'
-        usedBytes = cgroupCurrent
+        reclaimableCacheBytes = readReclaimablePageCacheBytes(this.#cgroupStatPath)
+        usedBytes = Math.max(0, cgroupCurrent - reclaimableCacheBytes)
         limitBytes = this.#memoryLimitBytes ?? cgroupMax ?? totalmem()
       } else {
         source = 'process_rss'
@@ -239,6 +315,7 @@ export class RelayMemoryGuard {
       evicting: this.#evicting,
       evictHighRatio: this.#evictHighRatio,
       recoverLowRatio: this.#recoverLowRatio,
+      ...(source === 'cgroup_v2' ? { reclaimableCacheBytes } : {}),
       sampledAtMs: this.#now(),
     }
     this.#lastSnapshot = snapshot

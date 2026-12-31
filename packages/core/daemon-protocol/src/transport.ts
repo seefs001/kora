@@ -369,6 +369,12 @@ export interface MachineNode {
   readonly lastSeenAtMs: number
   /** Monotonic destroy fence epoch (present for `ephemeral` sandboxes). */
   readonly destroyEpoch?: number
+  /** Default working directory advertised by the daemon host (e.g. configured workspace root or home dir). */
+  readonly defaultCwd?: string
+  /** Configured workspace root path advertised by the daemon host, if any. */
+  readonly workspaceRoot?: string
+  /** Daemon OS user home directory path, if advertised. */
+  readonly homeDir?: string
 }
 
 /** Parsed representation of a valid stateless `dsh-relay` bearer preimage. */
