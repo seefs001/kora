@@ -167,6 +167,8 @@ export interface StoredMachineRecord {
   highestCarrierEpoch: number
   /** Maximum permission ceiling granted at enrollment. */
   readonly permissionCeiling: readonly DaemonPermission[]
+  /** Stable headless CI automation key identifier (`dak_*`) that provisioned this machine, if paired via `headless_ci`. */
+  readonly issuedByKeyId?: string
 }
 
 /** Options constructing {@link DaemonRegistryStore}. */
@@ -209,7 +211,9 @@ export interface ClaimPairingTokenInput {
   readonly claimMac: string
   /** Nonce bound into `claimMac`. */
   readonly claimNonce: string
-  /** Optional credential secret presented inside encrypted Noise_NK. */
+  /** Final 64-character hex Noise_NK handshake transcript hash binding `claimMac` to the active carrier. */
+  readonly handshakeHashHex: string
+  /** Plaintext credential secret presented inside encrypted Noise_NK (required for every pairing claim). */
   readonly credentialSecret?: string
   /** Optional ephemeral destroy epoch presented in `auth_hello`. */
   readonly destroyEpoch?: number
@@ -224,7 +228,12 @@ export type ClaimPairingTokenResult =
   }
   | {
     readonly ok: false
-    readonly errorCode: 'PAIRING_TOKEN_INVALID' | 'CLAIM_MAC_INVALID' | 'DESTROY_EPOCH_STALE'
+    readonly errorCode:
+      | 'PAIRING_TOKEN_INVALID'
+      | 'CLAIM_MAC_INVALID'
+      | 'DESTROY_EPOCH_STALE'
+      | 'MACHINE_REVOKED'
+      | 'CREDENTIAL_INVALID'
     readonly message: string
   }
 
@@ -331,6 +340,7 @@ export class DaemonRegistryStore {
   private readonly machines = new Map<MachineId, StoredMachineRecord>()
   private readonly pendingSas = new Map<MachineId, PendingSasRecord>()
   private readonly destroyTombstones = new Map<MachineId, number>()
+  private readonly usedClaimNonces = new Map<string, number>()
 
   /**
    * Create or open a {@link DaemonRegistryStore}.
@@ -601,21 +611,63 @@ export class DaemonRegistryStore {
       }
     }
 
-    // Verify anti-race claimMac against the stored verifier hash (or verified token credential secret).
+    // Prevent paired machine hijack and revoked machine resurrection BEFORE consuming single-use tokens.
+    const existingMachine = this.machines.get(input.machineId)
+    if (existingMachine !== undefined) {
+      const isExistingRevoked = existingMachine.node.status === 'revoked' || existingMachine.revocationEpoch > 0
+      if (isExistingRevoked) {
+        const minFreshEpoch = Math.max(tombstone ?? 0, existingMachine.node.destroyEpoch ?? 0)
+        const allowEphemeralRecreate = record.kind === 'ephemeral'
+          && input.destroyEpoch !== undefined
+          && input.destroyEpoch > minFreshEpoch
+        if (!allowEphemeralRecreate) {
+          return {
+            ok: false,
+            errorCode: 'MACHINE_REVOKED',
+            message: `Machine "${input.machineId}" has been revoked and cannot be resurrected via pairing.`,
+          }
+        }
+      } else {
+        const allowHeadlessReplace = record.kind === 'headless_ci'
+          && record.replaceExisting === true
+          && existingMachine.issuedByKeyId !== undefined
+          && record.keyId !== undefined
+          && existingMachine.issuedByKeyId === record.keyId
+        if (!allowHeadlessReplace) {
+          return {
+            ok: false,
+            errorCode: 'PAIRING_TOKEN_INVALID',
+            message: `Machine "${input.machineId}" is already paired and cannot be overwritten by token "${input.tokenId}".`,
+          }
+        }
+      }
+    }
+
+    // Require plaintext credentialSecret on EVERY pairing claim and verify against stored SHA-256 verifier FIRST.
+    if (input.credentialSecret === undefined || input.credentialSecret.length === 0) {
+      return {
+        ok: false,
+        errorCode: 'CREDENTIAL_INVALID',
+        message: 'Pairing claim requires a non-empty credentialSecret.',
+      }
+    }
+    if (!verifyCredentialSecret(input.credentialSecret, record.credentialVerifier)) {
+      return {
+        ok: false,
+        errorCode: 'CREDENTIAL_INVALID',
+        message: 'Presented credential secret does not match pairing token verifier.',
+      }
+    }
+
+    // Verify anti-race claimMac STRICTLY with the verified plaintext credentialSecret and Noise handshake hash.
     const claimInput: ClaimMacInput = {
       tokenId: input.tokenId,
       machineId: input.machineId,
       daemonPubHex: input.daemonPubHex,
       nonce: input.claimNonce,
+      handshakeHashHex: input.handshakeHashHex,
     }
-    const secretMatchesToken = input.credentialSecret !== undefined
-      && verifyCredentialSecret(input.credentialSecret, record.credentialVerifier)
-
-    const macValid = verifyClaimMac(record.credentialVerifier, claimInput, input.claimMac)
-      || (secretMatchesToken
-        && verifyClaimMac(input.credentialSecret, claimInput, input.claimMac))
-
-    if (!macValid) {
+    if (!verifyClaimMac(input.credentialSecret, claimInput, input.claimMac)) {
       return {
         ok: false,
         errorCode: 'CLAIM_MAC_INVALID',
@@ -623,19 +675,32 @@ export class DaemonRegistryStore {
       }
     }
 
-    // If the daemon presented a credentialSecret on a single-use token, it must match the token verifier
-    // unless a multi-use headless CI token provisions per-machine secrets after proving claimMac.
-    if (input.credentialSecret !== undefined && record.singleUse && !secretMatchesToken) {
-      return {
-        ok: false,
-        errorCode: 'PAIRING_TOKEN_INVALID',
-        message: 'Presented credential secret does not match pairing token verifier.',
+    // Prevent claimMac replay across reusable (non-single-use) tokens via bounded nonce cache.
+    if (!record.singleUse) {
+      const nonceKey = `${record.tokenId}\0${input.claimNonce}`
+      if (this.usedClaimNonces.size > 1024) {
+        for (const [key, expiresAt] of this.usedClaimNonces) {
+          if (expiresAt <= nowMs) this.usedClaimNonces.delete(key)
+        }
       }
+      const priorExpiry = this.usedClaimNonces.get(nonceKey)
+      if (priorExpiry !== undefined && priorExpiry > nowMs) {
+        return {
+          ok: false,
+          errorCode: 'CLAIM_MAC_INVALID',
+          message: `Replay detected: claimNonce has already been used for token "${input.tokenId}".`,
+        }
+      }
+      if (this.usedClaimNonces.size >= 10_000) {
+        const oldestKey = this.usedClaimNonces.keys().next().value
+        if (oldestKey !== undefined) this.usedClaimNonces.delete(oldestKey)
+      }
+      this.usedClaimNonces.set(nonceKey, Math.max(nowMs + 60_000, record.expiresAtMs))
     }
 
-    const machineCredentialVerifier = input.credentialSecret !== undefined
-      ? brandString<CredentialVerifierHash>(deriveCredentialVerifier(input.credentialSecret))
-      : record.credentialVerifier
+    const machineCredentialVerifier = brandString<CredentialVerifierHash>(
+      deriveCredentialVerifier(input.credentialSecret),
+    )
 
     // Atomically lock single-use tokens synchronously before returning.
     if (record.singleUse) {

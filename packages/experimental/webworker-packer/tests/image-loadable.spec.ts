@@ -92,7 +92,6 @@ const subjectBuilt = [
   'vendor/include/lib/index.js',
   'vendor/loader/lib/index.js',
   'packages/host/webserver/lib/index.js',
-  'packages/llm/plugin-package-inventory-deepseek/lib/index.js',
   'native/system/packages/entry/lib/index.js',
   'packages/preset/agent-preset-registry/lib/typert.host.js',
   'packages/preset/agent-preset-registry/lib/typert.remote-client.js',
@@ -266,6 +265,7 @@ const archive = async (): Promise<Uint8Array> =>
     )
     expect(landlock.probe()).toBe('full')
   })
+
 
   it('refuses a body the packer did not lower, naming the image', async () => {
     // The case above only proves the packed bytes are wrappable. This is the

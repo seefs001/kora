@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH 工作台内置套件",
+    "description": "在 dsh-web-app 之上内置的垂直业务域、DSH-FS 存储、编排与可选集成。"
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "name": "dsh-bark-notify",
+  "version": "0.1.0",
+  "description": "Send a Bark push notification when a DSH agent asks a question, submits a plan for review, or requests approval.",
+  "keywords": [
+    "dsh-plugin",
+    "dsh",
+    "deepseek-harness",
+    "bark",
+    "notification",
+    "user-questions",
+    "approval"
+  ],
+  "license": "MIT",
+  "author": "seefs001",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/seefs001/deepseek-harness.git",
+    "directory": "workbench/bark-notify"
+  },
+  "type": "module",
+  "icon": "icon.svg",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "locale",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": ">=0.4.0-alpha.2"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
+    }
+  }
+}

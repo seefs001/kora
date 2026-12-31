@@ -27,8 +27,11 @@ import {
   derivePairingSas,
   ed25519PublicKeyHexToB64,
   encodeWireFrame,
+  FRAME_MUX_CONFIG,
   isValidMachineId,
   parseCarrierEpoch,
+  parseDshFsUri,
+  requiredPermissionForRpcMethod,
   signAuthAckProof,
   signDirectAttachTicket,
   signExecutionPolicyEnvelope,
@@ -36,9 +39,11 @@ import {
   verifyAuthHelloProof,
   x25519PublicKeyHexToB64,
   type AuthAckFrame,
+  type AuthEpochSyncFrame,
   type AuthHelloFrame,
   type CarrierEpoch,
   type CoreDisposer,
+  type DaemonPermission,
   type DaemonRegistryService,
   type DirectAttachTicket,
   type DirectAttachTicketId,
@@ -85,6 +90,7 @@ import {
   type IssueStorePairingTokenInput,
   type PendingSasRecord,
   type StoredMachineRecord,
+  type StoredPairingTokenRecord,
   type StoreIssuedPairingToken,
 } from './store.ts'
 
@@ -100,6 +106,13 @@ export const STALE_EPOCH_CLOSE_CODE = DAEMON_WS_CLOSE_CODES.REPLACED
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000
 const DEFAULT_RPC_TIMEOUT_MS = 30_000
 const MAX_HTTP_BODY_BYTES = 1024 * 1024
+const MAX_PRE_AUTH_FRAME_BYTES = 65_536
+const DEFAULT_MAX_PENDING_CONNECTIONS = 64
+const DEFAULT_MAX_PENDING_PER_IP = 8
+const DEFAULT_MAX_UPGRADES_PER_MINUTE_PER_IP = 60
+const UPGRADE_RATE_WINDOW_MS = 60_000
+const MAX_TRACKED_UPGRADE_IPS = 10_000
+const MAX_DIRECT_ATTACH_TICKET_TTL_MS = 300_000
 
 /** Configurable heartbeat timing overrides (defaults strictly to {@link UNIFIED_HEARTBEAT_CONFIG}). */
 export interface HeartbeatOptions {
@@ -181,6 +194,12 @@ export interface DaemonBrokerOptions {
   readonly heartbeat?: HeartbeatOptions
   /** Handshake completion deadline in milliseconds (default `15_000`). */
   readonly handshakeTimeoutMs?: number
+  /** Maximum concurrent unauthenticated WebSocket carriers globally before rejecting with 503 (default `64`). */
+  readonly maxPendingConnections?: number
+  /** Maximum concurrent unauthenticated WebSocket carriers per remote IP before rejecting with 429 (default `8`). */
+  readonly maxPendingPerIp?: number
+  /** Maximum WebSocket upgrade attempts per minute per remote IP before rejecting with 429 (default `60`). */
+  readonly maxUpgradesPerMinutePerIp?: number
   /** Optional clock provider (defaults to `Date.now`). */
   readonly now?: () => number
 }
@@ -191,6 +210,8 @@ export interface StandaloneBrokerOptions extends DaemonBrokerOptions {
   readonly host?: string
   /** Bind port (`0` selects an OS-assigned ephemeral port; default `0`). */
   readonly port?: number
+  /** Explicitly opt in to binding on wildcard interfaces (`0.0.0.0` or `::`). Default `false`. */
+  readonly allowWildcardBind?: boolean
 }
 
 /** Running standalone broker handle returned by {@link startStandaloneBroker}. */
@@ -224,6 +245,7 @@ interface PendingRpcEntry {
 
 interface CarrierConnection {
   readonly ws: WebSocket
+  readonly remoteIp: string
   phase: 'noise_handshake' | 'awaiting_auth' | 'authenticated' | 'closed'
   session: NoiseTransportSession | undefined
   handshakeHashHex: Sha256Hex | undefined
@@ -370,6 +392,56 @@ function parseRemoteDshFsRequest(method: string, params: Readonly<Record<string,
   return null
 }
 
+function toPublicTokenRecord(
+  record: StoredPairingTokenRecord,
+): Omit<StoredPairingTokenRecord, 'credentialVerifier'> {
+  const { credentialVerifier: _stripped, ...publicRecord } = record
+  return publicRecord
+}
+
+function httpStatusForRegistryError(code: DaemonRegistryError['code']): number {
+  switch (code) {
+    case 'MACHINE_NOT_FOUND':
+      return 404
+    case 'MACHINE_REVOKED':
+    case 'POLICY_DENIED':
+      return 403
+    case 'SAS_PENDING':
+    case 'CARRIER_FENCED':
+      return 409
+    case 'MACHINE_OFFLINE':
+      return 503
+    case 'RPC_TIMEOUT':
+      return 504
+    default:
+      return 400
+  }
+}
+
+function rejectUpgradeHttp(socket: Duplex, statusLine: string, body: string): void {
+  try {
+    socket.write(
+      `HTTP/1.1 ${statusLine}\r\n`
+      + 'Content-Type: text/plain; charset=utf-8\r\n'
+      + `Content-Length: ${String(Buffer.byteLength(body))}\r\n`
+      + 'Connection: close\r\n\r\n'
+      + body,
+    )
+  } catch (_err) {
+    // Ignore write failures on already-closing sockets.
+  }
+  socket.destroy()
+}
+
+function isWildcardBindHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase()
+  return normalized === '0.0.0.0'
+    || normalized === '::'
+    || normalized === '[::]'
+    || normalized === '0:0:0:0:0:0:0:0'
+    || normalized === '[0:0:0:0:0:0:0:0]'
+}
+
 function mapRpcErrorCode(code: string): ExecutionWorldRpcErrorCode {
   switch (code) {
     case 'POLICY_SIGNATURE_INVALID':
@@ -397,11 +469,17 @@ export class DaemonBroker implements DaemonRegistryService {
   private readonly dshFs: DshFsHostService | undefined
   private readonly heartbeat: ResolvedHeartbeatConfig
   private readonly handshakeTimeoutMs: number
+  private readonly maxPendingConnections: number
+  private readonly maxPendingPerIp: number
+  private readonly maxUpgradesPerMinutePerIp: number
   private readonly now: () => number
   private hubUrl: string
   private readonly wss: WebSocketServer
   private readonly slots = new Map<MachineId, MachineCarrierSlot>()
   private readonly connections = new Set<CarrierConnection>()
+  private readonly upgradeAttemptsByIp = new Map<string, number[]>()
+  private readonly machineSessions = new Map<MachineId, Set<string>>()
+  private minAuthEpoch = 0
   private readonly sandboxProviders = new Map<string, SandboxProviderContract>()
   private readonly changeListeners = new Set<(event: MachineNodeChangeEvent) => void>()
   private readonly ptyListeners = new Set<(machineId: MachineId, frame: PtyWireFrame) => void>()
@@ -422,6 +500,12 @@ export class DaemonBroker implements DaemonRegistryService {
     this.dshFs = options.dshFs
     this.hubUrl = options.hubUrl ?? 'http://127.0.0.1:3080'
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
+    this.maxPendingConnections = Math.max(1, options.maxPendingConnections ?? DEFAULT_MAX_PENDING_CONNECTIONS)
+    this.maxPendingPerIp = Math.max(1, options.maxPendingPerIp ?? DEFAULT_MAX_PENDING_PER_IP)
+    this.maxUpgradesPerMinutePerIp = Math.max(
+      1,
+      options.maxUpgradesPerMinutePerIp ?? DEFAULT_MAX_UPGRADES_PER_MINUTE_PER_IP,
+    )
     this.heartbeat = {
       pingIntervalMs: options.heartbeat?.pingIntervalMs ?? UNIFIED_HEARTBEAT_CONFIG.pingIntervalMs,
       pingTimeoutMs: options.heartbeat?.pingTimeoutMs ?? UNIFIED_HEARTBEAT_CONFIG.pingTimeoutMs,
@@ -429,7 +513,10 @@ export class DaemonBroker implements DaemonRegistryService {
       wakeDriftGraceMs: options.heartbeat?.wakeDriftGraceMs ?? UNIFIED_HEARTBEAT_CONFIG.wakeDriftGraceMs,
       gracefulShutdownFenceMs: options.heartbeat?.gracefulShutdownFenceMs ?? UNIFIED_HEARTBEAT_CONFIG.gracefulShutdownFenceMs,
     }
-    this.wss = new WebSocketServer({ noServer: true })
+    this.wss = new WebSocketServer({
+      noServer: true,
+      maxPayload: FRAME_MUX_CONFIG.maxRelayMessageBytes,
+    })
 
     // Hydrate highestCarrierEpoch slots from persisted records so stale epochs are fenced after restart.
     for (const record of this.store.listMachineRecords()) {
@@ -496,14 +583,135 @@ export class DaemonBroker implements DaemonRegistryService {
   }
 
   /**
+   * Read the broker's current monotonic minimum authentication epoch floor.
+   * @returns Non-negative integer `minAuthEpoch`.
+   */
+  getMinAuthEpoch(): number {
+    return this.minAuthEpoch
+  }
+
+  /**
+   * Monotonically raise the broker's minimum authentication epoch floor and broadcast an
+   * {@link AuthEpochSyncFrame} to all active authenticated daemon carriers so stale
+   * `DirectAttachTicket`s are rejected immediately.
+   * @param epoch - New non-negative integer authentication epoch floor.
+   */
+  setMinAuthEpoch(epoch: number): void {
+    if (!Number.isSafeInteger(epoch) || epoch < 0) return
+    const next = Math.max(this.minAuthEpoch, epoch)
+    if (next === this.minAuthEpoch) return
+    this.minAuthEpoch = next
+    const updatedAtMs = this.now()
+    for (const conn of this.connections) {
+      if (conn.phase !== 'authenticated' || conn.session === undefined || conn.ws.readyState !== conn.ws.OPEN) {
+        continue
+      }
+      const syncFrame: AuthEpochSyncFrame = {
+        type: 'auth_epoch_sync',
+        minAuthEpoch: this.minAuthEpoch,
+        updatedAtMs,
+        carrierEpoch: conn.carrierEpoch,
+      }
+      try {
+        this.sendEncryptedFrame(conn, syncFrame)
+      } catch (_error) {
+        // Ignore send failure on closing carrier.
+      }
+    }
+  }
+
+  /**
+   * Authorize `machineId` to access `dshfs://run/<sessionId>/...` via reverse `dshfs.*` RPCs.
+   * Automatically recorded when Hub dispatches an RPC with a signed `policyEnvelope`.
+   * @param machineId - Paired daemon machine identifier.
+   * @param sessionId - Authorized session identifier.
+   */
+  bindMachineSession(machineId: MachineId, sessionId: string): void {
+    const normalized = sessionId.trim()
+    if (normalized.length === 0) return
+    let bound = this.machineSessions.get(machineId)
+    if (bound === undefined) {
+      bound = new Set<string>()
+      this.machineSessions.set(machineId, bound)
+    }
+    bound.add(normalized)
+  }
+
+  /**
+   * Remove a session authorization binding from `machineId`.
+   * @param machineId - Paired daemon machine identifier.
+   * @param sessionId - Session identifier to unbind.
+   */
+  unbindMachineSession(machineId: MachineId, sessionId: string): void {
+    const normalized = sessionId.trim()
+    const bound = this.machineSessions.get(machineId)
+    if (bound === undefined) return
+    bound.delete(normalized)
+    if (bound.size === 0) {
+      this.machineSessions.delete(machineId)
+    }
+  }
+
+  /**
    * Handle an incoming HTTP `Upgrade: websocket` request targeting `/api/daemon/ws`.
+   * Enforces per-IP upgrade rate limits and global/per-IP pending unauthenticated carrier caps
+   * before accepting the WebSocket upgrade.
    * @param req - Incoming Node HTTP upgrade request.
    * @param socket - Underlying network socket.
    * @param head - First packet of the upgraded stream.
    */
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    const rawRemote = req.socket.remoteAddress
+    const remoteIp = typeof rawRemote === 'string' && rawRemote.length > 0 ? rawRemote : 'unknown'
+    const nowMs = this.now()
+    const cutoff = nowMs - UPGRADE_RATE_WINDOW_MS
+
+    // Prune stale upgrade attempt windows periodically when tracking many distinct IPs.
+    if (this.upgradeAttemptsByIp.size >= MAX_TRACKED_UPGRADE_IPS) {
+      for (const [trackedIp, stamps] of this.upgradeAttemptsByIp) {
+        const fresh = stamps.filter(ts => ts > cutoff)
+        if (fresh.length === 0) {
+          this.upgradeAttemptsByIp.delete(trackedIp)
+        } else {
+          this.upgradeAttemptsByIp.set(trackedIp, fresh)
+        }
+      }
+      if (this.upgradeAttemptsByIp.size >= MAX_TRACKED_UPGRADE_IPS) {
+        const oldestKey = this.upgradeAttemptsByIp.keys().next().value
+        if (oldestKey !== undefined) this.upgradeAttemptsByIp.delete(oldestKey)
+      }
+    }
+
+    const recentForIp = (this.upgradeAttemptsByIp.get(remoteIp) ?? []).filter(ts => ts > cutoff)
+    if (recentForIp.length >= this.maxUpgradesPerMinutePerIp) {
+      this.upgradeAttemptsByIp.set(remoteIp, recentForIp)
+      rejectUpgradeHttp(socket, '429 Too Many Requests', 'Too many WebSocket upgrade attempts.\n')
+      return
+    }
+    recentForIp.push(nowMs)
+    this.upgradeAttemptsByIp.set(remoteIp, recentForIp)
+
+    let pendingTotal = 0
+    let pendingForIp = 0
+    for (const conn of this.connections) {
+      if (conn.phase === 'noise_handshake' || conn.phase === 'awaiting_auth') {
+        pendingTotal += 1
+        if (conn.remoteIp === remoteIp) {
+          pendingForIp += 1
+        }
+      }
+    }
+    if (pendingForIp >= this.maxPendingPerIp) {
+      rejectUpgradeHttp(socket, '429 Too Many Requests', 'Too many pending unauthenticated connections from this IP.\n')
+      return
+    }
+    if (pendingTotal >= this.maxPendingConnections) {
+      rejectUpgradeHttp(socket, '503 Service Unavailable', 'Broker pending connection capacity reached.\n')
+      return
+    }
+
     this.wss.handleUpgrade(req, socket, head, (ws) => {
-      this.attachWebSocket(ws)
+      this.attachWebSocket(ws, remoteIp)
     })
   }
 
@@ -531,7 +739,7 @@ export class DaemonBroker implements DaemonRegistryService {
 
       if (subpath === '/tokens') {
         if (method === 'GET') {
-          sendJson(res, 200, { tokens: this.store.listTokens() })
+          sendJson(res, 200, { tokens: this.store.listTokens().map(toPublicTokenRecord) })
           return true
         }
         if (method === 'POST') {
@@ -593,7 +801,7 @@ export class DaemonBroker implements DaemonRegistryService {
             tokenId: issued.tokenId,
             kind: issued.payload.kind,
             expiresAtMs: issued.payload.expiresAtMs,
-            record: issued.record,
+            record: toPublicTokenRecord(issued.record),
           })
           return true
         }
@@ -723,17 +931,7 @@ export class DaemonBroker implements DaemonRegistryService {
       return true
     } catch (error) {
       if (error instanceof DaemonRegistryError) {
-        const status = error.code === 'MACHINE_NOT_FOUND'
-          ? 404
-          : error.code === 'MACHINE_REVOKED'
-            ? 403
-            : error.code === 'SAS_PENDING' || error.code === 'CARRIER_FENCED'
-              ? 409
-              : error.code === 'MACHINE_OFFLINE'
-                ? 503
-                : error.code === 'RPC_TIMEOUT'
-                  ? 504
-                  : 400
+        const status = httpStatusForRegistryError(error.code)
         sendJson(res, status, { ok: false, code: error.code, error: error.message })
         return true
       }
@@ -798,6 +996,17 @@ export class DaemonBroker implements DaemonRegistryService {
    * @returns Signed {@link ExecutionPolicyEnvelope}.
    */
   async issuePolicyEnvelope(input: IssuePolicyEnvelopeInput): Promise<ExecutionPolicyEnvelope> {
+    const record = this.store.getMachineRecord(input.machineId)
+    if (record === undefined) {
+      throw new DaemonRegistryError('MACHINE_NOT_FOUND', `Machine "${input.machineId}" is not registered.`)
+    }
+    if (record.node.status === 'revoked' || record.revocationEpoch > 0) {
+      throw new DaemonRegistryError('MACHINE_REVOKED', `Machine "${input.machineId}" has been revoked.`)
+    }
+    if (input.grantTier !== 'read_only') {
+      this.assertPermissionAllowed(record, 'fs.write', `grantTier "${input.grantTier}"`)
+    }
+
     const identity = this.store.getIdentity()
     const issuedAtMs = this.now()
     const payload: ExecutionPolicyPayload = {
@@ -827,6 +1036,7 @@ export class DaemonBroker implements DaemonRegistryService {
 
   /**
    * Mint a short-lived Hub-signed {@link DirectAttachTicket} scoped strictly to one PTY or workspace root.
+   * Enforces `permissionCeiling`, `minAuthEpoch` floor, and a hard 5-minute TTL cap.
    * @param input - Machine ID, client session ID, Hub auth epoch, scope, and TTL.
    * @returns Signed {@link DirectAttachTicket}.
    */
@@ -838,12 +1048,27 @@ export class DaemonBroker implements DaemonRegistryService {
     if (record.node.status === 'revoked' || record.revocationEpoch > 0) {
       throw new DaemonRegistryError('MACHINE_REVOKED', `Machine "${input.machineId}" has been revoked.`)
     }
-    if (record.sasState === 'pending') {
+    if (record.sasState !== 'confirmed') {
       throw new DaemonRegistryError('SAS_PENDING', `Machine "${input.machineId}" requires SAS confirmation before direct attach.`)
+    }
+    if (input.scope.kind === 'pty') {
+      this.assertPermissionAllowed(record, 'pty.attach', 'DirectAttachTicket pty scope')
+    } else {
+      this.assertPermissionAllowed(record, 'fs.read', 'DirectAttachTicket workspace_files scope')
+      if (!input.scope.readOnly) {
+        this.assertPermissionAllowed(record, 'fs.write', 'DirectAttachTicket writable workspace_files scope')
+      }
+    }
+    if (!Number.isSafeInteger(input.authEpoch) || input.authEpoch < this.minAuthEpoch) {
+      throw new DaemonRegistryError(
+        'POLICY_DENIED',
+        `DirectAttachTicket authEpoch ${String(input.authEpoch)} is below Hub minAuthEpoch ${String(this.minAuthEpoch)}.`,
+      )
     }
 
     const identity = this.store.getIdentity()
     const issuedAtMs = this.now()
+    const clampedTtlMs = Math.min(MAX_DIRECT_ATTACH_TICKET_TTL_MS, Math.max(1_000, input.ttlMs))
     const payload: DirectAttachTicketPayload = {
       v: 1,
       ticketId: brandString<DirectAttachTicketId>(`dat_${randomBytes(12).toString('hex')}`),
@@ -854,14 +1079,14 @@ export class DaemonBroker implements DaemonRegistryService {
       scope: input.scope,
       allowedEndpoints: ['local_ipc', 'tailscale_direct', 'lan_direct'],
       issuedAtMs,
-      expiresAtMs: issuedAtMs + Math.max(1_000, input.ttlMs),
+      expiresAtMs: issuedAtMs + clampedTtlMs,
     }
     return Promise.resolve(signDirectAttachTicket(payload, identity.ed25519.privateKeyPem))
   }
 
   /**
    * Invoke an arbitrary Execution World RPC method over a machine's active Noise_NK carrier.
-   * Enforces revocation, SAS confirmation, and online status checks, and automatically signs
+   * Enforces revocation, SAS confirmation, permission ceiling, and online status checks, and automatically signs
    * an {@link ExecutionPolicyEnvelope} when policy constraints are supplied.
    * @param machineId - Target paired machine identifier.
    * @param method - Execution World RPC method name (e.g. `fs.read`, `subprocess.exec`, `git.probeFact`).
@@ -869,7 +1094,7 @@ export class DaemonBroker implements DaemonRegistryService {
    * @param opts - Optional pre-signed or declarative policy, step lease, stream callback, timeout, and abort signal.
    * @returns Decoded `RpcResFrame.result` payload.
    * @throws {@link DaemonRegistryError} with `MACHINE_NOT_FOUND`, `MACHINE_REVOKED`, `SAS_PENDING`,
-   *   `MACHINE_OFFLINE`, `CARRIER_FENCED`, `RPC_TIMEOUT`, or `RPC_REMOTE_ERROR`.
+   *   `POLICY_DENIED`, `MACHINE_OFFLINE`, `CARRIER_FENCED`, `RPC_TIMEOUT`, or `RPC_REMOTE_ERROR`.
    */
   async invoke(
     machineId: MachineId,
@@ -877,7 +1102,8 @@ export class DaemonBroker implements DaemonRegistryService {
     params: Readonly<Record<string, unknown>>,
     opts: InvokeRpcOptions = {},
   ): Promise<unknown> {
-    const carrier = this.requireCallableCarrier(machineId)
+    const { carrier, record } = this.requireCallableCarrier(machineId)
+    this.assertRpcPermissionAllowed(record, method)
     let policyEnvelope = opts.policyEnvelope
     if (policyEnvelope === undefined && opts.policy !== undefined) {
       const p = opts.policy
@@ -897,6 +1123,9 @@ export class DaemonBroker implements DaemonRegistryService {
         },
         ttlMs: p.ttlMs ?? 60_000,
       })
+    }
+    if (policyEnvelope !== undefined) {
+      this.bindMachineSession(machineId, policyEnvelope.payload.sessionId)
     }
 
     const requestId = `rpc_${randomUUID()}`
@@ -935,7 +1164,9 @@ export class DaemonBroker implements DaemonRegistryService {
     request: ExecutionWorldRpcRequest,
     signal?: AbortSignal,
   ): Promise<ExecutionWorldRpcResponse> {
-    const carrier = this.requireCallableCarrier(machineId)
+    const { carrier, record } = this.requireCallableCarrier(machineId)
+    this.assertRpcPermissionAllowed(record, request.method)
+    this.bindMachineSession(machineId, request.policyEnvelope.payload.sessionId)
     const frame: RpcReqFrame = {
       type: 'rpc_req',
       id: request.requestId,
@@ -981,7 +1212,9 @@ export class DaemonBroker implements DaemonRegistryService {
     onEvent: (event: ExecutionWorldRpcStreamEvent) => void,
     signal?: AbortSignal,
   ): Promise<ExecutionWorldRpcResponse> {
-    const carrier = this.requireCallableCarrier(machineId)
+    const { carrier, record } = this.requireCallableCarrier(machineId)
+    this.assertRpcPermissionAllowed(record, request.method)
+    this.bindMachineSession(machineId, request.policyEnvelope.payload.sessionId)
     const frame: RpcReqFrame = {
       type: 'rpc_req',
       id: request.requestId,
@@ -1039,6 +1272,7 @@ export class DaemonBroker implements DaemonRegistryService {
    * @param destroyEpoch - Optional ephemeral destroy fence epoch to tombstone.
    */
   async revokeMachine(machineId: MachineId, reason?: string, destroyEpoch?: number): Promise<void> {
+    this.machineSessions.delete(machineId)
     const updated = this.store.revokeMachine(machineId, reason, destroyEpoch)
     const slot = this.slots.get(machineId)
     if (slot !== undefined) {
@@ -1124,6 +1358,8 @@ export class DaemonBroker implements DaemonRegistryService {
       slot.stagedCandidate = undefined
       slot.candidateEpoch = 0
     }
+    this.machineSessions.clear()
+    this.upgradeAttemptsByIp.clear()
     await new Promise<void>((resolve) => {
       this.wss.close(() => { resolve() })
     })
@@ -1151,7 +1387,30 @@ export class DaemonBroker implements DaemonRegistryService {
     return slot
   }
 
-  private requireCallableCarrier(machineId: MachineId): CarrierConnection {
+  private assertPermissionAllowed(
+    record: StoredMachineRecord,
+    permission: DaemonPermission,
+    contextDesc: string,
+  ): void {
+    if (!record.permissionCeiling.includes(permission)) {
+      throw new DaemonRegistryError(
+        'POLICY_DENIED',
+        `Machine "${record.node.machineId}" permissionCeiling denies "${permission}" for ${contextDesc}.`,
+      )
+    }
+  }
+
+  private assertRpcPermissionAllowed(record: StoredMachineRecord, method: string): void {
+    const required = requiredPermissionForRpcMethod(method)
+    if (required !== undefined) {
+      this.assertPermissionAllowed(record, required, `RPC "${method}"`)
+    }
+  }
+
+  private requireCallableCarrier(machineId: MachineId): {
+    readonly carrier: CarrierConnection
+    readonly record: StoredMachineRecord
+  } {
     const record = this.store.getMachineRecord(machineId)
     if (record === undefined) {
       throw new DaemonRegistryError('MACHINE_NOT_FOUND', `Machine "${machineId}" is not registered.`)
@@ -1159,7 +1418,7 @@ export class DaemonBroker implements DaemonRegistryService {
     if (record.node.status === 'revoked' || record.revocationEpoch > 0) {
       throw new DaemonRegistryError('MACHINE_REVOKED', `Machine "${machineId}" has been revoked.`)
     }
-    if (record.sasState === 'pending') {
+    if (record.sasState !== 'confirmed') {
       throw new DaemonRegistryError('SAS_PENDING', `Machine "${machineId}" is awaiting SAS confirmation.`)
     }
     const slot = this.slots.get(machineId)
@@ -1167,7 +1426,7 @@ export class DaemonBroker implements DaemonRegistryService {
     if (active === undefined || active.phase !== 'authenticated' || active.ws.readyState !== active.ws.OPEN) {
       throw new DaemonRegistryError('MACHINE_OFFLINE', `Machine "${machineId}" is currently offline.`)
     }
-    return active
+    return { carrier: active, record }
   }
 
   private sendEncryptedFrame(conn: CarrierConnection, frame: WireFrame): void {
@@ -1239,9 +1498,10 @@ export class DaemonBroker implements DaemonRegistryService {
     })
   }
 
-  private attachWebSocket(ws: WebSocket): void {
+  private attachWebSocket(ws: WebSocket, remoteIp: string): void {
     const conn: CarrierConnection = {
       ws,
+      remoteIp,
       phase: 'noise_handshake',
       session: undefined,
       handshakeHashHex: undefined,
@@ -1281,6 +1541,15 @@ export class DaemonBroker implements DaemonRegistryService {
 
   private async onCarrierMessage(conn: CarrierConnection, bytes: Uint8Array): Promise<void> {
     if (conn.phase === 'closed') return
+
+    // Enforce strict pre-auth frame size cap BEFORE invoking Noise_NK or AEAD decryption.
+    if (
+      (conn.phase === 'noise_handshake' || conn.phase === 'awaiting_auth')
+      && bytes.byteLength > MAX_PRE_AUTH_FRAME_BYTES
+    ) {
+      this.closeCarrier(conn, 1009, 'Pre-auth frame exceeds maximum allowed size')
+      return
+    }
 
     if (conn.phase === 'noise_handshake') {
       try {
@@ -1338,13 +1607,7 @@ export class DaemonBroker implements DaemonRegistryService {
   ): void {
     try {
       const identity = this.store.getIdentity()
-      const handshakeHashHex = conn.handshakeHashHex ?? brandString<Sha256Hex>('0'.repeat(64))
-      const hubProofSig = signAuthAckProof(identity.ed25519.privateKeyPem, {
-        handshakeHashHex,
-        machineId,
-        hubId: identity.hubId,
-        carrierEpoch,
-      })
+      // Never sign hubProofSig on failed auth_ack so unvalidated attacker inputs are never signed by Hub Ed25519.
       const ack: AuthAckFrame = {
         type: 'auth_ack',
         ok: false,
@@ -1355,7 +1618,6 @@ export class DaemonBroker implements DaemonRegistryService {
         activeCarrierId,
         errorCode,
         errorMessage,
-        hubProofSig,
       }
       this.sendEncryptedFrame(conn, ack)
     } catch (_error) {
@@ -1457,13 +1719,17 @@ export class DaemonBroker implements DaemonRegistryService {
       daemonPubHex: frame.daemonEd25519PubHex,
       claimMac: frame.claimMac,
       claimNonce: frame.claimNonce,
+      handshakeHashHex,
       ...(frame.credentialSecret !== undefined ? { credentialSecret: frame.credentialSecret } : {}),
       ...(frame.destroyEpoch !== undefined ? { destroyEpoch: frame.destroyEpoch } : {}),
     })
     if (!claim.ok) {
-      const closeCode = claim.errorCode === 'DESTROY_EPOCH_STALE'
-        ? DAEMON_WS_CLOSE_CODES.DESTROY_EPOCH_STALE
-        : DAEMON_WS_CLOSE_CODES.KEY_PIN_MISMATCH
+      let closeCode: number = DAEMON_WS_CLOSE_CODES.KEY_PIN_MISMATCH
+      if (claim.errorCode === 'DESTROY_EPOCH_STALE') {
+        closeCode = DAEMON_WS_CLOSE_CODES.DESTROY_EPOCH_STALE
+      } else if (claim.errorCode === 'MACHINE_REVOKED') {
+        closeCode = DAEMON_WS_CLOSE_CODES.REVOKED
+      }
       this.sendAuthAckAndClose(conn, machineId, carrierEpoch, frame.carrierId, claim.errorCode, claim.message, closeCode)
       return
     }
@@ -1493,7 +1759,16 @@ export class DaemonBroker implements DaemonRegistryService {
 
     const nowMs = this.now()
     const noiseStaticPubHex = frame.daemonNoiseStaticPubHex ?? frame.daemonEd25519PubHex
-    const tags = [...new Set([...claim.record.defaultTags, ...(frame.profile.tags ?? [])])]
+    let requestedTags: readonly string[] = frame.profile.tags ?? []
+    if (claim.record.kind === 'headless_ci') {
+      // Enforce allowedTags + defaultTags on headless_ci enrollments to prevent arbitrary tag spoofing.
+      const allowedTagSet = new Set<string>([
+        ...claim.record.defaultTags,
+        ...(claim.record.allowedTags ?? []),
+      ])
+      requestedTags = requestedTags.filter(tag => allowedTagSet.has(tag))
+    }
+    const tags = [...new Set([...claim.record.defaultTags, ...requestedTags])]
     const node: MachineNode = {
       machineId,
       label: frame.profile.label ?? claim.record.suggestedName ?? frame.profile.hostname,
@@ -1525,6 +1800,9 @@ export class DaemonBroker implements DaemonRegistryService {
       revocationEpoch: 0,
       highestCarrierEpoch: carrierEpoch,
       permissionCeiling: [...claim.record.permissionCeiling],
+      ...(claim.record.kind === 'headless_ci' && claim.record.keyId !== undefined
+        ? { issuedByKeyId: claim.record.keyId }
+        : {}),
     }
     this.store.saveMachine(stored)
 
@@ -1555,6 +1833,7 @@ export class DaemonBroker implements DaemonRegistryService {
       hubId: identity.hubId,
       hubEd25519PubHex: identity.ed25519.publicKeyHex,
       carrierEpoch,
+      minAuthEpoch: this.minAuthEpoch,
       sasShortCode: sas.shortCode,
       sasSha256: sas.fullSha256,
       activeCarrierId: frame.carrierId,
@@ -1579,11 +1858,12 @@ export class DaemonBroker implements DaemonRegistryService {
       frame.destroyEpoch,
     )
     if (!verified.ok) {
-      const closeCode = verified.errorCode === 'MACHINE_REVOKED'
-        ? DAEMON_WS_CLOSE_CODES.REVOKED
-        : verified.errorCode === 'DESTROY_EPOCH_STALE'
-          ? DAEMON_WS_CLOSE_CODES.DESTROY_EPOCH_STALE
-          : DAEMON_WS_CLOSE_CODES.KEY_PIN_MISMATCH
+      let closeCode: number = DAEMON_WS_CLOSE_CODES.KEY_PIN_MISMATCH
+      if (verified.errorCode === 'MACHINE_REVOKED') {
+        closeCode = DAEMON_WS_CLOSE_CODES.REVOKED
+      } else if (verified.errorCode === 'DESTROY_EPOCH_STALE') {
+        closeCode = DAEMON_WS_CLOSE_CODES.DESTROY_EPOCH_STALE
+      }
       this.sendAuthAckAndClose(conn, machineId, carrierEpoch, frame.carrierId, verified.errorCode, verified.message, closeCode)
       return
     }
@@ -1630,6 +1910,7 @@ export class DaemonBroker implements DaemonRegistryService {
         hubId: identity.hubId,
         hubEd25519PubHex: identity.ed25519.publicKeyHex,
         carrierEpoch,
+        minAuthEpoch: this.minAuthEpoch,
         activeCarrierId: slot.active?.carrierId ?? frame.carrierId,
         hubProofSig,
       }
@@ -1658,6 +1939,7 @@ export class DaemonBroker implements DaemonRegistryService {
       hubId: identity.hubId,
       hubEd25519PubHex: identity.ed25519.publicKeyHex,
       carrierEpoch,
+      minAuthEpoch: this.minAuthEpoch,
       activeCarrierId: frame.carrierId,
       hubProofSig,
     }
@@ -1745,19 +2027,54 @@ export class DaemonBroker implements DaemonRegistryService {
         }
         return
       }
-      case 'rpc_req':
+      case 'rpc_req': {
+        const record = this.store.getMachineRecord(machineId)
+        if (record === undefined || record.node.status === 'revoked' || record.revocationEpoch > 0) {
+          this.sendReverseRpcError(conn, frame.id, 'MACHINE_REVOKED', `Machine "${machineId}" is revoked.`)
+          return
+        }
+        if (record.sasState !== 'confirmed') {
+          this.sendReverseRpcError(
+            conn,
+            frame.id,
+            'SAS_PENDING',
+            `Machine "${machineId}" must complete SAS confirmation before invoking Hub RPCs.`,
+          )
+          return
+        }
         await this.handleInboundReverseRpc(conn, machineId, frame)
         return
-      case 'pty_frame':
+      }
+      case 'pty_frame': {
+        const record = this.store.getMachineRecord(machineId)
+        if (
+          record === undefined
+          || record.node.status === 'revoked'
+          || record.revocationEpoch > 0
+          || record.sasState !== 'confirmed'
+        ) {
+          return
+        }
         for (const listener of [...this.ptyListeners]) {
           listener(machineId, frame)
         }
         return
-      case 'wal_append':
+      }
+      case 'wal_append': {
+        const record = this.store.getMachineRecord(machineId)
+        if (
+          record === undefined
+          || record.node.status === 'revoked'
+          || record.revocationEpoch > 0
+          || record.sasState !== 'confirmed'
+        ) {
+          return
+        }
         for (const listener of [...this.walListeners]) {
           listener(machineId, frame)
         }
         return
+      }
       default:
         return
     }
@@ -1895,7 +2212,20 @@ export class DaemonBroker implements DaemonRegistryService {
         this.sendReverseRpcError(conn, frame.id, 'POLICY_DENIED', `Invalid remote DSH-FS request payload for "${frame.method}".`)
         return
       }
-      const sessionId = typeof frame.params['sessionId'] === 'string' ? frame.params['sessionId'] : ''
+      const sessionId = typeof frame.params['sessionId'] === 'string' ? frame.params['sessionId'].trim() : ''
+      const parsedUri = parseDshFsUri(parsed.uri)
+      if (parsedUri.ok && parsedUri.area === 'run') {
+        const isBoundSession = sessionId.length > 0 && (this.machineSessions.get(machineId)?.has(sessionId) ?? false)
+        if (!isBoundSession) {
+          this.sendReverseRpcError(
+            conn,
+            frame.id,
+            'POLICY_DENIED',
+            `Session "${sessionId}" is not bound to machine "${machineId}" for "${parsedUri.normalizedUri}".`,
+          )
+          return
+        }
+      }
       const dshFsRes = await this.dshFs.handleRemoteRequest(machineId, sessionId, parsed)
       const resFrame: RpcResFrame = dshFsRes.ok
         ? { type: 'rpc_res', id: frame.id, ok: true, result: dshFsRes }
@@ -2068,6 +2398,12 @@ export class DaemonBroker implements DaemonRegistryService {
  */
 export async function startStandaloneBroker(options: StandaloneBrokerOptions = {}): Promise<StandaloneBrokerHandle> {
   const host = options.host ?? '127.0.0.1'
+  if (isWildcardBindHost(host) && options.allowWildcardBind !== true) {
+    throw new DaemonRegistryError(
+      'POLICY_DENIED',
+      `Refusing to bind standalone broker on wildcard host "${host}" without allowWildcardBind: true.`,
+    )
+  }
   const port = options.port ?? 0
   const broker = new DaemonBroker(options)
 

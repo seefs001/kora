@@ -129,6 +129,12 @@ export type MessageImageLoader = ((attachment: ImageAttachmentRef) => Promise<st
   peek?: (attachment: ImageAttachmentRef) => string | undefined
 }
 
+/** Props owned by the Hero options row and passed to `conversation.hero.options`. */
+export interface HeroOptionsOwnerProps {
+  /** True when the composer control row or narrow viewport is in compact mode. */
+  readonly compact?: boolean
+}
+
 /** Message image group handed to the optional attachment presentation plugin. */
 export interface MessageImagesOwnerProps {
   /** Durable references or submission-echo previews in source order. */
@@ -281,6 +287,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
     }
     /** Rows of the View tab row's More menu; the header shows More only while this list has registrations. */
     'conversation.session.header.views.actions': { kind: 'list'; scope: 'root'; owner: ConversationViewActionsOwnerProps }
+    /** Compact mobile trailing context controls on the View tab row (e.g. desk switcher or back-to-desk pill on <640px). */
+    'conversation.session.header.views.trailing': { kind: 'list'; scope: 'session'; owner: ConversationHeaderActionOwnerProps }
     /**
      * Registered Conversation target Views, rendered one at a time. The active tab bar extends 1px into the
      * View's top edge at z-index 1; a View with positioned z-indexed content at that edge, such as a sticky
@@ -333,8 +341,10 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      * }
      */
     'conversation.hero.workspace.mark': { kind: 'list'; scope: 'session'; inline: true }
+    /** Compact controls adjacent to the New Session workspace chip (e.g. additional workspace directories). */
+    'conversation.hero.workspace.trailing': { kind: 'list'; scope: 'session'; owner: ComposerLayoutProps }
     /** Compact options right-aligned in the New Session row after the workspace and preset controls; rendered only with a Session. */
-    'conversation.hero.options': { kind: 'list'; scope: 'session' }
+    'conversation.hero.options': { kind: 'list'; scope: 'session'; owner: HeroOptionsOwnerProps }
     /**
      * Full-width entries above the composer card; fixed overlays must portal to the document body
      * because the docked composer contains them.
@@ -438,6 +448,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
         'conversation.hero.headline': { kind: 'hoc'; scope: 'root'; inline: true }
         'conversation.hero.workspace': { kind: 'single'; scope: 'root' }
         'conversation.hero.workspace.mark': { kind: 'list'; scope: 'session'; inline: true }
+        'conversation.hero.workspace.trailing': { kind: 'list'; scope: 'session' }
         'conversation.hero.agentPreset': { kind: 'single'; scope: 'session-maybe' }
         'conversation.hero.options': { kind: 'list'; scope: 'session' }
       }
@@ -862,6 +873,7 @@ export type ConversationSessionHeaderSlotProps =
     | 'conversation.session.header.utilities'
     | 'conversation.session.header.corner'
     | 'conversation.session.header.views.actions'
+    | 'conversation.session.header.views.trailing'
   >
   & PropsStore<ConversationStore>
   & InjectFace<ConversationSessionHeaderInjected>

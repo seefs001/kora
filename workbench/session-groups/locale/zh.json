@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "会话分组",
+    "description": "自定义会话分组与组内置顶，由 Host 在浏览器与 Agent 之间实时同步。"
+  }
+}

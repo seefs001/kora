@@ -11,8 +11,8 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { chmod, lstat, mkdir, rm } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -37,7 +37,7 @@ export interface LocalProcessSandboxAdapterOptions {
   readonly dshdBinPath?: string
   /** Node executable path (default `process.execPath`). */
   readonly nodeExecutable?: string
-  /** Base directory for isolated ephemeral sandbox temp workspaces (default `os.tmpdir()/dsh-sandboxes`). */
+  /** Base directory for isolated ephemeral sandbox workspaces (default `$DSH_HOME/ephemeral-sandboxes` or `~/.dsh/ephemeral-sandboxes`). */
   readonly baseTempDir?: string
   /** Whether to pass `--allow-loopback` to `dshd run` for local Hub testing (default `true`). */
   readonly allowLoopback?: boolean
@@ -140,6 +140,28 @@ async function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise
   })
 }
 
+function resolveDefaultSandboxBaseDir(): string {
+  const envHome = process.env['DSH_HOME']?.trim()
+  if (envHome !== undefined && envHome.length > 0) {
+    return join(resolve(envHome), 'ephemeral-sandboxes')
+  }
+  return join(homedir(), '.dsh', 'ephemeral-sandboxes')
+}
+
+async function ensurePrivateSandboxDir(dirPath: string): Promise<void> {
+  await mkdir(dirPath, { recursive: true, mode: 0o700 })
+  const info = await lstat(dirPath)
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new SandboxProviderError(
+      SANDBOX_PROVIDER_ERROR_CODES.PROVIDER_OPERATION_FAILED,
+      `Refusing to use symlink or non-directory sandbox path "${dirPath}".`,
+    )
+  }
+  if (process.platform !== 'win32') {
+    await chmod(dirPath, 0o700)
+  }
+}
+
 async function initEmptyGitRepo(workspaceDir: string): Promise<void> {
   await execFileAsync('git', ['init', '-q'], { cwd: workspaceDir, timeout: 10_000 })
   await execFileAsync('git', ['config', 'user.email', 'sandbox@dsh.local'], { cwd: workspaceDir, timeout: 5_000 })
@@ -172,7 +194,7 @@ export class LocalProcessSandboxAdapter implements SandboxProviderAdapter {
   constructor(options: LocalProcessSandboxAdapterOptions = {}) {
     this.#dshdBinPath = options.dshdBinPath ?? resolveDefaultDshdBinPath()
     this.#nodeExecutable = options.nodeExecutable ?? process.execPath
-    this.#baseTempDir = options.baseTempDir ?? join(tmpdir(), 'dsh-ephemeral-sandboxes')
+    this.#baseTempDir = options.baseTempDir ?? resolveDefaultSandboxBaseDir()
     this.#allowLoopback = options.allowLoopback ?? true
     this.#initGitRepo = options.initGitRepo ?? false
     this.#cleanupOnDestroy = options.cleanupOnDestroy ?? true
@@ -226,9 +248,11 @@ export class LocalProcessSandboxAdapter implements SandboxProviderAdapter {
     const workspaceDir = join(rootDir, 'workspace')
     const childTmpDir = join(profileDir, 'tmp')
 
-    await mkdir(profileDir, { recursive: true, mode: 0o700 })
-    await mkdir(childTmpDir, { recursive: true, mode: 0o700 })
-    await mkdir(workspaceDir, { recursive: true, mode: 0o755 })
+    await ensurePrivateSandboxDir(this.#baseTempDir)
+    await ensurePrivateSandboxDir(rootDir)
+    await ensurePrivateSandboxDir(profileDir)
+    await ensurePrivateSandboxDir(childTmpDir)
+    await ensurePrivateSandboxDir(workspaceDir)
 
     if (this.#initGitRepo) {
       await initEmptyGitRepo(workspaceDir)

@@ -16,13 +16,18 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import {
+  DAEMON_PROTECTED_SUBPATHS,
   sha256Hex,
   type FsVersion,
   type Sha256Hex,
 } from '@deepseek-ai/dsh-daemon-protocol'
-import { assertPathAccess } from '../policy.ts'
+import {
+  assertPathAccess,
+  PolicyViolationError,
+  resolvePathWithAncestorRealpath,
+} from '../policy.ts'
 import { ExecutionWorldError, type ExecutionCallContext } from './errors.ts'
 
 /**
@@ -392,6 +397,59 @@ export async function handleFsReaddir(
  * @param ctx - Active execution call context.
  * @returns Confirmation object with removed canonical path.
  */
+function isSameOrDescendantPath(candidatePath: string, ancestorPath: string): boolean {
+  const normCandidate = candidatePath.replaceAll('\\', '/').replace(/\/+$/u, '') || '/'
+  const normAncestor = ancestorPath.replaceAll('\\', '/').replace(/\/+$/u, '') || '/'
+  if (normAncestor === '/') return true
+  return normCandidate === normAncestor || normCandidate.startsWith(`${normAncestor}/`)
+}
+
+async function assertNoProtectedDescendant(
+  targetRealPath: string,
+  ctx: ExecutionCallContext,
+  operation: string,
+): Promise<void> {
+  const absProfile = resolve(ctx.profileDir)
+  const realProfile = await resolvePathWithAncestorRealpath(absProfile)
+  if (
+    isSameOrDescendantPath(absProfile, targetRealPath)
+    || isSameOrDescendantPath(realProfile, targetRealPath)
+  ) {
+    throw new PolicyViolationError(
+      'POLICY_DENIED',
+      `${operation} rejected because target contains protected daemon profile directory.`,
+    )
+  }
+  for (const sub of DAEMON_PROTECTED_SUBPATHS) {
+    const absSub = join(absProfile, sub)
+    const realSub = join(realProfile, sub)
+    if (
+      isSameOrDescendantPath(absSub, targetRealPath)
+      || isSameOrDescendantPath(realSub, targetRealPath)
+    ) {
+      throw new PolicyViolationError(
+        'POLICY_DENIED',
+        `${operation} rejected because target contains protected daemon state (${sub}).`,
+      )
+    }
+  }
+  if (ctx.policy?.readOnlyPaths !== undefined) {
+    for (const rawRo of ctx.policy.readOnlyPaths) {
+      const absRo = rawRo.startsWith('/') ? resolve(rawRo) : resolve(ctx.policy.workspaceRoot, rawRo)
+      const realRo = await resolvePathWithAncestorRealpath(absRo)
+      if (
+        isSameOrDescendantPath(absRo, targetRealPath)
+        || isSameOrDescendantPath(realRo, targetRealPath)
+      ) {
+        throw new PolicyViolationError(
+          'POLICY_DENIED',
+          `${operation} rejected because target contains read-only policy path ("${rawRo}").`,
+        )
+      }
+    }
+  }
+}
+
 export async function handleFsRm(
   params: {
     readonly path: string
@@ -406,6 +464,9 @@ export async function handleFsRm(
     profileDir: ctx.profileDir,
     fallbackRoot: ctx.fallbackRoot,
   })
+  if (params.recursive === true) {
+    await assertNoProtectedDescendant(access.realPath, ctx, 'fs.rm')
+  }
   if (params.expectedVersion !== undefined) {
     let actual: DaemonFsVersion | null = null
     try {
@@ -448,6 +509,8 @@ export async function handleFsRename(
       fallbackRoot: ctx.fallbackRoot,
     }),
   ])
+  await assertNoProtectedDescendant(fromAccess.realPath, ctx, 'fs.rename')
+  await assertNoProtectedDescendant(toAccess.realPath, ctx, 'fs.rename')
   await rename(fromAccess.realPath, toAccess.realPath)
   return { from: fromAccess.realPath, to: toAccess.realPath, renamed: true }
 }

@@ -22,7 +22,11 @@ export {
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
-    /** Emitted after every accepted preference mutation advancing the Hub monotonic `serverRev`. */
+    /**
+     * Emitted after every accepted preference mutation advancing the Hub monotonic `serverRev`.
+     * @mode emit
+     * @param event - Preference mutation payload carrying updated key and `serverRev`.
+     */
     'client-preferences/changed'(event: ClientPreferencesChangedEvent): void
   }
 }

@@ -69,6 +69,8 @@ export const HUB_CONTROL_PLANE_FS_ALLOWLIST: Readonly<Record<string, string>> = 
   'packages/host/sandbox-provider/src/manager.ts': 'Hub patch archive & sandbox provider persistence',
   // Local-process dev/E2E sandbox adapter spawning local dshd processes.
   'packages/host/sandbox-provider/src/adapters/local-process.ts': 'Local-process dev/E2E sandbox adapter',
+  // Hub-local dshfs:// and ~/ path containment realpath check in workspace-files scope authorization.
+  'packages/api/workspace-files/src/scope-auth.ts': 'Hub-local dshfs:// & home path containment check',
 }
 
 /**

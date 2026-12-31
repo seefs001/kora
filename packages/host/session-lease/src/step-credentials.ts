@@ -117,6 +117,36 @@ export interface StepCredentialLeaseManagerOptions {
   readonly revokeTimeoutMs?: number
 }
 
+const FORBIDDEN_STEP_CREDENTIAL_ENV_VARS: ReadonlySet<string> = new Set([
+  'NMEM_AGENT_ID',
+  'DSH_JOIN_TOKEN',
+  'ELECTRON_RUN_AS_NODE',
+  'PATH',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'DYLD_FRAMEWORK_PATH',
+  'NODE_OPTIONS',
+  'BASH_ENV',
+  'ENV',
+  'GIT_SSH_COMMAND',
+  'GIT_EXEC_PATH',
+  'IFS',
+  'PYTHONPATH',
+  'RUBYOPT',
+  'PERL5OPT',
+])
+
+function isForbiddenStepCredentialEnvVar(envVarName: string): boolean {
+  const normalized = envVarName.trim().toUpperCase()
+  if (FORBIDDEN_STEP_CREDENTIAL_ENV_VARS.has(normalized)) return true
+  for (const key of DEFAULT_SCRUBBED_MEMORY_ENV_KEYS) {
+    if (key.toUpperCase() === normalized) return true
+  }
+  return false
+}
+
 interface ActiveStepCredentialRecord {
   readonly sessionId: string
   readonly leaseEpoch: LeaseEpoch
@@ -185,7 +215,20 @@ export function scrubAndInjectMemoryEnv(
   }
 
   if (stepCredential !== undefined) {
-    sanitized[stepCredential.lease.envVarName] = stepCredential.secretValue
+    const targetVar = stepCredential.lease.envVarName
+    if (
+      targetVar.trim().length === 0
+      || targetVar.includes('=')
+      || targetVar.includes('\0')
+      || isForbiddenStepCredentialEnvVar(targetVar)
+      || scrubSet.has(targetVar)
+    ) {
+      throw new SessionLeaseError(
+        'STEP_CREDENTIAL_INVALID',
+        `Forbidden step credential envVarName: ${targetVar}`,
+      )
+    }
+    sanitized[targetVar] = stepCredential.secretValue
   }
 
   return sanitized
@@ -223,8 +266,13 @@ export class StepCredentialLeaseManager {
     if (input.stepId.trim().length === 0) {
       throw new SessionLeaseError('STEP_CREDENTIAL_INVALID', 'stepId must be non-empty.')
     }
-    if (input.envVarName.trim().length === 0 || input.envVarName.includes('=')) {
-      throw new SessionLeaseError('STEP_CREDENTIAL_INVALID', `Invalid envVarName: ${input.envVarName}`)
+    if (
+      input.envVarName.trim().length === 0
+      || input.envVarName.includes('=')
+      || input.envVarName.includes('\0')
+      || isForbiddenStepCredentialEnvVar(input.envVarName)
+    ) {
+      throw new SessionLeaseError('STEP_CREDENTIAL_INVALID', `Invalid or forbidden envVarName: ${input.envVarName}`)
     }
     if (input.provider.trim().length === 0) {
       throw new SessionLeaseError('STEP_CREDENTIAL_INVALID', 'provider must be non-empty.')

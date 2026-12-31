@@ -27,6 +27,13 @@ import { registerPiAiFlows } from './login.ts'
 import { providerDefaultsOf } from './provider-data.ts'
 import { PiAiProviderRegistry, routesInEffect } from './registry.ts'
 import type { PiAiRowRoutes } from './registry.ts'
+import {
+  applyServiceTierPayload,
+  attachServiceTierRoutes,
+  normalizeServiceTiers,
+  RESPONSES_API,
+  type PiAiServiceTier,
+} from './service-tier.ts'
 import type { PiAiRequestHeaderContext } from './types.ts'
 
 export { PiAiAdapter } from './adapter.ts'
@@ -213,12 +220,30 @@ export function apply(ctx: Context, config: Config): void {
   // One store and one ambient context for the whole plugin instance: both read
   // through `ctx` per call, so they stay correct across the collection rebuilds
   // a configuration change causes, and a sign-in survives one.
+  let localServiceTiers: Record<string, PiAiServiceTier> | undefined
+  const activeServiceTiers = (): Record<string, PiAiServiceTier> =>
+    localServiceTiers ?? normalizeServiceTiers(config.serviceTiers?.get())
+  const responsesProviderIds = (): readonly string[] => {
+    const out: string[] = []
+    for (const [providerId, prof] of profiles().entries()) {
+      if (prof.api === RESPONSES_API) {
+        out.push(providerId)
+        continue
+      }
+      const catalog = catalogProvider(providerId)
+      if (catalog?.getModels().some(m => m.api === RESPONSES_API)) {
+        out.push(providerId)
+      }
+    }
+    return out
+  }
   const auth = { credentials: credentialStoreFrom(ctx), authContext: authContextFrom(ctx) }
   const adapter = new PiAiAdapter({
     profiles,
     resolveApiKey,
     auth,
     prepareHeaders: (request, headers) => ctx.waterfall('llm-pi-ai/request-headers', request, headers, () => headers),
+    onPayload: (payload, model, provider) => applyServiceTierPayload(payload, model, provider, activeServiceTiers()),
     resolveAttachments: () => ctx.get('attachments'),
     resolveImageAccess: (attachments, ref) => resolveImageAttachmentAccess(
       attachments,
@@ -318,11 +343,18 @@ export function apply(ctx: Context, config: Config): void {
   ensureRegistrationFacts()
 
   ctx.on('loader/volatile-update', () => {
+    localServiceTiers = undefined
     try { ensureRegistrationFacts(); ensureDirectory() }
     catch (error) {
       ctx.logger.error('llm-pi-ai: configuration conflicts with an existing provider route')
       ctx.logger.error(error)
     }
+  })
+
+  attachServiceTierRoutes(ctx, {
+    getTiers: activeServiceTiers,
+    setLocalTiers: (next) => { localServiceTiers = next },
+    getResponsesProviders: responsesProviderIds,
   })
 
   // Provides `ctx.piAiProviders` for as long as this row runs.

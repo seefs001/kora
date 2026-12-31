@@ -50,6 +50,8 @@ export interface PolicyGuardContext {
   readonly enforcePolicyEnvelope?: boolean
   /** Optional fallback workspace root when running without an envelope in local dev/tests. */
   readonly defaultWorkspaceRoot?: string
+  /** Optional expected Cloud Hub identifier bound into verified envelopes. */
+  readonly hubId?: string
   /** Optional expected machine ID bound into verified envelopes. */
   readonly machineId?: string
 }
@@ -92,6 +94,41 @@ const ALWAYS_SCRUBBED_ENV_KEYS = new Set<string>([
   'ELECTRON_RUN_AS_NODE',
 ])
 
+const BLOCKED_EXTRA_ENV_KEYS_LOWER = new Set<string>([
+  'ld_preload',
+  'ld_library_path',
+  'ld_audit',
+  'dyld_insert_libraries',
+  'dyld_library_path',
+  'dyld_framework_path',
+  'dyld_fallback_library_path',
+  'node_options',
+  'bash_env',
+  'env',
+  'git_ssh_command',
+  'git_exec_path',
+  'git_config_parameters',
+  'git_config_count',
+  'ifs',
+  'pythonpath',
+  'pythonstartup',
+  'rubyopt',
+  'perl5opt',
+  'electron_run_as_node',
+  'dsh_join_token',
+  'nmem_agent_id',
+])
+
+/**
+ * Check whether an environment variable name is blocked from caller-supplied overrides
+ * (case-insensitive) to prevent dynamic loader, shell, interpreter, or identity injection.
+ * @param key - Candidate environment variable key.
+ * @returns `true` when the key must be stripped from caller-supplied environment overrides.
+ */
+export function isBlockedCallerEnvKey(key: string): boolean {
+  return BLOCKED_EXTRA_ENV_KEYS_LOWER.has(key.toLowerCase())
+}
+
 /**
  * Verify an incoming Hub Ed25519-signed {@link ExecutionPolicyEnvelope}.
  * Throws {@link PolicyViolationError} when enforcement is active and verification fails.
@@ -114,12 +151,25 @@ export function verifyRpcPolicyEnvelope(
   if (ctx.hubEd25519PubHex === undefined || ctx.hubEd25519PubHex.length === 0) {
     throw new PolicyViolationError('POLICY_SIGNATURE_INVALID', 'Hub Ed25519 public key is not pinned.')
   }
-  const verified = verifyExecutionPolicyEnvelope(envelope, ctx.hubEd25519PubHex, nowMs)
+  const verified = verifyExecutionPolicyEnvelope(envelope, ctx.hubEd25519PubHex, {
+    nowMs,
+    ...(ctx.hubId !== undefined ? { expectedHubId: ctx.hubId } : {}),
+    ...(ctx.machineId !== undefined ? { expectedMachineId: ctx.machineId } : {}),
+  })
   if (!verified.ok) {
-    const code: ExecutionWorldRpcErrorCode = verified.reason === 'expired'
-      ? 'POLICY_EXPIRED'
-      : 'POLICY_SIGNATURE_INVALID'
+    let code: ExecutionWorldRpcErrorCode = 'POLICY_SIGNATURE_INVALID'
+    if (verified.reason === 'expired') {
+      code = 'POLICY_EXPIRED'
+    } else if (verified.reason === 'audience_mismatch') {
+      code = 'POLICY_DENIED'
+    }
     throw new PolicyViolationError(code, verified.message)
+  }
+  if (ctx.hubId !== undefined && verified.payload.hubId !== ctx.hubId) {
+    throw new PolicyViolationError(
+      'POLICY_DENIED',
+      `Policy envelope hubId (${verified.payload.hubId}) does not match pinned hubId (${ctx.hubId}).`,
+    )
   }
   if (ctx.machineId !== undefined && verified.payload.machineId !== ctx.machineId) {
     throw new PolicyViolationError(
@@ -341,22 +391,26 @@ export function buildSanitizedEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   options: SanitizedEnvOptions = {},
 ): Record<string, string> {
-  const scrubKeys = new Set<string>(ALWAYS_SCRUBBED_ENV_KEYS)
+  const scrubKeysLower = new Set<string>()
+  for (const key of ALWAYS_SCRUBBED_ENV_KEYS) {
+    scrubKeysLower.add(key.toLowerCase())
+  }
   if (options.policy !== undefined) {
     for (const key of options.policy.nmemEnvScrub.scrubKeys) {
-      scrubKeys.add(key)
+      scrubKeysLower.add(key.toLowerCase())
     }
   }
 
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(baseEnv)) {
-    if (value === undefined || scrubKeys.has(key)) continue
+    if (value === undefined || scrubKeysLower.has(key.toLowerCase())) continue
     env[key] = value
   }
 
   if (options.extraEnv !== undefined) {
     for (const [key, value] of Object.entries(options.extraEnv)) {
-      if (scrubKeys.has(key)) continue
+      const lowerKey = key.toLowerCase()
+      if (scrubKeysLower.has(lowerKey) || BLOCKED_EXTRA_ENV_KEYS_LOWER.has(lowerKey)) continue
       env[key] = value
     }
   }

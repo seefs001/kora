@@ -122,7 +122,7 @@ function fakeResponse(): {
 const testCookies = new WeakMap<Context, Map<string, { cookie: string; peer: PeerScope }>>()
 
 async function mountConnection(ctx: Context, config?: ConnectionConfig) {
-  const connection = ctx.plugin({ inject: [...inject], apply }, config)
+  const connection = ctx.use({ inject: [...inject], apply }, config)
   await connection.await()
   const sessions = new Map<string, { cookie: string; peer: PeerScope }>()
   testCookies.set(ctx, sessions)
@@ -233,7 +233,7 @@ describe('connection node half', () => {
   it('runs request admission after authentication and removes it with its owning fiber', async () => {
     const { ctx, routes, dispose } = await mounted()
     let admitted = 0
-    const guard = ctx.plugin({ apply(owner: Context) {
+    const guard = ctx.use({ apply(owner: Context) {
       owner.on('connection/request', async (_request, response) => {
         admitted++
         response.writeHead(503)
@@ -314,7 +314,7 @@ describe('connection node half', () => {
     try {
       await fiber.await()
       const connection = ctx.get('connection') as HostConnectionHandle
-      const web = ctx.plugin((webCtx) => {
+      const web = ctx.use((webCtx) => {
         webCtx.provide('webServer', fakeHttpServer(ctx, routes, upgrades, '10.1.2.3') as WebServer)
       })
       try {

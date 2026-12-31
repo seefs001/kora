@@ -174,9 +174,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     methods: [
       {
         signature: 'presetForSession(session: Session): string | null',
-        description: 'Read the preset recorded for a Session, including selections no longer in the roster.',
+        description: 'Resolve the Session\'s recorded preset for continuation, including presets hidden from the picker.',
         parameters: [{ name: 'session', description: 'Session whose committed preset selection is read.' }],
-        returns: 'the recorded preset, or null when none was selected.',
+        returns: 'the effective preset id, or null when none was selected.',
       },
       {
         signature: 'async register(definition: PresetDefinition): Promise<() => Promise<void>>',
@@ -198,9 +198,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: '@Remote(\'list\') async remoteExportList(): Promise<AgentPresetRoster>',
-        description: 'Read the selection roster.',
+        description: 'Read the selection roster, with built-ins first and each group in configured order.',
         parameters: [],
-        returns: 'Current presets, each marked when it is the default.',
+        returns: 'Picker choices, metadata for hidden selections and the installed Legacy switch policy.',
       },
       {
         signature: 'async resolve(id?: string): Promise<AgentPreset>',
@@ -241,9 +241,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: '@Remote(\'label\') remoteLabel(agent: Agent): PresetDisplaySource | null',
-        description: 'Read the display metadata for the preset a Session records.',
+        description: 'Read the display metadata for the Session\'s effective preset.',
         parameters: [{ name: 'agent', description: 'Target Agent.' }],
-        returns: 'The recorded preset\'s display source, or null when none is recorded or its definition is unavailable.',
+        returns: 'The resolved display source, or null without a recorded selection or a matching definition.',
       },
       {
         signature: 'serviceFor<K extends string & keyof Context>(agent: { ctx: Context }, name: K): Context[K] | undefined',
@@ -252,17 +252,11 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'The service, or undefined.',
       },
       {
-        signature: 'async recompose(ctx: Context, id: string): Promise<AgentPreset>',
-        description: 'Rebind an Agent whose preset can still change; the caller owns that check.',
-        parameters: [{ name: 'ctx', description: 'Agent context.' }, { name: 'id', description: 'Requested preset.' }],
-        returns: 'The bound identity.',
-      },
-      {
         signature: '@Remote(\'select\') async select(agent: Agent, agentPreset: string): Promise<string>',
-        description: 'Select a preset while no turn is running and none has started under the Session\'s recorded preset. A Session that records no preset stays selectable whatever turns its log holds. A Session whose log records the preset and whose Agent runs its current revision keeps its composition; nothing is logged or announced.',
+        description: 'Select a preset while no turn is running and none has started under the Session\'s recorded preset. A Session that records no preset stays selectable whatever turns its log holds. A Session whose log records the preset and whose Agent runs its current revision keeps its composition; nothing is logged or announced. A change binds the preset and emits `tools/change` before recording `agent-preset/selected` in the Session.',
         parameters: [{ name: 'agent', description: 'Target Agent.' }, { name: 'agentPreset', description: 'Requested identity.' }],
         returns: 'Committed preset identity.',
-        throws: ['RemoteError `agent-preset/locked` once the Session\'s preset is fixed.'],
+        throws: ['RemoteError `agent-preset/locked` once the Session\'s preset is fixed.', 'RemoteError `agent-preset/not-found` when the resolved id has no declaration.'],
       },
       {
         signature: 'async acquireScope(id?: string): Promise<{ key: ScopeKey } & AsyncDisposable>',
@@ -1252,6 +1246,125 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     ],
   },
   {
+    key: 'cuaTools',
+    summary: 'Native tool contributions for Agent presets.',
+    description: 'Native tool contributions for Agent presets.',
+    methods: [
+      {
+        signature: 'mount(scope: Context, exposedTool: \'cua\' | \'cua_run_code\'): void',
+        description: 'Install the tool, instructions and optional skill for the lifetime of the preset\'s provider injection.',
+        parameters: [{ name: 'scope', description: 'Preset context that injected this service and owns the registrations.' }, { name: 'exposedTool', description: 'Requested tool name. A provider configured with `agentPreset: false` always supplies `cua`.' }],
+      },
+    ],
+  },
+  {
+    key: 'daemonRegistry',
+    summary: 'Cordis service wrapper installing DaemonBroker as `ctx.daemonRegistry`.',
+    description: 'Cordis service wrapper installing DaemonBroker as `ctx.daemonRegistry`.',
+    methods: [
+      {
+        signature: 'readonly broker: DaemonBroker',
+        description: 'Underlying DaemonBroker managing WSS carriers, epoch fencing, and RPC dispatch.',
+        parameters: [],
+      },
+      {
+        signature: 'getPublicIdentity(): PublicHubIdentity',
+        description: 'Return the public-only Hub identity projection.',
+        parameters: [],
+        returns: 'Public Hub identity keys.',
+      },
+      {
+        signature: 'issuePairingToken( input: Omit<Extract<IssueStorePairingTokenInput, { readonly kind: \'persistent\' }>, \'hubUrl\'> & { readonly hubUrl?: string } | Omit<Extract<IssueStorePairingTokenInput, { readonly kind: \'ephemeral\' }>, \'hubUrl\'> & { readonly hubUrl?: string } | Omit<Extract<IssueStorePairingTokenInput, { readonly kind: \'headless_ci\' }>, \'hubUrl\'> & { readonly hubUrl?: string }, ): StoreIssuedPairingToken',
+        description: 'Issue a Hub-signed pairing token (`dsh_pair_v1_`, `dsh_ak_v1_`, or ephemeral 5m join token).',
+        parameters: [{ name: 'input', description: 'Token issuance parameters.' }],
+        returns: 'Signed token string (returned once) and verifier-only metadata record.',
+      },
+      {
+        signature: 'confirmMachineSas(machineId: MachineId, expectedShortCode?: string): StoredMachineRecord',
+        description: 'Confirm a machine\'s pending terminal + Web UI SAS code.',
+        parameters: [{ name: 'machineId', description: 'Target machine identifier.' }, { name: 'expectedShortCode', description: 'Optional 64-bit 4x4 uppercase hex SAS short code to verify.' }],
+        returns: 'Updated machine record.',
+      },
+      {
+        signature: 'invoke( machineId: MachineId, method: string, params: Readonly<Record<string, unknown>>, opts?: InvokeRpcOptions, ): Promise<unknown>',
+        description: 'Invoke an Execution World RPC over the active encrypted Noise_NK carrier.',
+        parameters: [{ name: 'machineId', description: 'Target paired machine identifier.' }, { name: 'method', description: 'Execution World RPC method name.' }, { name: 'params', description: 'Structured RPC parameters.' }, { name: 'opts', description: 'Optional policy constraints, step lease, stream callback, timeout, and abort signal.' }],
+        returns: 'Decoded RPC result payload.',
+      },
+      {
+        signature: 'listMachines(filter?: { readonly status?: MachineOnlineStatus readonly tag?: string }): readonly MachineNode[]',
+        description: 'List registered daemon machines optionally filtered by status or tag.',
+        parameters: [{ name: 'filter', description: 'Optional status/tag filter.' }],
+        returns: 'Matching machine nodes.',
+      },
+      {
+        signature: 'getMachine(machineId: MachineId): MachineNode | undefined',
+        description: 'Look up one paired machine node by identifier.',
+        parameters: [{ name: 'machineId', description: 'Target machine identifier.' }],
+        returns: 'Matching machine node, or `undefined`.',
+      },
+      {
+        signature: 'registerSandboxProvider(provider: SandboxProviderContract): CoreDisposer',
+        description: 'Register a sandbox provider implementation with the broker.',
+        parameters: [{ name: 'provider', description: 'Sandbox provider contract instance.' }],
+        returns: 'Disposer unregistering the provider.',
+      },
+      {
+        signature: 'getSandboxProvider(providerId: string): SandboxProviderContract | undefined',
+        description: 'Retrieve a registered sandbox provider by id.',
+        parameters: [{ name: 'providerId', description: 'Provider identifier.' }],
+        returns: 'Matching provider, or `undefined`.',
+      },
+      {
+        signature: 'dispatchRpc( machineId: MachineId, request: ExecutionWorldRpcRequest, signal?: AbortSignal, ): Promise<ExecutionWorldRpcResponse>',
+        description: 'Dispatch a signed Execution World RPC request to a paired daemon.',
+        parameters: [{ name: 'machineId', description: 'Target machine identifier.' }, { name: 'request', description: 'Signed execution-world RPC payload.' }, { name: 'signal', description: 'Optional cancellation signal.' }],
+        returns: 'Discriminated RPC response.',
+      },
+      {
+        signature: 'openRpcStream( machineId: MachineId, request: ExecutionWorldRpcRequest, onEvent: (event: ExecutionWorldRpcStreamEvent) => void, signal?: AbortSignal, ): Promise<ExecutionWorldRpcResponse>',
+        description: 'Open a streaming Execution World RPC call against a paired daemon.',
+        parameters: [{ name: 'machineId', description: 'Target machine identifier.' }, { name: 'request', description: 'Signed execution-world RPC payload.' }, { name: 'onEvent', description: 'Stream event callback.' }, { name: 'signal', description: 'Optional cancellation signal.' }],
+        returns: 'Final RPC response.',
+      },
+      {
+        signature: 'issuePolicyEnvelope(input: IssuePolicyEnvelopeInput): Promise<ExecutionPolicyEnvelope>',
+        description: 'Sign and issue a scoped ExecutionPolicyEnvelope for a daemon RPC.',
+        parameters: [{ name: 'input', description: 'Policy scope, grant tier, and TTL inputs.' }],
+        returns: 'Signed policy envelope.',
+      },
+      {
+        signature: 'mintDirectAttachTicket(input: MintDirectAttachTicketInput): Promise<DirectAttachTicket>',
+        description: 'Mint a short-lived signed DirectAttachTicket for direct client-to-daemon transport.',
+        parameters: [{ name: 'input', description: 'Ticket target, scope, and auth epoch inputs.' }],
+        returns: 'Signed direct-attach ticket.',
+      },
+      {
+        signature: 'revokeMachine(machineId: MachineId, reason?: string): Promise<void>',
+        description: 'Revoke a paired machine and close active connections.',
+        parameters: [{ name: 'machineId', description: 'Machine identifier to revoke.' }, { name: 'reason', description: 'Optional human-readable revocation reason.' }],
+        returns: 'Resolves once revocation is persisted and active sessions are closed.',
+      },
+      {
+        signature: 'onMachineChange(listener: (event: MachineNodeChangeEvent) => void): CoreDisposer',
+        description: 'Subscribe to paired machine registration and online-state changes.',
+        parameters: [{ name: 'listener', description: 'Change callback.' }],
+        returns: 'Disposer removing the listener.',
+      },
+      {
+        signature: 'getMinAuthEpoch(): number',
+        description: 'Read the broker\'s current minimum accepted authentication epoch floor.',
+        parameters: [],
+        returns: 'Non-negative integer `minAuthEpoch`.',
+      },
+      {
+        signature: 'setMinAuthEpoch(epoch: number): void',
+        description: 'Monotonically raise the broker\'s minimum authentication epoch floor and broadcast an `auth_epoch_sync` frame to every active authenticated daemon carrier.',
+        parameters: [{ name: 'epoch', description: 'New non-negative integer authentication epoch floor.' }],
+      },
+    ],
+  },
+  {
     key: 'deepseekAccount',
     summary: 'Account login, credentials, and client-safe Remote operations.',
     description: 'Account login, credentials, and client-safe Remote operations.',
@@ -1275,22 +1388,24 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'balance outcome, or null if signed out or the grant changed during the query.',
       },
       {
-        signature: 'openChatHistoryExport(client: AccountClientMetadata): ChatHistoryExportAccess',
-        description: '/** Open the chat-history export requests of the account signed in now. Host-only: a consumer that imports the export requests it, then follows the task. Every request of one access is sent with the grant stored when the access was opened, so a sequence of requests never continues with another account.',
-        parameters: [{ name: 'client', description: 'identity of the requesting UI, sent with each request.' }],
-        returns: 'the requests; each answers null once that grant is replaced or removed.',
-      },
-      {
         signature: 'async getPlatformSession(): Promise<PlatformSession | null>',
         description: 'Read credentials for the configured embedded-page origin, bound to their account environment, and pair them with the account ID from the last successful profile read; no profile request is made.',
         parameters: [],
         returns: 'a Host-only snapshot, or null while signed out or when the credential changed during the read.',
       },
       {
-        signature: 'async resolveRequestCredential(url: string): Promise<AccountRequestCredential | undefined>',
-        description: 'Release the account credential for one request to `url` as the request carries it, together with its invalidation, which runs on the account service mounted when it is called, and the signal this service aborts when it signs out of that credential. Host-only.',
-        parameters: [{ name: 'url', description: 'actual request destination or API base URL.' }],
-        returns: 'the request credential, or undefined for other origins or a signed-out account.',
+        signature: 'async authorize( domain: AccountBizApiDomain, path: string, client: AccountClientMetadata, ): Promise<AccountBizApiAuthorization | undefined>',
+        description: 'Authorize one request to a business API of `domain` with the stored sign-in. Host-only. The caller sends the request and reads the answer; a consumer of the model API asks `ctx.deepseekAuth` instead, which chooses between this sign-in and the API key.',
+        parameters: [{ name: 'domain', description: 'the domain the request goes to.' }, { name: 'path', description: 'path and query under the domain\'s origin, starting with `/`.' }, { name: 'client', description: 'identity of the requesting UI, sent as client headers.' }],
+        returns: 'the endpoint, the request headers, the invalidation, and the withdrawal signal, or undefined while signed out.',
+        throws: ['{PlatformAuthError} `protocol` for a path that leaves the domain\'s origin or a grant another Platform issued, `storage` for an unreadable grant.'],
+      },
+      {
+        signature: 'parseApiResponse(response: Response, signal?: AbortSignal): Promise<AccountApiResponse>',
+        description: 'Parse the response of an API that answers with the envelope `{ code, data: { biz_code, biz_data } }`, to one request sent with an authorization of authorize. Host-only. It serves the APIs that use this envelope: `authorize()` does not depend on it, and the caller of an API with another response format reads the response itself. The body is read up to 64 KiB and then released. A failure prints a diagnostic that names the request path and the failure and no response content. After a `rejected` result the caller invalidates the sign-in with the authorization\'s `reject()`.',
+        parameters: [{ name: 'response', description: 'the response; its body is consumed or cancelled.' }, { name: 'signal', description: 'the signal the request was sent with; while it is cancelled, as opposed to timed out, a failure prints no diagnostic.' }],
+        returns: '`rejected` for HTTP 401 or code 40003, otherwise the business code and data.',
+        throws: ['{PlatformAuthError} `network` for another unsuccessful status, `protocol` for a body that cannot be read or exceeds the limit and for an answer that is no envelope.'],
       },
       {
         signature: '@Remote async startSignIn(client: AccountClientMetadata, callbackOrigin: string, loginSource: \'web\' | \'desktop\'): Promise<AccountView>',
@@ -1347,6 +1462,13 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     summary: '`ctx.deepseekAuth`: the two DeepSeek credential kinds behind one request-authorization operation.',
     description: '`ctx.deepseekAuth`: the two DeepSeek credential kinds behind one request-authorization operation.',
     methods: [
+      {
+        signature: 'registerSource(source: DeepSeekAuthSource): () => void',
+        description: 'Register the provider of one credential kind. Call it from within `ctx.effect()`. The API-key source is built into this service, so only another kind can be registered. `deepseek-auth/sources-changed` fires after the registration and after its disposal.',
+        parameters: [{ name: 'source', description: 'the kind it provides and how it releases a credential for an endpoint.' }],
+        returns: 'the disposer removing the source.',
+        throws: ['{DeepSeekAuthError} code `DUPLICATE_SOURCE` when the kind already has a source.'],
+      },
       {
         signature: 'connect(kind: DeepSeekAuthKind, route: string, connection: () => DeepSeekAuthConnection): () => void',
         description: 'Connect the deployment a model route plugin\'s settings name for one kind. Call it from within `ctx.effect()`.',
@@ -1580,6 +1702,72 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Create one child directory for a Remote caller\'s in-app browser.',
         parameters: [{ name: 'path', description: 'absolute existing parent directory.' }, { name: 'name', description: 'single non-blank path segment.' }],
         returns: 'the created directory\'s absolute path.',
+      },
+    ],
+  },
+  {
+    key: 'dshFs',
+    summary: 'Cordis service wrapper installing DshFsHostService as `ctx.dshFs`.',
+    description: 'Cordis service wrapper installing DshFsHostService as `ctx.dshFs`.',
+    methods: [
+      {
+        signature: 'registerSubpath(registration: DshFsSubpathRegistration): CoreDisposer',
+        description: 'Register a governed DSH-FS subpath validator and commit hook.',
+        parameters: [{ name: 'registration', description: 'Area, subpath prefix, and validation hooks.' }],
+        returns: 'Disposer removing the registration.',
+      },
+      {
+        signature: 'validateWrite(uri: WritableDshFsUri, content: string, expectedRev?: number): DshFsValidationOutcome',
+        description: 'Synchronously validate a proposed write against DSH-FS rules and subpath validators.',
+        parameters: [{ name: 'uri', description: 'Candidate writable `dshfs://` URI.' }, { name: 'content', description: 'Proposed UTF-8 file content.' }, { name: 'expectedRev', description: 'Optional optimistic-concurrency revision.' }],
+        returns: 'Synchronous validation outcome.',
+      },
+      {
+        signature: 'commitWrite(uri: WritableDshFsUri, content: string, expectedRev?: number): Promise<{ readonly committedRev: number }>',
+        description: 'Atomically validate and commit a UTF-8 write to a Hub-local writable DSH-FS URI.',
+        parameters: [{ name: 'uri', description: 'Target writable `dshfs://` URI.' }, { name: 'content', description: 'UTF-8 content to persist.' }, { name: 'expectedRev', description: 'Optional optimistic-concurrency revision.' }],
+        returns: 'Committed revision envelope.',
+      },
+      {
+        signature: 'handleRemoteRequest( machineId: MachineId, sessionId: string, request: RemoteDshFsRequest, ): Promise<RemoteDshFsResponse>',
+        description: 'Execute an authenticated remote `dshfs.*` request from a paired `dshd` node.',
+        parameters: [{ name: 'machineId', description: 'Authenticated source machine identifier.' }, { name: 'sessionId', description: 'Session scope authorizing `dshfs://run/<sessionId>/...`.' }, { name: 'request', description: 'Remote DSH-FS request payload.' }],
+        returns: 'Discriminated remote response.',
+      },
+      {
+        signature: 'read( uri: string, options?: { readonly offset?: number; readonly limit?: number }, ): Promise<{ readonly content: string; readonly rev?: number }>',
+        description: 'Read UTF-8 text from an authorized `dshfs://` URI on Hub.',
+        parameters: [{ name: 'uri', description: 'Target `dshfs://` URI.' }, { name: 'options', description: 'Optional 1-indexed line offset and line limit.' }],
+        returns: 'File contents and optional tracked revision.',
+      },
+      {
+        signature: 'list(uri: string): Promise<readonly RemoteDshFsEntry[]>',
+        description: 'List direct entries of a directory inside a `dshfs://` area.',
+        parameters: [{ name: 'uri', description: 'Target `dshfs://` directory URI.' }],
+        returns: 'Sorted directory entries.',
+      },
+      {
+        signature: 'registerMount(descriptor: DshFsMountDescriptor): CoreDisposer',
+        description: 'Register a logical DSH-FS mount descriptor.',
+        parameters: [{ name: 'descriptor', description: 'Mount metadata (`id`, `area`, `mountPath`, `description`).' }],
+        returns: 'Disposer unregistering the mount descriptor.',
+      },
+      {
+        signature: 'listMounts(): readonly DshFsMountDescriptor[]',
+        description: 'List all registered DSH-FS mount descriptors.',
+        parameters: [],
+        returns: 'Sorted mount descriptors.',
+      },
+      {
+        signature: 'onChange(listener: (event: DshFsChangeEvent) => void): CoreDisposer',
+        description: 'Subscribe to DSH-FS change notifications.',
+        parameters: [{ name: 'listener', description: 'Change callback invoked on every emitted mutation event.' }],
+        returns: 'Disposer removing the listener.',
+      },
+      {
+        signature: 'emitChange(event: Omit<DshFsChangeEvent, \'ts\'>): void',
+        description: 'Emit a DSH-FS change notification to Host listeners and `/dsh-fs/events` SSE clients.',
+        parameters: [{ name: 'event', description: 'Domain and entity change metadata without timestamp.' }],
       },
     ],
   },
@@ -2630,15 +2818,15 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'one entry per direct child, in stable name order.',
       },
       {
-        signature: 'abstract writeText( target: FsTarget, content: string, expected?: FsWriteIntent, signal?: AbortSignal, sandboxPolicy?: SandboxExecutionPolicy, ): Promise<FsWriteOutcome>',
-        description: 'Atomically create or replace UTF-8 text. `expected` guards intent and staleness; omission allows unconditional overwrite.',
-        parameters: [{ name: 'target', description: 'the resolved target to write.' }, { name: 'content', description: 'the full new file content.' }, { name: 'expected', description: 'the write intent guarding the write; omit for unconditional.' }, { name: 'signal', description: 'aborts before atomic publication takes effect.' }, { name: 'sandboxPolicy', description: 'the per-call mode and workspace root this write runs under; a sandboxing backend fences the write by it, the bare backend ignores it. Omit to leave the backend its own default.' }],
+        signature: 'abstract writeText( target: FsTarget, content: string, options: FsWriteOptions, signal?: AbortSignal, sandboxPolicy?: SandboxExecutionPolicy, ): Promise<FsWriteOutcome>',
+        description: 'Atomically create or replace UTF-8 text.',
+        parameters: [{ name: 'target', description: 'the resolved target to write.' }, { name: 'content', description: 'the full new file content.' }, { name: 'options', description: '`createMode` is an integer from 0o000 through 0o777. It applies only to new files, subject to the POSIX host\'s umask. Replacements preserve the target\'s read, write, and execute bits. Omit `options.expected` to allow unconditional creation or replacement.' }, { name: 'signal', description: 'aborts before atomic publication takes effect.' }, { name: 'sandboxPolicy', description: 'the per-call mode and workspace root this write runs under; a sandboxing backend fences the write by it, the bare backend ignores it. Omit to leave the backend its own default.' }],
         returns: 'the outcome, including the version the write produced.',
       },
       {
-        signature: 'writeBytes( target: FsTarget, data: Uint8Array, expected?: FsWriteIntent, signal?: AbortSignal, sandboxPolicy?: SandboxExecutionPolicy, ): Promise<FsWriteBytesOutcome>',
+        signature: 'writeBytes( target: FsTarget, data: Uint8Array, options: FsWriteOptions, signal?: AbortSignal, sandboxPolicy?: SandboxExecutionPolicy, ): Promise<FsWriteBytesOutcome>',
         description: 'Atomically create or replace one file from exact bytes: no decoding, no newline normalization, no diff basis. The bytes are stored as given, which is how a consumer materializes content it already holds — a downloaded attachment, a rendered document — inside this execution world. Backends that cannot store arbitrary bytes keep this default rejection.',
-        parameters: [{ name: 'target', description: 'the resolved target to write.' }, { name: 'data', description: 'the exact bytes to store.' }, { name: 'expected', description: 'the write intent guarding the write; omit for unconditional.' }, { name: 'signal', description: 'aborts before atomic publication takes effect.' }, { name: 'sandboxPolicy', description: 'the per-call mode and workspace root this write runs under; a sandboxing backend fences the write by it, the bare backend ignores it. Omit to leave the backend its own default.' }],
+        parameters: [{ name: 'target', description: 'the resolved target to write.' }, { name: 'data', description: 'the exact bytes to store.' }, { name: 'options', description: '`createMode` is an integer from 0o000 through 0o777. It applies only to new files, subject to the POSIX host\'s umask. Replacements preserve the target\'s read, write, and execute bits. Omit `options.expected` to allow unconditional creation or replacement.' }, { name: 'signal', description: 'aborts before atomic publication takes effect.' }, { name: 'sandboxPolicy', description: 'the per-call mode and workspace root this write runs under; a sandboxing backend fences the write by it, the bare backend ignores it. Omit to leave the backend its own default.' }],
         returns: 'the outcome, including the version the write produced.',
       },
       {
@@ -3653,9 +3841,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         throws: ['{OfficeKitError} `unavailable` when the provider is disposed or Kit cannot be loaded; cancellation rejects with its signal reason; engine opening failures propagate from Kit.'],
       },
       {
-        signature: '@Remote async render( workspaceFileScope: WorkspaceFileScope, path: string, priority: OfficeKitPriority, signal: AbortSignal, ): Promise<RenderedDocumentBytes>',
-        description: 'Read and convert one Office file using the Session\'s ordinary filesystem authorization.',
-        parameters: [{ name: 'workspaceFileScope', description: 'Session header lookup shared with workspaceFiles.' }, { name: 'path', description: 'absolute Office path.' }, { name: 'priority', description: 'foreground preview or speculative background work.' }, { name: 'signal', description: 'Remote cancellation; disposal also cancels outstanding reads and conversions.' }],
+        signature: '@Remote async render( workspaceFileScope: WorkspaceFileScope, location: WorkspaceLocation, priority: OfficeKitPriority, signal: AbortSignal, ): Promise<RenderedDocumentBytes>',
+        description: 'Read and convert one Office file using the Session\'s authorized execution-host roots. Remote authorization and the admitted source read each have a timeout independent of conversion.',
+        parameters: [{ name: 'workspaceFileScope', description: 'authorized Session roots resolved at the lookup gate.' }, { name: 'location', description: 'target host and absolute Office path.' }, { name: 'priority', description: 'foreground preview or speculative background work.' }, { name: 'signal', description: 'Remote cancellation; disposal also cancels outstanding reads and conversions.' }],
         returns: 'complete PDF bytes with original source identity and missing font families.',
       },
       {
@@ -3686,8 +3874,8 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: 'registerAuto(admit: () => void): () => Promise<void>',
-        description: 'Publish the fixed current-session Auto preset for the calling integration\'s effect lifetime.',
-        parameters: [{ name: 'admit', description: 'synchronous gate run before live Auto selection or restore.' }],
+        description: 'Publish the fixed Auto preset for the calling integration\'s effect lifetime.',
+        parameters: [{ name: 'admit', description: 'synchronous gate run before live Auto selection, fresh-session default seeding, or restore.' }],
         returns: 'the async effect disposer that removes Auto.',
       },
       {
@@ -4134,6 +4322,129 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     ],
   },
   {
+    key: 'sandboxProvider',
+    summary: 'Cordis service wrapper installing EphemeralSandboxManager as `ctx.sandboxProvider`.',
+    description: 'Cordis service wrapper installing EphemeralSandboxManager as `ctx.sandboxProvider`.',
+    methods: [
+      {
+        signature: 'readonly manager: EphemeralSandboxManager',
+        description: 'Underlying EphemeralSandboxManager instance.',
+        parameters: [],
+      },
+      {
+        signature: 'registerAdapter(adapter: SandboxProviderAdapter): CoreDisposer',
+        description: 'Register a custom SandboxProviderAdapter (also mirrored onto `ctx.daemonRegistry`).',
+        parameters: [{ name: 'adapter', description: 'Provider adapter implementation.' }],
+        returns: 'Synchronous disposer.',
+      },
+      {
+        signature: 'getAdapter(providerId: string): SandboxProviderAdapter | undefined',
+        description: 'Look up a registered provider adapter by ID.',
+        parameters: [{ name: 'providerId', description: 'Provider identifier.' }],
+        returns: 'Registered adapter or `undefined`.',
+      },
+      {
+        signature: 'createSandbox(spec?: EphemeralSandboxSpec): Promise<SandboxInstanceRecord>',
+        description: 'Spawn a new ephemeral sandbox with zero-touch 5-minute `DSH_JOIN_TOKEN`.',
+        parameters: [{ name: 'spec', description: 'Ephemeral sandbox launch specification.' }],
+        returns: 'Initial sandbox record in `provisioning` state.',
+      },
+      {
+        signature: 'markRunning(sandboxIdOrMachineId: string, incomingEpoch?: number): SandboxInstanceRecord',
+        description: 'Transition a `provisioning` sandbox to `running` once enrolled.',
+        parameters: [{ name: 'sandboxIdOrMachineId', description: 'Sandbox ID or `MachineId`.' }, { name: 'incomingEpoch', description: 'Optional destroy epoch reported on join.' }],
+        returns: 'Updated sandbox record in `running` state.',
+      },
+      {
+        signature: 'validateJoinAttempt(sandboxIdOrMachineId: string, incomingEpoch: number): SandboxJoinValidationResult',
+        description: 'Validate an incoming join/reconnect attempt against the monotonic `destroyEpoch` fence.',
+        parameters: [{ name: 'sandboxIdOrMachineId', description: 'Sandbox ID or `MachineId`.' }, { name: 'incomingEpoch', description: 'Candidate destroy epoch.' }],
+        returns: 'Discriminated validation outcome.',
+      },
+      {
+        signature: 'recordActivity(sandboxIdOrMachineId: string): SandboxInstanceRecord',
+        description: 'Record activity on a sandbox, resetting its `idleSleep` timer.',
+        parameters: [{ name: 'sandboxIdOrMachineId', description: 'Sandbox ID or `MachineId`.' }],
+        returns: 'Updated sandbox record.',
+      },
+      {
+        signature: 'sleep(sandboxId: string): Promise<SandboxInstanceRecord>',
+        description: 'Pause a `running` sandbox into `sleeping` (`idleSleep`).',
+        parameters: [{ name: 'sandboxId', description: 'Target sandbox ID.' }],
+        returns: 'Updated sandbox record in `sleeping` state.',
+      },
+      {
+        signature: 'wake(sandboxId: string): Promise<SandboxInstanceRecord>',
+        description: 'Wake a `sleeping` sandbox back into `running`.',
+        parameters: [{ name: 'sandboxId', description: 'Target sandbox ID.' }],
+        returns: 'Updated sandbox record in `running` state.',
+      },
+      {
+        signature: 'getSandbox(sandboxIdOrMachineId: string): SandboxInstanceRecord | undefined',
+        description: 'Look up a managed sandbox snapshot by ID or `MachineId`.',
+        parameters: [{ name: 'sandboxIdOrMachineId', description: 'Sandbox ID or `MachineId`.' }],
+        returns: 'Sandbox snapshot or `undefined`.',
+      },
+      {
+        signature: 'listSandboxes(filter?: { readonly state?: SandboxLifecycleState readonly providerId?: string readonly activeOnly?: boolean }): readonly SandboxInstanceRecord[]',
+        description: 'List managed sandboxes with optional filtering.',
+        parameters: [{ name: 'filter', description: 'Optional state, provider, or sidebar filter.' }],
+        returns: 'Array of sandbox snapshots.',
+      },
+      {
+        signature: 'getArchive(sandboxId: string): SandboxPatchArchive | undefined',
+        description: 'Read persisted `.patch` archive metadata for a destroyed sandbox.',
+        parameters: [{ name: 'sandboxId', description: 'Target sandbox ID.' }],
+        returns: 'Durable archive metadata or `undefined`.',
+      },
+      {
+        signature: 'getDestroyEpochTombstone(machineId: MachineId): number | undefined',
+        description: 'Read the monotonic `destroyEpoch` tombstone for an ephemeral machine.',
+        parameters: [{ name: 'machineId', description: 'Target machine identifier.' }],
+        returns: 'Tombstoned epoch or `undefined`.',
+      },
+      {
+        signature: 'onLifecycleEvent(listener: (event: SandboxLifecycleEvent) => void): CoreDisposer',
+        description: 'Subscribe to committed sandbox lifecycle state transitions.',
+        parameters: [{ name: 'listener', description: 'Lifecycle transition listener.' }],
+        returns: 'Unsubscribe disposer.',
+      },
+      {
+        signature: 'create(spec: SandboxCreateSpec): Promise<SandboxProviderRef>',
+        description: 'Protocol SandboxProviderContract.create pass-through.',
+        parameters: [{ name: 'spec', description: 'Protocol create specification.' }],
+        returns: 'Provider-native sandbox reference.',
+      },
+      {
+        signature: 'pause(ref: SandboxProviderRef, destroyEpoch: DestroyEpoch): Promise<void>',
+        description: 'Protocol SandboxProviderContract.pause pass-through.',
+        parameters: [{ name: 'ref', description: 'Provider reference.' }, { name: 'destroyEpoch', description: 'Monotonic destroy epoch.' }],
+      },
+      {
+        signature: 'resume(ref: SandboxProviderRef, destroyEpoch: DestroyEpoch): Promise<void>',
+        description: 'Protocol SandboxProviderContract.resume pass-through.',
+        parameters: [{ name: 'ref', description: 'Provider reference.' }, { name: 'destroyEpoch', description: 'Monotonic destroy epoch.' }],
+      },
+      {
+        signature: 'destroy(sandboxId: string, reason?: SandboxDestroyReason): Promise<SandboxInstanceRecord>',
+        description: 'Destroy a managed sandbox by ID with pre-destroy `.patch` archive barrier and epoch tombstone.',
+        parameters: [{ name: 'sandboxId', description: 'Target sandbox ID.' }, { name: 'reason', description: 'Optional destroy trigger reason.' }],
+        returns: 'Terminal sandbox record.',
+      },
+      {
+        signature: 'destroy(ref: SandboxProviderRef, destroyEpoch: DestroyEpoch): Promise<void>',
+        description: 'Protocol SandboxProviderContract.destroy overload.',
+        parameters: [{ name: 'ref', description: 'Provider reference.' }, { name: 'destroyEpoch', description: 'Monotonic destroy epoch.' }],
+      },
+      {
+        signature: 'inspect(ref: SandboxProviderRef): Promise<{ readonly running: boolean; readonly paused: boolean }>',
+        description: 'Protocol SandboxProviderContract.inspect pass-through.',
+        parameters: [{ name: 'ref', description: 'Provider reference.' }],
+        returns: 'Running and paused status flags.',
+      },
+    ],
+  },
+  {
     key: 'schedule',
     summary: 'Shared management service; reads and management writes never activate a Session, and only delivery creates or resumes one.',
     description: 'Shared management service; reads and management writes never activate a Session, and only delivery creates or resumes one.\n\n`sessionPersistence` supplies header-only target validation and the `session/flush` listener that acknowledges durable inbox delivery through `ctx.sessions.flush()`.',
@@ -4446,6 +4757,140 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [{ name: 'id', description: 'stored Session identity.' }, { name: 'options', description: 'access mode and cancellation.' }],
         returns: 'a snapshot taken at open.',
         throws: ['`SESSION_DATA_SERVICE_UNAVAILABLE` and `SessionPersistenceNotFoundError` as for write opens; `HarnessError` with code {@link SESSION_DATA_CORRUPT} when the stored log fails Session validation; other storage errors unchanged.'],
+      },
+    ],
+  },
+  {
+    key: 'sessionLease',
+    summary: 'Cordis service wrapper installing SessionLeaseManager as `ctx.sessionLease` and implementing Core Seam #4 (CoreSessionLeaseService).',
+    description: 'Cordis service wrapper installing SessionLeaseManager as `ctx.sessionLease` and implementing Core Seam #4 (CoreSessionLeaseService).',
+    methods: [
+      {
+        signature: 'getLeaseState(sessionId: string): SessionLeaseState',
+        description: 'Read the current SessionLeaseState for `sessionId`.',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier.' }],
+        returns: 'Current authoritative {@link SessionLeaseState}.',
+      },
+      {
+        signature: 'beginHandoff(sessionId: string, targetMachineId: MachineId, deadlineMs: number): Promise<SessionLeaseState>',
+        description: 'Begin handing a `master_owned` session to a target `runner`-capable machine.',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier.' }, { name: 'targetMachineId', description: 'Target `runner` daemon machine identifier.' }, { name: 'deadlineMs', description: 'Handoff deadline timestamp in Unix ms.' }],
+        returns: 'Promise resolving to the `handoff_pending` {@link SessionLeaseState}.',
+      },
+      {
+        signature: 'activateWorkerLease(sessionId: string, machineId: MachineId, leaseEpoch: LeaseEpoch): Promise<LlmProxyLease>',
+        description: 'Complete handoff and mint a fenced LlmProxyLease (Core Seam #4 contract).',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier.' }, { name: 'machineId', description: 'Confirming worker machine identifier.' }, { name: 'leaseEpoch', description: 'Pending `leaseEpoch` being activated.' }],
+        returns: 'Promise resolving to the minted {@link LlmProxyLease}.',
+      },
+      {
+        signature: 'activateLeaseWithToken( sessionId: string, machineId: MachineId, leaseEpoch: LeaseEpoch | number, options?: ActivateLeaseOptions, ): ActivatedWorkerLease',
+        description: 'Complete handoff and return both the `worker_leased` state and signed `llmLeaseToken`.',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier.' }, { name: 'machineId', description: 'Confirming worker machine identifier.' }, { name: 'leaseEpoch', description: 'Pending `leaseEpoch` being activated.' }, { name: 'options', description: 'Optional LLM proxy lease TTL override.' }],
+        returns: '{@link ActivatedWorkerLease} containing lease metadata and raw bearer token.',
+      },
+      {
+        signature: 'drainWalEntries( sessionId: string, machineId: MachineId, entries: readonly SessionWalEntry[], ): Promise<WalDrainResult>',
+        description: 'Idempotently append contiguous WAL events from the active leased worker.',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier.' }, { name: 'machineId', description: 'Active worker machine identifier.' }, { name: 'entries', description: 'Contiguous batch of WAL entries.' }],
+        returns: 'Promise resolving to {@link WalDrainResult}.',
+      },
+      {
+        signature: 'async fenceAndReclaim( sessionId: string, reason: SessionLeaseFenceReason, ): Promise<SessionLeaseState>',
+        description: 'Fence a leased worker, immediately revoke its `LlmProxyLease` in `<1ms`, revoke step credentials within `<= 10s`, and reclaim `master_owned` with bumped `leaseEpoch`.',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier.' }, { name: 'reason', description: 'Fencing reason.' }],
+        returns: 'Promise resolving to the reclaimed `master_owned` {@link SessionLeaseState}.',
+      },
+      {
+        signature: 'fenceLease(sessionId: string, reason: SessionLeaseFenceReason): Promise<FenceLeaseResult>',
+        description: 'Fence a leased worker and return full revocation latency metrics alongside the reclaimed state.',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier.' }, { name: 'reason', description: 'Fencing reason.' }],
+        returns: 'Detailed {@link FenceLeaseResult}.',
+      },
+      {
+        signature: 'fenceMachineSessions( machineId: MachineId, reason: SessionLeaseFenceReason = \'machine_revoked\', ): Promise<readonly FenceLeaseResult[]>',
+        description: 'Immediately fence every session currently leased or handing off to `machineId`.',
+        parameters: [{ name: 'machineId', description: 'Revoked or lost machine identifier.' }, { name: 'reason', description: 'Fencing reason (defaults to `\'machine_revoked\'`).' }],
+        returns: 'Array of {@link FenceLeaseResult} outcomes.',
+      },
+      {
+        signature: 'issueStepCredential(input: Omit<IssueStepCredentialInput, \'leaseEpoch\'>): IssuedStepCredential',
+        description: 'Issue a memory-only step-scoped external credential lease bound to the session\'s active epoch.',
+        parameters: [{ name: 'input', description: 'Step credential parameters.' }],
+        returns: 'Issued memory-only {@link IssuedStepCredential}.',
+      },
+      {
+        signature: 'appendWal(record: TurnWalRecord): TurnWalAppendResult',
+        description: 'Append one TurnWalRecord against the session\'s active epoch.',
+        parameters: [{ name: 'record', description: 'Candidate Turn WAL record.' }],
+        returns: 'Discriminated {@link TurnWalAppendResult}.',
+      },
+      {
+        signature: 'handleWalAppendFrame(frame: WalAppendFrame, machineId: MachineId): WalAckFrame',
+        description: 'Process an inbound wire WalAppendFrame and produce a WalAckFrame.',
+        parameters: [{ name: 'frame', description: 'Wire `wal_append` frame.' }, { name: 'machineId', description: 'Authenticated sender machine identifier.' }],
+        returns: 'Wire {@link WalAckFrame}.',
+      },
+      {
+        signature: 'drainWal(sessionId: string, options?: TurnWalDrainOptions): readonly TurnWalRecord[]',
+        description: 'Drain committed Turn WAL records for `sessionId` in strict `(leaseEpoch ASC, seq ASC)` order.',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier.' }, { name: 'options', description: 'Optional range filters.' }],
+        returns: 'Ordered committed {@link TurnWalRecord}s.',
+      },
+      {
+        signature: 'subscribe(listener: (event: SessionLeaseTransitionEvent) => void): CoreDisposer',
+        description: 'Subscribe to committed session lease transitions.',
+        parameters: [{ name: 'listener', description: 'Callback receiving every {@link SessionLeaseTransitionEvent}.' }],
+        returns: 'Synchronous unsubscribe disposer.',
+      },
+    ],
+  },
+  {
+    key: 'sessionLifecycle',
+    summary: 'Cordis service wrapper installing SessionLifecycleHostService as `ctx.sessionLifecycle`.',
+    description: 'Cordis service wrapper installing SessionLifecycleHostService as `ctx.sessionLifecycle`.',
+    methods: [
+      {
+        signature: 'getState(sessionId: string): CoreSessionLifecycleRecord | undefined',
+        description: 'Read the latest lifecycle state record for one session.',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier.' }],
+        returns: 'Recorded lifecycle snapshot, or `undefined`.',
+      },
+      {
+        signature: 'publishTransition( sessionId: string, status: CoreSessionLifecycleStatus, metadata?: { readonly machineId?: MachineId; readonly reason?: string }, ): CoreSessionLifecycleRecord',
+        description: 'Record and broadcast a lifecycle status transition for one session.',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier.' }, { name: 'status', description: 'New lifecycle status.' }, { name: 'metadata', description: 'Optional machine id and transition reason.' }],
+        returns: 'Updated lifecycle record.',
+      },
+      {
+        signature: 'listByStatus(status: CoreSessionLifecycleStatus): readonly CoreSessionLifecycleRecord[]',
+        description: 'List all sessions currently in a given lifecycle status.',
+        parameters: [{ name: 'status', description: 'Lifecycle status filter.' }],
+        returns: 'Matching lifecycle records.',
+      },
+      {
+        signature: 'subscribe(listener: (record: CoreSessionLifecycleRecord) => void): CoreDisposer',
+        description: 'Subscribe to session lifecycle state transitions.',
+        parameters: [{ name: 'listener', description: 'Callback receiving updated lifecycle records.' }],
+        returns: 'Disposer removing the listener.',
+      },
+      {
+        signature: 'emitEvent(input: SessionLifecycleEventInput): SessionLifecycleEvent',
+        description: 'Emit a structured SessionLifecycleEvent.',
+        parameters: [{ name: 'input', description: 'Structured lifecycle event payload.' }],
+        returns: 'Emitted event snapshot.',
+      },
+      {
+        signature: 'onEvent(listener: (event: SessionLifecycleEvent) => void): CoreDisposer',
+        description: 'Subscribe to structured SessionLifecycleEvent notifications.',
+        parameters: [{ name: 'listener', description: 'Callback receiving every emitted lifecycle event.' }],
+        returns: 'Synchronous unsubscribe disposer.',
+      },
+      {
+        signature: 'getEvents(sessionId?: string): readonly SessionLifecycleEvent[]',
+        description: 'Read recent lifecycle events, optionally filtered to one session.',
+        parameters: [{ name: 'sessionId', description: 'Optional session identifier filter.' }],
+        returns: 'Snapshot of matching lifecycle events.',
       },
     ],
   },
@@ -5017,12 +5462,30 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [],
         returns: 'declarations sorted by environment variable name.',
       },
+      {
+        signature: 'interceptEnv(interceptor: ShellEnvInterceptor): () => void',
+        description: 'Register a per-session shell environment interceptor in FIFO order. Interceptors operate strictly on a per-invocation overlay without mutating `process.env`. Disposed automatically with the calling plugin fiber or when the returned disposer runs.',
+        parameters: [{ name: 'interceptor', description: 'Synchronous or asynchronous environment overlay interceptor.' }],
+        returns: 'Synchronous disposer removing this interceptor.',
+      },
+      {
+        signature: 'hasInterceptors(): boolean',
+        description: 'Report whether any shell environment interceptors are currently registered.',
+        parameters: [],
+        returns: '`true` when at least one interceptor is active.',
+      },
+      {
+        signature: 'async resolveInterceptedEnv(input: ResolveInterceptedEnvInput): Promise<ResolvedShellEnvOverlay>',
+        description: 'Compute a step-scoped child environment overlay by scrubbing DEFAULT_SCRUBBED_ENV_KEYS (`NMEM_AGENT_ID`) and caller-specified `scrubKeys`, invoking registered interceptors in FIFO order, and layering optional `stepOverrides` without ever mutating global `process.env`.',
+        parameters: [{ name: 'input', description: 'Session identity, target machine, cwd, optional base env, scrub keys, and step overrides.' }],
+        returns: 'Frozen overlay map, scrubbed key list, and materialized child environment.',
+      },
     ],
   },
   {
     key: 'sidechat',
     summary: 'Register the `sideConversations` projection and `sidechat:policy` prompt section, and record each side conversation on its source upon its first post-fork turn, user message, logged command, compaction, or admitted user prompt so unused side tabs stay out of the source\'s Session panel until used.',
-    description: 'Register the `sideConversations` projection and `sidechat:policy` prompt section, and record each side conversation on its source upon its first post-fork turn, user message, logged command, compaction, or admitted user prompt so unused side tabs stay out of the source\'s Session panel until used. A resident source receives the record at once; a cold source is resumed through the Session Controller first, as the next prompt to it would. A source that already lists the side conversation is left alone, and a source that cannot be resumed is logged while the side conversation stays unlisted. Unload stops new `fork`, `archiveUnused`, and `session/event` admissions, drains in-flight forks and pending source records, and releases the projection last.',
+    description: 'Register the `sideConversations` projection and `sidechat:policy` prompt section, and record each side conversation on its source upon its first post-fork turn, user message, logged command, compaction, or admitted user prompt so unused side tabs stay out of the source\'s Session panel until used. A resident source receives the record at once; a cold source is resumed through the Session Controller first, as the next prompt to it would. A source that already lists the side conversation is left alone, and a source that cannot be resumed is logged while the side conversation stays unlisted. Unload stops new `fork`, `archiveUnused`, and `session/event` admissions and drains in-flight forks, archives, and pending source records before releasing the projection.',
     methods: [
       {
         signature: '@Remote(\'fork\') fork(request: SidechatForkRequest): Promise<SidechatForkValue>',
@@ -5311,11 +5774,11 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     description: 'Host settings owner whose current value authorizes explicit child routes and names the default child route in every Session.',
     methods: [
       {
-        signature: 'allowedRoutes(): AllowedModelRoute[] | undefined',
-        description: 'Read the routes the setting currently authorizes. Each call samples the live setting, so an edit applies to the next delegation in every Session.',
-        parameters: [],
-        returns: 'a detached route list, or undefined when the setting is disabled.',
-        throws: ['{SubagentError} `INVALID_MODEL_SELECTION_SETTINGS` when the enabled setting has no route, or its routes are malformed or repeated. Disabled settings do not read or validate routes.'],
+        signature: 'allowedRoutes(parent?: AllowedModelRoute): AllowedModelRoute[] | undefined',
+        description: 'Read the routes authorized for this call. When `allowParentModel` is set, include the default and, if requested, the parent. Older settings authorize only the explicit list.',
+        parameters: [{ name: 'parent', description: 'Calling Agent\'s current route. Omit when no parent route is available.' }],
+        returns: 'Detached, distinct routes, or undefined when selection is disabled.',
+        throws: ['{SubagentError} `INVALID_MODEL_SELECTION_SETTINGS` for a malformed or repeated manual route or an empty legacy list. Disabled settings do not validate routes.'],
       },
       {
         signature: 'defaultRoute(): AllowedModelRoute | undefined',
@@ -5825,16 +6288,16 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         throws: ['Error when the context is unscoped, the filter is empty, a name is `run_code`, or an `allow` name is not inherited.'],
       },
       {
-        signature: 'getRegistration(name: string, scope?: ScopeKey): ToolDefinition | undefined',
+        signature: 'getRegistration(name: string, scope?: ScopeKey, toolStep?: ToolStep): ToolDefinition | undefined',
         description: 'Resolve one visible registration as a scope sees it, without going through the selected root. Nearer contributions shadow farther ones, and a restricted inherited tool reads as absent. A tool that confines another reads the definition it will shadow here: a PTC root binds registrations in programs without offering them as root entries.',
-        parameters: [{ name: 'name', description: 'the registered or included tool name.' }, { name: 'scope', description: 'the viewing Agent or preset; omitted selects the unscoped view.' }],
+        parameters: [{ name: 'name', description: 'the registered or included tool name.' }, { name: 'scope', description: 'the viewing Agent or preset; omitted selects the unscoped view.' }, { name: 'toolStep', description: 'optional model step forwarded to included registries.' }],
         returns: 'the registration the scope resolves, or undefined when none is visible.',
         throws: ['ToolCompositionError when the deciding scope offers several definitions for the name.'],
       },
       {
-        signature: 'get(name: string, scope?: ScopeKey): ToolDefinition | undefined',
+        signature: 'get(name: string, scope?: ScopeKey, toolStep?: ToolStep): ToolDefinition | undefined',
         description: 'Resolve one entry of the root a scope selects: a native root resolves the scope\'s registrations, a PTC root only its program entry.',
-        parameters: [{ name: 'name', description: 'entry name.' }, { name: 'scope', description: 'the viewing scope (the agent); omitted reads the root the unscoped context selects.' }],
+        parameters: [{ name: 'name', description: 'entry name.' }, { name: 'scope', description: 'the viewing scope (the agent); omitted reads the root the unscoped context selects.' }, { name: 'toolStep', description: 'optional model step forwarded to the selected root.' }],
         returns: 'the root\'s entry, or undefined when the root has none with that name.',
         throws: ['ToolRegistryUnavailableError when the scope\'s selected root is missing or unloaded.', 'ToolCompositionError when the deciding scope offers several definitions, or when the root or an included registry reads `ctx.tools`.'],
       },
@@ -5877,6 +6340,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Check global and inherited guards after pre-execute policy and approval resolve.',
         parameters: [{ name: 'exec', description: 'invocation whose guards are checked before dispatch.' }],
         returns: 'the first denial with its optional structured identity, or undefined when no guard denies.',
+      },
+      {
+        signature: 'useMiddleware(middleware: ToolMiddleware): () => void',
+        description: 'Register a formal around-execution tool middleware in the calling scope. Middlewares execute in FIFO onion order (global registrations first, then outer-to-inner scopes). Registration is disposed automatically with the calling plugin fiber or when the returned disposer runs.',
+        parameters: [{ name: 'middleware', description: 'Middleware wrapping tool execution around `next()`.' }],
+        returns: 'Synchronous disposer removing this middleware.',
+      },
+      {
+        signature: 'getMiddlewares(exec: ToolExecution): readonly ToolMiddleware[]',
+        description: 'Collect all active middlewares visible to one tool invocation in FIFO onion order.',
+        parameters: [{ name: 'exec', description: 'Invocation whose global and inherited middlewares are collected.' }],
+        returns: 'Ordered array of middlewares to wrap around the tool body.',
       },
     ],
   },
@@ -6124,6 +6599,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [],
         returns: 'the configured `publicUrl`, otherwise the listener origin.',
       },
+      {
+        signature: 'isKeepAwakeActive(): boolean',
+        description: 'Report whether macOS idle-sleep prevention (`caffeinate -i -w`) is currently active.',
+        parameters: [],
+        returns: 'true when the idle-sleep guard process is alive.',
+      },
     ],
   },
   {
@@ -6278,8 +6759,8 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     methods: [
       {
         signature: '@Remote(\'create\') create(request: WorkspaceCreateRequest): Promise<WorkspaceCreateValue>',
-        description: 'Create or idempotently resolve one Workspace over an existing directory.',
-        parameters: [{ name: 'request', description: 'directory path to register.' }],
+        description: 'Create or idempotently resolve one Workspace over an existing directory. A directory inside the configured installation directory that is not yet a Workspace is refused as `workspace/installation-directory` unless the request accepts it.',
+        parameters: [{ name: 'request', description: 'directory path to register, and whether a location inside the installation directory is accepted.' }],
         returns: 'the Workspace and whether this call created it.',
       },
       {
@@ -6296,15 +6777,15 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: '@Remote(\'updateEnvironment\') updateEnvironment(request: EnvironmentUpdateRequest): Promise<EnvironmentValue>',
-        description: 'Replace the resources of one saved environment with a complete list, the main directory first. Each resource names its `kind`; a directory is the only kind. An unknown environment is refused as `workspace/environment-not-found`, and a list that is empty, repeats a directory, or names a new entry that is not an existing directory as `workspace/environment-resources-invalid`.',
-        parameters: [{ name: 'request', description: 'environment identity and the complete new resource list.' }],
+        description: 'Replace the resources of one saved environment with a complete list, the main directory first. Each resource names its `kind`; a directory is the only kind. An unknown environment is refused as `workspace/environment-not-found`, and a list that is empty, repeats a directory, or names a new entry that is not an existing directory as `workspace/environment-resources-invalid`. A list that adds a directory inside the configured installation directory is refused as `workspace/installation-directory` unless the request accepts it.',
+        parameters: [{ name: 'request', description: 'environment identity, the complete new resource list, and whether an added directory inside the installation directory is accepted.' }],
         returns: 'the stored environment after the change.',
       },
       {
         signature: '@Remote(\'checkResources\') checkResources(request: EnvironmentResourcesCheckRequest): Promise<EnvironmentResourcesCheckValue>',
-        description: 'Report which of the given resources are unavailable on this Host now: a directory whose path does not resolve to an existing directory, by the rule a write applies to a new entry. The list need not be stored, so a caller can ask about the list a refused write named. The request names no Workspace, so the Host decides access on the `global` resource. The Host watches no directory: the answer describes the moment of the call.',
+        description: 'Report which of the given resources are unavailable on this Host now: a directory whose path does not resolve to an existing directory, by the rule a write applies to a new entry. The list need not be stored, so a caller can ask about the list a refused write named. The request names no Workspace, so the Host decides access on the `global` resource. The Host watches no directory: the answer describes the moment of the call. With an installation directory configured, the answer also names the checked directories inside it, so a surface can ask the person before it adds one.',
         parameters: [{ name: 'request', description: 'resources to check.' }],
-        returns: 'the unavailable ones, in the given order.',
+        returns: 'the unavailable ones and, with an installation directory, the ones inside it, each in the given order.',
       },
       {
         signature: '@Remote(\'delete\') delete(request: WorkspaceDeleteRequest): Promise<WorkspaceDeleteValue>',
@@ -6384,6 +6865,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Read a complete regular file or one byte range without text decoding.',
         parameters: [{ name: 'workspaceFileScope', description: 'authorized Session roots resolved at the lookup gate.' }, { name: 'location', description: 'target host and absolute file path, or path relative to `options.baseFile`\'s directory.' }, { name: 'options', description: 'optional absolute `baseFile` and byte range; without a range the complete-file cap applies.' }, { name: 'signal', description: 'caller cancellation.' }],
         returns: 'native bytes with the file\'s version and size at the preceding stat, byte offset, and EOF marker.',
+      },
+      {
+        signature: 'async readFileBytes( workspaceFileScope: WorkspaceFileScope, location: WorkspaceLocation, maxBytes: number, signal: AbortSignal, ): Promise<{ readonly absolutePath: string; readonly version: string; readonly data: Uint8Array }>',
+        description: 'Read one regular file\'s complete bytes on the host authorized for `location.hostId`, chunking remote reads to fit the exec-host message limit and rejecting mid-read changes with `workspace-file/changed`. Host services such as Office conversion use this instead of the Remote methods, whose wire caps bound a single response.',
+        parameters: [{ name: 'workspaceFileScope', description: 'authorized Session roots resolved at the lookup gate.' }, { name: 'location', description: 'target host and absolute file path.' }, { name: 'maxBytes', description: 'inclusive byte cap; exceeding it rejects with `workspace-file/too-large`.' }, { name: 'signal', description: 'cancels the active read and prevents subsequent range requests.' }],
+        returns: 'the file\'s absolute path, version at the preceding stat, and complete bytes.',
       },
       {
         signature: '@Remote async stat( workspaceFileScope: WorkspaceFileScope, location: WorkspaceLocation, signal: AbortSignal, ): Promise<WorkspaceFileStat>',
@@ -6863,6 +7350,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'req', description: 'pending approval request.' }],
   },
   {
+    name: 'auth-session/epoch-changed',
+    mode: 'emit',
+    signature: '\'auth-session/epoch-changed\'(event: AuthEpochChangeEvent): void',
+    summary: 'Fired synchronously whenever an account\'s monotonic `authEpoch` advances.',
+    description: 'Fired synchronously whenever an account\'s monotonic `authEpoch` advances.',
+    parameters: [{ name: 'event', description: 'Epoch change payload containing the new monotonic `authEpoch`.' }],
+  },
+  {
     name: 'authorization/settled',
     mode: 'emit',
     signature: '\'authorization/settled\'(key: CredentialKey, settlement: AuthorizationSettlement): void',
@@ -6877,6 +7372,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     summary: 'Active auxiliary tasks changed.',
     description: 'Active auxiliary tasks changed. Read the current declarations with list().',
     parameters: [],
+  },
+  {
+    name: 'client-preferences/changed',
+    mode: 'emit',
+    signature: '\'client-preferences/changed\'(event: ClientPreferencesChangedEvent): void',
+    summary: 'Emitted after every accepted preference mutation advancing the Hub monotonic `serverRev`.',
+    description: 'Emitted after every accepted preference mutation advancing the Hub monotonic `serverRev`.',
+    parameters: [{ name: 'event', description: 'Preference mutation payload carrying updated key and `serverRev`.' }],
   },
   {
     name: 'commands/change',
@@ -7007,6 +7510,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [],
   },
   {
+    name: 'deepseek-auth/sources-changed',
+    mode: 'emit',
+    signature: '\'deepseek-auth/sources-changed\'(): void',
+    summary: 'A credential source was registered with `ctx.deepseekAuth`, or its registration was disposed.',
+    description: 'A credential source was registered with `ctx.deepseekAuth`, or its registration was disposed. Payload-free: consumers re-read `ctx.deepseekAuth.candidates()`. It does not report a credential being stored or removed; the credential store\'s own events report that.',
+    parameters: [],
+  },
+  {
     name: 'domain/changed',
     mode: 'emit',
     signature: '\'domain/changed\'(change: DomainChanged): void',
@@ -7066,8 +7577,8 @@ export const EVENT_API: readonly EventApiEntry[] = [
     name: 'fs/write-intent',
     mode: 'waterfall',
     signature: '\'fs/write-intent\'(target: FsTarget, actor: object | undefined, next: () => FsWriteIntent | undefined | Promise<FsWriteIntent | undefined>): Promise<FsWriteIntent | undefined>',
-    summary: 'Single-slot decision for the next FileSystem.writeText.',
-    description: 'Single-slot decision for the next FileSystem.writeText. Calling `next()` yields the bare provider\'s unconditional write; the first listener that returns an intent owns the decision rather than composing with peers.',
+    summary: 'Select only the optional write guard for FileSystem.writeText.',
+    description: 'Select only the optional write guard for FileSystem.writeText. The caller chooses the creation mode independently. Calling `next()` yields the bare provider\'s unconditional write; the first listener that returns an intent owns the decision rather than composing with peers.',
     parameters: [{ name: 'target', description: 'the resolved target about to be written.' }, { name: 'actor', description: 'the opaque tool-execution context the decider keys off. When it is a tool execution whose `host` is set, the target belongs to that execution host\'s files, not `ctx.fs`.' }],
   },
   {
@@ -7611,6 +8122,18 @@ export const EVENT_API: readonly EventApiEntry[] = [
 /** Shapes of every exported type the Service and Event signatures reference (transitively), sorted by name. */
 export const TYPE_API: readonly TypeApiEntry[] = [
   {
+    name: 'AccountApiResponse',
+    declaration: 'export type AccountApiResponse = {\n    readonly rejected: true;\n} | {\n    readonly rejected: false;\n    readonly bizCode: number;\n    readonly bizData: unknown;\n};',
+  },
+  {
+    name: 'AccountBizApiAuthorization',
+    declaration: 'export interface AccountBizApiAuthorization {\n    readonly endpoint: string;\n    readonly headers: Readonly<Record<string, string>>;\n    reject(): Promise<void>;\n    readonly revoked: AbortSignal;\n}',
+  },
+  {
+    name: 'AccountBizApiDomain',
+    declaration: 'export type AccountBizApiDomain = \'harness\';',
+  },
+  {
     name: 'AccountClientMetadata',
     declaration: 'export interface AccountClientMetadata {\n    readonly version: string;\n    readonly locale: string;\n    readonly timezoneOffsetSeconds: number;\n}',
   },
@@ -7625,10 +8148,6 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'AccountProfile',
     declaration: 'export interface AccountProfile {\n    readonly id: AccountUserId | null;\n    readonly name: string | null;\n    readonly contact: string | null;\n    readonly avatarUrl?: string | null;\n}',
-  },
-  {
-    name: 'AccountRequestCredential',
-    declaration: 'export interface AccountRequestCredential {\n    readonly headers: Readonly<Record<string, string>>;\n    readonly credentialHeaders?: Readonly<Record<string, string>> | undefined;\n    reject(): Promise<void>;\n    readonly revoked: AbortSignal;\n}',
   },
   {
     name: 'AccountUpdate',
@@ -7681,6 +8200,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ActionCardView',
     declaration: 'export interface ActionCardView {\n    readonly proposals: Readonly<Record<string, ActionCardProposal>>;\n    readonly decisions: Readonly<Record<string, ActionCardDecision>>;\n}',
+  },
+  {
+    name: 'ActivatedWorkerLease',
+    declaration: 'export interface ActivatedWorkerLease {\n    readonly state: Extract<SessionLeaseState, {\n        readonly state: \'worker_leased\';\n    }>;\n    readonly llmProxyLease: LlmProxyLease;\n    readonly llmLeaseToken: string;\n}',
+  },
+  {
+    name: 'ActivateLeaseOptions',
+    declaration: 'export interface ActivateLeaseOptions {\n    readonly llmLeaseTtlMs?: number;\n}',
   },
   {
     name: 'AdapterRegistrationHandle',
@@ -7744,7 +8271,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'AgentPresetRoster',
-    declaration: 'export interface AgentPresetRoster {\n    readonly presets: readonly AgentPresetRow[];\n}',
+    declaration: 'export interface AgentPresetRoster {\n    readonly presets: readonly AgentPresetRow[];\n    readonly legacyEnabled?: boolean;\n    readonly legacyIds?: readonly string[];\n    readonly unavailable?: Readonly<Record<string, PresetDisplaySource>>;\n}',
   },
   {
     name: 'AgentPresetRow',
@@ -7951,6 +8478,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface AuthenticationProvider {\n    authenticate(request: ConnectionTrustRequest): PeerScope | undefined;\n}',
   },
   {
+    name: 'AuthEpochBumpReason',
+    declaration: 'export type AuthEpochBumpReason = \'password_changed\' | \'revoke_others\' | \'revoke_all\' | \'passkey_revoked\' | \'explicit_bump\';',
+  },
+  {
+    name: 'AuthEpochChangeEvent',
+    declaration: 'export interface AuthEpochChangeEvent {\n    readonly username: string;\n    readonly previousEpoch: number;\n    readonly authEpoch: number;\n    readonly reason: AuthEpochBumpReason;\n    readonly revokedSessionIds: readonly string[];\n    readonly bumpedAt: number;\n}',
+  },
+  {
     name: 'AuthKind',
     declaration: 'export type AuthKind = \'none\' | \'token\' | \'oauth\';',
   },
@@ -8099,6 +8634,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CachedSnapshotOptions {\n    readonly acceptLowerFormatVersion?: boolean;\n}',
   },
   {
+    name: 'CarrierEpoch',
+    declaration: 'export type CarrierEpoch = BrandedNumber<\'CarrierEpoch\'>;',
+  },
+  {
     name: 'ChangeRequestActivity',
     declaration: 'export interface ChangeRequestActivity {\n    readonly items: readonly ChangeRequestActivityItem[];\n    readonly truncated: boolean;\n    readonly viewerCanComment: boolean;\n}',
   },
@@ -8195,18 +8734,6 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ChangeResult {\n    changed: boolean;\n    application: \'applied\' | \'restart-required\' | \'overridden\' | \'failed\' | \'cancelled\';\n    restartReason?: RestartReason;\n    stage: \'install\' | \'enable\' | \'remove\';\n    target: string;\n    enabled?: boolean;\n    error?: ManagementError;\n    warnings?: string[];\n    packageResult?: PackageResult;\n    bundle?: string;\n    version?: string;\n    pendingBuilds?: string[];\n    approvedBuilds?: string[];\n    registries?: Registry[];\n    failedAt?: \'registry\' | \'spec-host\';\n}',
   },
   {
-    name: 'ChatHistoryExport',
-    declaration: 'export type ChatHistoryExport = {\n    readonly status: \'no-chat-user\';\n} | {\n    readonly status: \'none\';\n} | {\n    readonly status: \'expired\';\n} | {\n    readonly status: \'queued\' | \'running\' | \'failed\';\n} | {\n    readonly status: \'finished\';\n    readonly downloadUrl: string;\n    readonly exportedAt: number;\n};',
-  },
-  {
-    name: 'ChatHistoryExportAccess',
-    declaration: 'export interface ChatHistoryExportAccess {\n    request(signal: AbortSignal): Promise<ChatHistoryExportRequestOutcome | null>;\n    read(signal: AbortSignal): Promise<ChatHistoryExport | null>;\n}',
-  },
-  {
-    name: 'ChatHistoryExportRequestOutcome',
-    declaration: 'export type ChatHistoryExportRequestOutcome = \'created\' | \'exists\' | \'no-chat-user\';',
-  },
-  {
     name: 'CheckpointRows',
     declaration: 'export type CheckpointRows = SessionStoredStateRows;',
   },
@@ -8221,6 +8748,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ClaimOutcome',
     declaration: 'export interface ClaimOutcome {\n    readonly claimed: number;\n    readonly skipped: number;\n}',
+  },
+  {
+    name: 'ClaimPairingTokenInput',
+    declaration: 'export interface ClaimPairingTokenInput {\n    readonly tokenId: string;\n    readonly machineId: MachineId;\n    readonly daemonPubHex: string;\n    readonly claimMac: string;\n    readonly claimNonce: string;\n    readonly handshakeHashHex: string;\n    readonly credentialSecret?: string;\n    readonly destroyEpoch?: number;\n}',
+  },
+  {
+    name: 'ClaimPairingTokenResult',
+    declaration: 'export type ClaimPairingTokenResult = {\n    readonly ok: true;\n    readonly record: StoredPairingTokenRecord;\n    readonly machineCredentialVerifier: CredentialVerifierHash;\n} | {\n    readonly ok: false;\n    readonly errorCode: \'PAIRING_TOKEN_INVALID\' | \'CLAIM_MAC_INVALID\' | \'DESTROY_EPOCH_STALE\' | \'MACHINE_REVOKED\' | \'CREDENTIAL_INVALID\';\n    readonly message: string;\n};',
   },
   {
     name: 'CliAccountDictionaries',
@@ -8261,6 +8796,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ClientIsolation',
     declaration: 'export type ClientIsolation = \'script\' | \'style\' | \'scriptandstyle\';',
+  },
+  {
+    name: 'ClientPreferencesChangedEvent',
+    declaration: 'export interface ClientPreferencesChangedEvent {\n    readonly serverRev: number;\n    readonly updatedKeys: readonly string[];\n    readonly removedKeys: readonly string[];\n    readonly updatedAt: number;\n}',
   },
   {
     name: 'CliOperationControl',
@@ -8579,6 +9118,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CordisRuntimeTreeReader {\n    getTree(): Promise<CordisRuntimeTree>;\n}',
   },
   {
+    name: 'CoreDisposer',
+    declaration: 'export type CoreDisposer = () => void;',
+  },
+  {
+    name: 'CoreDshFsService',
+    declaration: 'export interface CoreDshFsService {\n    registerSubpath(registration: DshFsSubpathRegistration): CoreDisposer;\n    validateWrite(uri: WritableDshFsUri, content: string, expectedRev?: number): DshFsValidationOutcome;\n    commitWrite(uri: WritableDshFsUri, content: string, expectedRev?: number): Promise<{\n        readonly committedRev: number;\n    }>;\n    handleRemoteRequest(machineId: MachineId, sessionId: string, request: RemoteDshFsRequest): Promise<RemoteDshFsResponse>;\n}',
+  },
+  {
+    name: 'CoreSessionLifecycleRecord',
+    declaration: 'export interface CoreSessionLifecycleRecord {\n    readonly sessionId: string;\n    readonly status: CoreSessionLifecycleStatus;\n    readonly machineId?: MachineId;\n    readonly reason?: string;\n    readonly updatedAtMs: number;\n}',
+  },
+  {
+    name: 'CoreSessionLifecycleStatus',
+    declaration: 'export type CoreSessionLifecycleStatus = \'idle\' | \'running\' | \'ready\' | \'needs_attention\' | \'queued_machine_offline\' | \'worker_leased\';',
+  },
+  {
     name: 'CotTranslationPreferences',
     declaration: 'export interface CotTranslationPreferences {\n    provider: TranslationProvider;\n    targetLanguage: string;\n}',
   },
@@ -8645,6 +9200,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'CredentialRef',
     declaration: 'export type CredentialRef = Branded<\'CredentialRef\'>;',
+  },
+  {
+    name: 'CredentialVerifierHash',
+    declaration: 'export type CredentialVerifierHash = Branded<\'CredentialVerifierHash\'>;',
   },
   {
     name: 'CronInput',
@@ -8719,6 +9278,46 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type CustomServerView = CustomServerStatus & {\n    readonly id: string;\n    readonly name: string;\n    readonly raw?: Readonly<Record<string, JsonValue>> | undefined;\n    readonly inherited: boolean;\n};',
   },
   {
+    name: 'DaemonArch',
+    declaration: 'export type DaemonArch = \'arm64\' | \'x64\';',
+  },
+  {
+    name: 'DaemonBroker',
+    declaration: 'export class DaemonBroker implements DaemonRegistryService {\n    readonly store: DaemonRegistryStore;\n    constructor(options: DaemonBrokerOptions = {});\n    setHubUrl(url: string): void;\n    getHubUrl(): string;\n    issuePairingToken(input: Omit<Extract<IssueStorePairingTokenInput, {\n        readonly kind: \'persistent\';\n    }>, \'hubUrl\'> & {\n        readonly hubUrl?: string;\n    } | Omit<Extract<IssueStorePairingTokenInput, {\n        readonly kind: \'ephemeral\';\n    }>, \'hubUrl\'> & {\n        readonly hubUrl?: string;\n    } | Omit<Extract<IssueStorePairingTokenInput, {\n        readonly kind: \'headless_ci\';\n    }>, \'hubUrl\'> & {\n        readonly hubUrl?: string;\n    }): StoreIssuedPairingToken;\n    getCandidateEpoch(machineId: MachineId): number;\n    confirmMachineSas(machineId: MachineId, expectedShortCode?: string): StoredMachineRecord;\n    getMinAuthEpoch(): number;\n    setMinAuthEpoch(epoch: number): void;\n    bindMachineSession(machineId: MachineId, sessionId: string): void;\n    unbindMachineSession(machineId: MachineId, sessionId: string): void;\n    handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void;\n    async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<boolean>;\n    listMachines(filter?: {\n        readonly status?: MachineOnlineStatus;\n        readonly tag?: string;\n    }): readonly MachineNode[];\n    getMachine(machineId: MachineId): MachineNode | undefined;\n    registerSandboxProvider(provider: SandboxProviderContract): Co /* …truncated — full shape in source */',
+  },
+  {
+    name: 'DaemonBrokerOptions',
+    declaration: 'export interface DaemonBrokerOptions {\n    readonly store?: DaemonRegistryStore;\n    readonly dataDir?: string;\n    readonly storeOptions?: DaemonRegistryStoreOptions;\n    readonly dshFs?: DshFsHostService;\n    readonly hubUrl?: string;\n    readonly heartbeat?: HeartbeatOptions;\n    readonly handshakeTimeoutMs?: number;\n    readonly maxPendingConnections?: number;\n    readonly maxPendingPerIp?: number;\n    readonly maxUpgradesPerMinutePerIp?: number;\n    readonly now?: () => number;\n}',
+  },
+  {
+    name: 'DaemonExecutionTier',
+    declaration: 'export type DaemonExecutionTier = \'exec\' | \'runner\';',
+  },
+  {
+    name: 'DaemonPermission',
+    declaration: 'export type DaemonPermission = \'fs.read\' | \'fs.write\' | \'subprocess.exec\' | \'sandbox.run\' | \'git.read\' | \'git.write\' | \'worktree.manage\' | \'pty.attach\' | \'lsp.run\' | \'mcp.stdio\' | \'ptc.eval\' | \'jobs.manage\' | \'acp.run\' | \'desktop.gui\';',
+  },
+  {
+    name: 'DaemonPlatform',
+    declaration: 'export type DaemonPlatform = \'darwin\' | \'linux\' | \'win32\';',
+  },
+  {
+    name: 'DaemonRegistryService',
+    declaration: 'export interface DaemonRegistryService {\n    listMachines(filter?: {\n        readonly status?: MachineOnlineStatus;\n        readonly tag?: string;\n    }): readonly MachineNode[];\n    getMachine(machineId: MachineId): MachineNode | undefined;\n    registerSandboxProvider(provider: SandboxProviderContract): CoreDisposer;\n    getSandboxProvider(providerId: string): SandboxProviderContract | undefined;\n    dispatchRpc(machineId: MachineId, request: ExecutionWorldRpcRequest, signal?: AbortSignal): Promise<ExecutionWorldRpcResponse>;\n    openRpcStream(machineId: MachineId, request: ExecutionWorldRpcRequest, onEvent: (event: ExecutionWorldRpcStreamEvent) => void, signal?: AbortSignal): Promise<ExecutionWorldRpcResponse>;\n    issuePolicyEnvelope(input: IssuePolicyEnvelopeInput): Promise<ExecutionPolicyEnvelope>;\n    mintDirectAttachTicket(input: MintDirectAttachTicketInput): Promise<DirectAttachTicket>;\n    revokeMachine(machineId: MachineId, reason?: string): Promise<void>;\n    onMachineChange(listener: (event: MachineNodeChangeEvent) => void): CoreDisposer;\n}',
+  },
+  {
+    name: 'DaemonRegistryStore',
+    declaration: 'export class DaemonRegistryStore {\n    constructor(options: DaemonRegistryStoreOptions = {});\n    getIdentity(): HubIdentity;\n    getPublicIdentity(): PublicHubIdentity;\n    issueToken(input: IssueStorePairingTokenInput): StoreIssuedPairingToken;\n    getToken(tokenId: string): StoredPairingTokenRecord | undefined;\n    listTokens(): readonly StoredPairingTokenRecord[];\n    revokeToken(tokenId: string): boolean;\n    claimPairingToken(input: ClaimPairingTokenInput): ClaimPairingTokenResult;\n    saveMachine(record: StoredMachineRecord): void;\n    getMachineRecord(machineId: MachineId): StoredMachineRecord | undefined;\n    listMachineRecords(): readonly StoredMachineRecord[];\n    updateMachineStatus(machineId: MachineId, status: MachineOnlineStatus, patch: Partial<Pick<MachineNode, \'carrierEpoch\' | \'rttMs\' | \'lastSeenAtMs\' | \'activeEndpoint\'>> = {}): StoredMachineRecord | undefined;\n    verifyReconnect(machineId: MachineId, daemonEd25519PubHex: string, credentialSecret: string | undefined, destroyEpoch?: number): VerifyReconnectResult;\n    recordPendingSas(pending: PendingSasRecord): void;\n    getPendingSas(machineId: MachineId): PendingSasRecord | undefined;\n    confirmSas(machineId: MachineId, expectedShortCode?: string): StoredMachineRecord;\n    revokeMachine(machineId: MachineId, reason?: string, destroyEpoch?: number): StoredMachineRecord | undefined;\n    recordDestroyEpochTombstone(machineId: MachineId, destroyEpoch: number): void;\n    getDestroyEpochTombstone(machineId: Mac /* …truncated — full shape in source */',
+  },
+  {
+    name: 'DaemonRegistryStoreOptions',
+    declaration: 'export interface DaemonRegistryStoreOptions {\n    readonly dataDir?: string;\n    readonly hubId?: string;\n    readonly now?: () => number;\n}',
+  },
+  {
+    name: 'DaemonSandboxCapability',
+    declaration: 'export type DaemonSandboxCapability = \'seatbelt\' | \'bwrap_landlock\' | \'windows_acl\' | \'none\';',
+  },
+  {
     name: 'DailyInput',
     declaration: 'export interface DailyInput {\n    readonly time: string;\n    readonly time_zone: string;\n}',
   },
@@ -8743,6 +9342,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface DeepSeekAuthConnection {\n    readonly baseURL: string;\n    readonly reference?: CredentialRef;\n    readonly owner?: string;\n}',
   },
   {
+    name: 'DeepSeekAuthCredential',
+    declaration: 'export interface DeepSeekAuthCredential {\n    readonly headers: Readonly<Record<string, string>>;\n    readonly credentialHeaders?: Readonly<Record<string, string>> | undefined;\n    reject(): Promise<void>;\n    readonly revoked: AbortSignal;\n}',
+  },
+  {
     name: 'DeepSeekAuthDestination',
     declaration: 'export type DeepSeekAuthDestination = {\n    readonly path: string;\n} | {\n    readonly url: string;\n};',
   },
@@ -8757,6 +9360,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'DeepSeekAuthRequest',
     declaration: 'export interface DeepSeekAuthRequest {\n    readonly consumer: string;\n    readonly accepts: readonly DeepSeekAuthKind[];\n    readonly billing?: DeepSeekAuthBilling;\n    readonly route?: string | undefined;\n    readonly destination: DeepSeekAuthDestination;\n    readonly connections?: Readonly<Partial<Record<DeepSeekAuthKind, DeepSeekAuthConnection>>>;\n    readonly apiKeyHeaders?: readonly DeepSeekApiKeyHeader[];\n}',
+  },
+  {
+    name: 'DeepSeekAuthSource',
+    declaration: 'export interface DeepSeekAuthSource {\n    readonly kind: DeepSeekAuthKind;\n    resolve(endpoint: string): Promise<DeepSeekAuthCredential | undefined>;\n}',
   },
   {
     name: 'DeepSeekAuthUnresolved',
@@ -8777,6 +9384,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'DesktopFileOpenValue',
     declaration: 'export interface DesktopFileOpenValue {\n    readonly opened: true;\n}',
+  },
+  {
+    name: 'DestroyEpoch',
+    declaration: 'export type DestroyEpoch = BrandedNumber<\'DestroyEpoch\'>;',
   },
   {
     name: 'DeveloperMessage',
@@ -8891,6 +9502,26 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface DiffResultView {\n    card: \'diff\';\n    title?: string;\n    diffs: FileDiff[];\n}',
   },
   {
+    name: 'DirectAttachEndpointKind',
+    declaration: 'export type DirectAttachEndpointKind = \'local_ipc\' | \'tailscale_direct\' | \'lan_direct\';',
+  },
+  {
+    name: 'DirectAttachScope',
+    declaration: 'export type DirectAttachScope = {\n    readonly kind: \'pty\';\n    readonly ptyId: string;\n} | {\n    readonly kind: \'workspace_files\';\n    readonly workspaceRoot: string;\n    readonly readOnly: boolean;\n};',
+  },
+  {
+    name: 'DirectAttachTicket',
+    declaration: 'export interface DirectAttachTicket {\n    readonly payload: DirectAttachTicketPayload;\n    readonly signatureB64Url: Ed25519SignatureB64Url;\n}',
+  },
+  {
+    name: 'DirectAttachTicketId',
+    declaration: 'export type DirectAttachTicketId = Branded<\'DirectAttachTicketId\'>;',
+  },
+  {
+    name: 'DirectAttachTicketPayload',
+    declaration: 'export interface DirectAttachTicketPayload {\n    readonly v: 1;\n    readonly ticketId: DirectAttachTicketId;\n    readonly hubId: HubId;\n    readonly machineId: MachineId;\n    readonly authEpoch: number;\n    readonly clientSessionId: string;\n    readonly scope: DirectAttachScope;\n    readonly allowedEndpoints: readonly DirectAttachEndpointKind[];\n    readonly issuedAtMs: number;\n    readonly expiresAtMs: number;\n}',
+  },
+  {
     name: 'DirectoryEntry',
     declaration: 'export interface DirectoryEntry {\n    name: string;\n    path: string;\n    hidden: boolean;\n}',
   },
@@ -8921,6 +9552,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'DirectoryResource',
     declaration: 'export interface DirectoryResource {\n    readonly kind: \'dir\';\n    readonly path: string;\n}',
+  },
+  {
+    name: 'DirectTailscaleHint',
+    declaration: 'export interface DirectTailscaleHint {\n    readonly tailscaleIp: string;\n    readonly port: number;\n}',
   },
   {
     name: 'DocumentRenderer',
@@ -8987,6 +9622,38 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type DshEnvironmentKey = `${typeof DSH_ENV_PREFIX}${string}`;',
   },
   {
+    name: 'DshFsArea',
+    declaration: 'export type DshFsArea = \'fs\' | \'ro\' | \'run\';',
+  },
+  {
+    name: 'DshFsChangeEvent',
+    declaration: 'export interface DshFsChangeEvent {\n    readonly domain: string;\n    readonly kind?: string;\n    readonly id?: string;\n    readonly rev?: number;\n    readonly ts: number;\n}',
+  },
+  {
+    name: 'DshFsConfig',
+    declaration: 'export interface DshFsConfig {\n    readonly dshHome?: string;\n    readonly fsRoot?: string;\n    readonly roRoot?: string;\n    readonly runRoot?: string;\n}',
+  },
+  {
+    name: 'DshFsHostService',
+    declaration: 'export class DshFsHostService implements CoreDshFsService {\n    readonly roots: ResolvedDshFsRoots;\n    constructor(config: DshFsConfig = {});\n    registerSubpath(registration: DshFsSubpathRegistration): CoreDisposer;\n    registerMount(descriptor: DshFsMountDescriptor): CoreDisposer;\n    listMounts(): readonly DshFsMountDescriptor[];\n    onChange(listener: (event: DshFsChangeEvent) => void): CoreDisposer;\n    emitChange(event: Omit<DshFsChangeEvent, \'ts\'>): void;\n    handleSseRequest(req: IncomingMessage, res: ServerResponse): void;\n    closeSse(): void;\n    validateWrite(uri: string, content: string, expectedRev?: number): DshFsValidationOutcome;\n    async commitWrite(uri: string, content: string, expectedRev?: number): Promise<{\n        readonly committedRev: number;\n    }>;\n    async read(uri: string, options: {\n        readonly offset?: number;\n        readonly limit?: number;\n    } = {}): Promise<{\n        readonly content: string;\n        readonly rev?: number;\n    }>;\n    async list(uri: string): Promise<readonly RemoteDshFsEntry[]>;\n    async handleRemoteRequest(_machineId: MachineId, sessionId: string, request: RemoteDshFsRequest): Promise<RemoteDshFsResponse>;\n}',
+  },
+  {
+    name: 'DshFsMountDescriptor',
+    declaration: 'export interface DshFsMountDescriptor {\n    readonly id: string;\n    readonly area: DshFsArea;\n    readonly mountPath: string;\n    readonly description: string;\n    readonly schemaPath?: string;\n    readonly readOnly?: boolean;\n}',
+  },
+  {
+    name: 'DshFsSubpathRegistration',
+    declaration: 'export interface DshFsSubpathRegistration {\n    readonly area: DshFsArea;\n    readonly subpath: string;\n    readonly validateWrite?: (uri: WritableDshFsUri, content: string, expectedRev?: number) => DshFsValidationOutcome;\n    readonly onCommit?: (uri: WritableDshFsUri, committedRev: number) => void;\n}',
+  },
+  {
+    name: 'DshFsUri',
+    declaration: 'export type DshFsUri = `dshfs://${DshFsArea}/${string}`;',
+  },
+  {
+    name: 'DshFsValidationOutcome',
+    declaration: 'export type DshFsValidationOutcome = {\n    readonly ok: true;\n} | {\n    readonly ok: false;\n    readonly code: \'DSH_FS_VALIDATION_FAILED\' | \'DSH_FS_CONFLICT\' | \'DSH_FS_FORBIDDEN\';\n    readonly message: string;\n    readonly allowed?: readonly string[];\n    readonly latestRev?: number;\n};',
+  },
+  {
     name: 'DynamicCordisPackage',
     declaration: 'export interface DynamicCordisPackage {\n    pluginId: CordisDynamicPluginId;\n    packageId: CordisDynamicPackageId;\n    pluginRunId: CordisDynamicPluginRunId;\n    name: string;\n}',
   },
@@ -9001,6 +9668,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'DynamicCordisRunRequest',
     declaration: 'export interface DynamicCordisRunRequest {\n    requestId: ApprovalRequestId;\n    agentId: SessionId;\n    pluginId: CordisDynamicPluginId;\n    packageId: CordisDynamicPackageId;\n    mode: CordisDynamicRunMode;\n    name: string;\n    purpose: string;\n    requiresApproval: boolean;\n}',
+  },
+  {
+    name: 'Ed25519KeyPair',
+    declaration: 'export interface Ed25519KeyPair {\n    readonly publicKeyHex: string;\n    readonly privateKeyPem: string;\n    readonly publicKeySpkiDer: Buffer;\n}',
+  },
+  {
+    name: 'Ed25519PublicKeyB64',
+    declaration: 'export type Ed25519PublicKeyB64 = Branded<\'Ed25519PublicKeyB64\'>;',
+  },
+  {
+    name: 'Ed25519SignatureB64Url',
+    declaration: 'export type Ed25519SignatureB64Url = Branded<\'Ed25519SignatureB64Url\'>;',
   },
   {
     name: 'EditGoalRequest',
@@ -9044,7 +9723,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'EnvironmentResourcesCheckValue',
-    declaration: 'export interface EnvironmentResourcesCheckValue {\n    readonly unavailable: readonly EnvironmentResource[];\n}',
+    declaration: 'export interface EnvironmentResourcesCheckValue {\n    readonly unavailable: readonly EnvironmentResource[];\n    readonly insideInstallationDirectory?: readonly EnvironmentResource[];\n}',
   },
   {
     name: 'EnvironmentStore',
@@ -9052,7 +9731,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'EnvironmentUpdateRequest',
-    declaration: 'export interface EnvironmentUpdateRequest {\n    readonly environmentId: EnvironmentId;\n    readonly resources: readonly EnvironmentResource[];\n}',
+    declaration: 'export interface EnvironmentUpdateRequest {\n    readonly environmentId: EnvironmentId;\n    readonly resources: readonly EnvironmentResource[];\n    readonly acceptInstallationDirectory?: boolean;\n}',
   },
   {
     name: 'EnvironmentValue',
@@ -9061,6 +9740,26 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'EnvironmentView',
     declaration: 'export interface EnvironmentView {\n    readonly environmentId: EnvironmentId;\n    readonly resources: readonly EnvironmentResource[];\n    readonly createdAt: string;\n    readonly updatedAt: string;\n}',
+  },
+  {
+    name: 'EphemeralJoinEnv',
+    declaration: 'export interface EphemeralJoinEnv {\n    readonly DSH_HUB_URL: `https://${string}`;\n    readonly DSH_JOIN_TOKEN: `dshj_v1_${string}`;\n    readonly DSH_DAEMON_MODE: \'ephemeral\';\n    readonly DSH_IDLE_SHUTDOWN_SEC: `${number}`;\n    readonly DSH_MACHINE_TAGS?: string;\n}',
+  },
+  {
+    name: 'EphemeralSandboxManager',
+    declaration: 'export class EphemeralSandboxManager implements SandboxProviderContract {\n    readonly providerId: string;\n    get supportsPauseResume(): boolean;\n    constructor(options: EphemeralSandboxManagerOptions);\n    get archiveDir(): string;\n    registerAdapter(adapter: SandboxProviderAdapter): CoreDisposer;\n    getAdapter(providerId: string): SandboxProviderAdapter | undefined;\n    listAdapterIds(): readonly string[];\n    onLifecycleEvent(listener: (event: SandboxLifecycleEvent) => void): CoreDisposer;\n    getDestroyEpochTombstone(machineId: MachineId): number | undefined;\n    async createSandbox(spec: EphemeralSandboxSpec = {}): Promise<SandboxInstanceRecord>;\n    async create(spec: SandboxCreateSpec): Promise<SandboxProviderRef>;\n    validateJoinAttempt(sandboxIdOrMachineId: string, incomingEpoch: number, nowMs: number = this.#now()): SandboxJoinValidationResult;\n    markRunning(sandboxIdOrMachineId: string, incomingEpoch?: number): SandboxInstanceRecord;\n    recordActivity(sandboxIdOrMachineId: string, nowMs: number = this.#now()): SandboxInstanceRecord;\n    acquireStepLease(sandboxId: string, leaseId?: string): string;\n    releaseStepLease(sandboxId: string, leaseId: string): boolean;\n    async sleep(sandboxId: string): Promise<SandboxInstanceRecord>;\n    async pause(ref: SandboxProviderRef, destroyEpoch: DestroyEpoch): Promise<void>;\n    async wake(sandboxId: string): Promise<SandboxInstanceRecord>;\n    async resume(ref: SandboxProviderRef, destroyEpoch: DestroyEpoch): Promise /* …truncated — full shape in source */',
+  },
+  {
+    name: 'EphemeralSandboxManagerOptions',
+    declaration: 'export interface EphemeralSandboxManagerOptions {\n    readonly daemonRegistry: SandboxDaemonRegistryBackend;\n    readonly hubUrl?: string;\n    readonly archiveDir?: string;\n    readonly archiveTtlMs?: number;\n    readonly defaultProviderId?: string;\n    readonly adapters?: readonly SandboxProviderAdapter[];\n    readonly defaultIdleSleepMs?: number;\n    readonly defaultTtlMs?: number;\n    readonly maxDestroyRetries?: number;\n    readonly destroyRetryDelayMs?: number;\n    readonly archiveRpcTimeoutMs?: number;\n    readonly patchExporter?: SandboxPatchExporter;\n    readonly onRevokeLease?: (sandboxId: string, leaseId: string) => Promise<void> | void;\n    readonly allowLoopbackHubUrl?: boolean;\n    readonly now?: () => number;\n}',
+  },
+  {
+    name: 'EphemeralSandboxSpec',
+    declaration: 'export interface EphemeralSandboxSpec {\n    readonly providerId?: string;\n    readonly imageRef?: string;\n    readonly machineId?: MachineId;\n    readonly hubUrl?: string;\n    readonly workspacePath?: string;\n    readonly idleSleepMs?: number;\n    readonly ttlMs?: number;\n    readonly cpuMillis?: number;\n    readonly memoryMiB?: number;\n    readonly tags?: readonly string[];\n    readonly permissionCeiling?: readonly DaemonPermission[];\n    readonly labels?: Readonly<Record<string, string>>;\n    readonly exportPatch?: SandboxPatchExporter;\n}',
+  },
+  {
+    name: 'EphemeralTokenState',
+    declaration: 'export type EphemeralTokenState = \'issued\' | \'consumed\' | \'expired\' | \'invalidated\';',
   },
   {
     name: 'EpochHeader',
@@ -9215,6 +9914,50 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ExecHostValue = undefined | null | boolean | number | bigint | string | object;',
   },
   {
+    name: 'ExecutionPolicyEnvelope',
+    declaration: 'export interface ExecutionPolicyEnvelope {\n    readonly payload: ExecutionPolicyPayload;\n    readonly signerHubEd25519PubB64: Ed25519PublicKeyB64;\n    readonly signatureB64Url: Ed25519SignatureB64Url;\n}',
+  },
+  {
+    name: 'ExecutionPolicyPayload',
+    declaration: 'export interface ExecutionPolicyPayload {\n    readonly v: 1;\n    readonly policyId: string;\n    readonly hubId: HubId;\n    readonly machineId: MachineId;\n    readonly sessionId: string;\n    readonly turnId?: string;\n    readonly grantTier: GrantTier;\n    readonly workspaceRoot: string;\n    readonly writePaths: readonly string[];\n    readonly readOnlyPaths?: readonly string[];\n    readonly allowNetwork: boolean;\n    readonly stepCredentialLeases: readonly StepCredentialLease[];\n    readonly nmemEnvScrub: NmemEnvScrub;\n    readonly issuedAtMs: number;\n    readonly expiresAtMs: number;\n}',
+  },
+  {
+    name: 'ExecutionWorldRpcCall',
+    declaration: 'export type ExecutionWorldRpcCall = {\n    readonly domain: \'fs\';\n    readonly method: \'fs.read\';\n    readonly params: {\n        readonly path: string;\n        readonly offsetLine?: number;\n        readonly limitLines?: number;\n    };\n} | {\n    readonly domain: \'fs\';\n    readonly method: \'fs.write\';\n    readonly params: {\n        readonly path: string;\n        readonly content: string;\n        readonly expectedVersion?: FsVersion;\n    };\n} | {\n    readonly domain: \'fs\';\n    readonly method: \'fs.stat\';\n    readonly params: {\n        readonly path: string;\n    };\n} | {\n    readonly domain: \'fs\';\n    readonly method: \'fs.listDir\';\n    readonly params: {\n        readonly path: string;\n        readonly limit?: number;\n    };\n} | {\n    readonly domain: \'fs\';\n    readonly method: \'fs.search\';\n    readonly params: {\n        readonly rootPath: string;\n        readonly pattern: string;\n        readonly glob?: string;\n        readonly maxMatches?: number;\n    };\n} | {\n    readonly domain: \'fs\';\n    readonly method: \'fs.patch\';\n    readonly params: {\n        readonly path: string;\n        readonly unifiedDiff: string;\n        readonly expectedVersion?: FsVersion;\n    };\n} | {\n    readonly domain: \'subprocess\';\n    readonly method: \'subprocess.exec\';\n    readonly params: {\n        readonly command: string;\n        readonly args: readonly string[];\n        readonly cwd: string;\n        readonly env?: Readonly<Record<string, string>>;\n        readonly timeoutMs?: number;\n        readonly str /* …truncated — full shape in source */',
+  },
+  {
+    name: 'ExecutionWorldRpcError',
+    declaration: 'export interface ExecutionWorldRpcError {\n    readonly code: ExecutionWorldRpcErrorCode;\n    readonly message: string;\n    readonly retryable: boolean;\n}',
+  },
+  {
+    name: 'ExecutionWorldRpcErrorCode',
+    declaration: 'export type ExecutionWorldRpcErrorCode = \'POLICY_SIGNATURE_INVALID\' | \'POLICY_EXPIRED\' | \'POLICY_DENIED\' | \'NOT_FOUND\' | \'VERSION_CONFLICT\' | \'TIMEOUT\' | \'CANCELLED\' | \'UNSUPPORTED_CAPABILITY\' | \'INTERNAL_ERROR\';',
+  },
+  {
+    name: 'ExecutionWorldRpcRequest',
+    declaration: 'export type ExecutionWorldRpcRequest = ExecutionWorldRpcCall & {\n    readonly requestId: string;\n    readonly policyEnvelope: ExecutionPolicyEnvelope;\n};',
+  },
+  {
+    name: 'ExecutionWorldRpcResponse',
+    declaration: 'export type ExecutionWorldRpcResponse = {\n    readonly ok: true;\n    readonly requestId: string;\n    readonly result: ExecutionWorldRpcResult;\n} | {\n    readonly ok: false;\n    readonly requestId: string;\n    readonly error: ExecutionWorldRpcError;\n};',
+  },
+  {
+    name: 'ExecutionWorldRpcResult',
+    declaration: 'export type ExecutionWorldRpcResult = {\n    readonly kind: \'json\';\n    readonly payloadJson: string;\n    readonly spill?: SpillLocator;\n} | {\n    readonly kind: \'fs_read\';\n    readonly content: string;\n    readonly version: FsVersion;\n    readonly truncated: boolean;\n} | {\n    readonly kind: \'fs_write\';\n    readonly version: FsVersion;\n} | {\n    readonly kind: \'git_probe_fact\';\n    readonly fact: GitFactProbeResult;\n} | {\n    readonly kind: \'subprocess_exit\';\n    readonly exitCode: number | null;\n    readonly signal: string | null;\n    readonly spill?: SpillLocator;\n} | {\n    readonly kind: \'pty_spawned\';\n    readonly ptyId: string;\n    readonly streamId: number;\n    readonly protocolVersion: typeof PTY_V10_PROTOCOL_VERSION;\n} | {\n    readonly kind: \'ack\';\n};',
+  },
+  {
+    name: 'ExecutionWorldRpcStreamEvent',
+    declaration: 'export type ExecutionWorldRpcStreamEvent = {\n    readonly kind: \'subprocess_output\';\n    readonly requestId: string;\n    readonly channel: \'stdout\' | \'stderr\';\n    readonly chunk: Uint8Array;\n    readonly seq: number;\n} | {\n    readonly kind: \'pty_v10_frame\';\n    readonly requestId: string;\n    readonly header: PtyV10FrameHeader;\n    readonly payload: Uint8Array;\n} | {\n    readonly kind: \'lsp_notification\';\n    readonly requestId: string;\n    readonly serverId: string;\n    readonly lspMethod: string;\n    readonly payloadJson: string;\n} | {\n    readonly kind: \'ptc_master_callback\';\n    readonly requestId: string;\n    readonly callbackId: string;\n    readonly dshFsRequest?: RemoteDshFsRequest;\n    readonly masterToolCall?: {\n        readonly toolName: string;\n        readonly argsJson: string;\n    };\n} | {\n    readonly kind: \'job_output\';\n    readonly requestId: string;\n    readonly jobId: string;\n    readonly chunk: Uint8Array;\n    readonly nextOffset: number;\n} | {\n    readonly kind: \'acp_event\';\n    readonly requestId: string;\n    readonly agentInstanceId: string;\n    readonly eventJson: string;\n} | {\n    readonly kind: \'stream_end\';\n    readonly requestId: string;\n    readonly reason: \'completed\' | \'cancelled\' | \'error\';\n    readonly error?: ExecutionWorldRpcError;\n};',
+  },
+  {
+    name: 'ExportedSandboxPatch',
+    declaration: 'export interface ExportedSandboxPatch {\n    readonly patch: string;\n    readonly headSha?: string | null;\n    readonly workspacePath?: string;\n}',
+  },
+  {
+    name: 'FenceLeaseResult',
+    declaration: 'export interface FenceLeaseResult {\n    readonly state: Extract<SessionLeaseState, {\n        readonly state: \'master_owned\';\n    }>;\n    readonly fencedEpoch: LeaseEpoch;\n    readonly nextEpoch: LeaseEpoch;\n    readonly reason: SessionLeaseFenceReason;\n    readonly llmRevoke: RevokeSessionLeasesResult;\n    readonly stepCredRevoke: SessionStepCredentialRevokeSummary;\n}',
+  },
+  {
     name: 'FiberState',
     declaration: 'export const enum FiberState {\n    PENDING,\n    LOADING,\n    ACTIVE,\n    FAILED,\n    DISPOSED,\n    UNLOADING\n}',
   },
@@ -9240,7 +9983,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'FileSystem',
-    declaration: 'export abstract class FileSystem extends Service {\n    constructor(ctx: Context);\n    watch(target: FsTarget, changed: (error?: Error) => void, signal: AbortSignal): Promise<() => Promise<void>>;\n    get sandboxMode(): SandboxMode | undefined;\n    abstract resolve(path: string, opts?: {\n        cwd?: string;\n        signal?: AbortSignal;\n    }): Promise<FsTarget>;\n    abstract processPath(target: FsTarget): string;\n    processPathFromHostPath(hostPath: string): string | undefined;\n    abstract fileUrl(target: FsTarget): string;\n    abstract contains(parent: FsTarget, child: FsTarget): boolean;\n    abstract stat(target: FsTarget, signal?: AbortSignal): Promise<FsInfo | undefined>;\n    abstract lstat(path: string, opts?: {\n        cwd?: string;\n    }, signal?: AbortSignal): Promise<FsPathInfo | undefined>;\n    abstract readText(target: FsTarget, signal?: AbortSignal): Promise<string>;\n    abstract streamText(target: FsTarget, signal?: AbortSignal): Promise<AsyncIterable<string>>;\n    abstract readBytes(target: FsTarget, signal: AbortSignal | undefined, maxBytes: number): Promise<Uint8Array>;\n    abstract readByteRange(target: FsTarget, range: {\n        offset: number;\n        length: number;\n    }, signal?: AbortSignal): Promise<Uint8Array>;\n    abstract listDir(target: FsTarget, signal?: AbortSignal): Promise<FsDirEntry[]>;\n    abstract writeText(target: FsTarget, content: string, expected?: FsWriteIntent, signal?: AbortSignal, sandboxPolicy?: SandboxExecutionPolicy): Promise< /* …truncated — full shape in source */',
+    declaration: 'export abstract class FileSystem extends Service {\n    constructor(ctx: Context);\n    watch(target: FsTarget, changed: (error?: Error) => void, signal: AbortSignal): Promise<() => Promise<void>>;\n    get sandboxMode(): SandboxMode | undefined;\n    abstract resolve(path: string, opts?: {\n        cwd?: string;\n        signal?: AbortSignal;\n    }): Promise<FsTarget>;\n    abstract processPath(target: FsTarget): string;\n    processPathFromHostPath(hostPath: string): string | undefined;\n    abstract fileUrl(target: FsTarget): string;\n    abstract contains(parent: FsTarget, child: FsTarget): boolean;\n    abstract stat(target: FsTarget, signal?: AbortSignal): Promise<FsInfo | undefined>;\n    abstract lstat(path: string, opts?: {\n        cwd?: string;\n    }, signal?: AbortSignal): Promise<FsPathInfo | undefined>;\n    abstract readText(target: FsTarget, signal?: AbortSignal): Promise<string>;\n    abstract streamText(target: FsTarget, signal?: AbortSignal): Promise<AsyncIterable<string>>;\n    abstract readBytes(target: FsTarget, signal: AbortSignal | undefined, maxBytes: number): Promise<Uint8Array>;\n    abstract readByteRange(target: FsTarget, range: {\n        offset: number;\n        length: number;\n    }, signal?: AbortSignal): Promise<Uint8Array>;\n    abstract listDir(target: FsTarget, signal?: AbortSignal): Promise<FsDirEntry[]>;\n    abstract writeText(target: FsTarget, content: string, options: FsWriteOptions, signal?: AbortSignal, sandboxPolicy?: SandboxExecutionPolicy): Promise<F /* …truncated — full shape in source */',
   },
   {
     name: 'FileUploadReceiptId',
@@ -9699,6 +10442,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ForkSetupHook = (agentCtx: Context, agent: Agent) => void | Promise<void>;',
   },
   {
+    name: 'FsCreateMode',
+    declaration: 'export type FsCreateMode = 0o000 | 0o001 | 0o002 | 0o003 | 0o004 | 0o005 | 0o006 | 0o007 | 0o010 | 0o011 | 0o012 | 0o013 | 0o014 | 0o015 | 0o016 | 0o017 | 0o020 | 0o021 | 0o022 | 0o023 | 0o024 | 0o025 | 0o026 | 0o027 | 0o030 | 0o031 | 0o032 | 0o033 | 0o034 | 0o035 | 0o036 | 0o037 | 0o040 | 0o041 | 0o042 | 0o043 | 0o044 | 0o045 | 0o046 | 0o047 | 0o050 | 0o051 | 0o052 | 0o053 | 0o054 | 0o055 | 0o056 | 0o057 | 0o060 | 0o061 | 0o062 | 0o063 | 0o064 | 0o065 | 0o066 | 0o067 | 0o070 | 0o071 | 0o072 | 0o073 | 0o074 | 0o075 | 0o076 | 0o077 | 0o100 | 0o101 | 0o102 | 0o103 | 0o104 | 0o105 | 0o106 | 0o107 | 0o110 | 0o111 | 0o112 | 0o113 | 0o114 | 0o115 | 0o116 | 0o117 | 0o120 | 0o121 | 0o122 | 0o123 | 0o124 | 0o125 | 0o126 | 0o127 | 0o130 | 0o131 | 0o132 | 0o133 | 0o134 | 0o135 | 0o136 | 0o137 | 0o140 | 0o141 | 0o142 | 0o143 | 0o144 | 0o145 | 0o146 | 0o147 | 0o150 | 0o151 | 0o152 | 0o153 | 0o154 | 0o155 | 0o156 | 0o157 | 0o160 | 0o161 | 0o162 | 0o163 | 0o164 | 0o165 | 0o166 | 0o167 | 0o170 | 0o171 | 0o172 | 0o173 | 0o174 | 0o175 | 0o176 | 0o177 | 0o200 | 0o201 | 0o202 | 0o203 | 0o204 | 0o205 | 0o206 | 0o207 | 0o210 | 0o211 | 0o212 | 0o213 | 0o214 | 0o215 | 0o216 | 0o217 | 0o220 | 0o221 | 0o222 | 0o223 | 0o224 | 0o225 | 0o226 | 0o227 | 0o230 | 0o231 | 0o232 | 0o233 | 0o234 | 0o235 | 0o236 | 0o237 | 0o240 | 0o241 | 0o242 | 0o243 | 0o244 | 0o245 | 0o246 | 0o247 | 0o250 | 0o251 | 0o252 | 0o253 | 0o254 | 0o255 | 0o256 | 0o257 | 0o260 | 0o261 | 0o262 | 0o263 | 0o264 | 0o265 | 0o266 | 0o267 | 0 /* …truncated — full shape in source */',
+  },
+  {
     name: 'FsDeleteOutcome',
     declaration: 'export interface FsDeleteOutcome {\n    before: string | null;\n}',
   },
@@ -9747,16 +10494,16 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type FsTargetKey = Branded<\'FsTargetKey\'>;',
   },
   {
-    name: 'FsVersion',
-    declaration: 'export type FsVersion = Branded<\'FsVersion\'>;',
-  },
-  {
     name: 'FsWriteBytesOutcome',
     declaration: 'export interface FsWriteBytesOutcome {\n    operation: \'create\' | \'update\';\n    version: FsVersion;\n}',
   },
   {
     name: 'FsWriteIntent',
     declaration: 'export type FsWriteIntent = {\n    kind: \'createIfAbsent\';\n} | {\n    kind: \'replaceIfVersion\';\n    version: FsVersion;\n};',
+  },
+  {
+    name: 'FsWriteOptions',
+    declaration: 'export interface FsWriteOptions {\n    readonly createMode: FsCreateMode;\n    readonly expected?: FsWriteIntent | undefined;\n}',
   },
   {
     name: 'FsWriteOutcome',
@@ -9773,6 +10520,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'GenericResultView',
     declaration: 'export interface GenericResultView {\n    card: \'generic\';\n    title?: string;\n    content?: ContentBlock[];\n}',
+  },
+  {
+    name: 'GitFactProbeResult',
+    declaration: 'export interface GitFactProbeResult {\n    readonly repoRoot: string;\n    readonly branch: string | null;\n    readonly headSha: string | null;\n    readonly dirty: boolean;\n    readonly ahead: number;\n    readonly behind: number;\n    readonly hasUntracked: boolean;\n    readonly mergeInProgress: boolean;\n}',
   },
   {
     name: 'GoalActivation',
@@ -9819,8 +10570,16 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface GrantRecord {\n    readonly kind: \'grant\';\n    readonly payload: unknown;\n}',
   },
   {
+    name: 'GrantTier',
+    declaration: 'export type GrantTier = \'read_only\' | \'workspace_write\' | \'edit_verify\' | \'full_access\';',
+  },
+  {
     name: 'HarnessError',
     declaration: 'export class HarnessError extends Error {\n    readonly code: string;\n    constructor(message: string, code: string, options?: ErrorOptions);\n}',
+  },
+  {
+    name: 'HeartbeatOptions',
+    declaration: 'export interface HeartbeatOptions {\n    readonly pingIntervalMs?: number;\n    readonly pingTimeoutMs?: number;\n    readonly maxConsecutiveMisses?: number;\n    readonly wakeDriftGraceMs?: number;\n    readonly gracefulShutdownFenceMs?: number;\n}',
   },
   {
     name: 'HookBudget',
@@ -9857,6 +10616,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'HostResolver',
     declaration: 'export type HostResolver = (hostname: string) => Promise<readonly string[]>;',
+  },
+  {
+    name: 'HubId',
+    declaration: 'export type HubId = Branded<\'HubId\'>;',
+  },
+  {
+    name: 'HubIdentity',
+    declaration: 'export interface HubIdentity {\n    readonly hubId: HubId;\n    readonly ed25519: Ed25519KeyPair;\n    readonly x25519: X25519KeyPair;\n    readonly createdAtMs: number;\n}',
   },
   {
     name: 'ImActivity',
@@ -10375,6 +11142,38 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface InvokeRemoteRequest {\n    readonly namespace: string;\n    readonly method: string;\n    readonly args: Readonly<Record<string, unknown>>;\n    readonly uplink?: AsyncIterable<unknown>;\n    readonly uplinkWindow?: RemoteUplinkWindow | undefined;\n    readonly peer: PeerScope;\n    readonly signal?: AbortSignal;\n}',
   },
   {
+    name: 'InvokeRpcOptions',
+    declaration: 'export interface InvokeRpcOptions {\n    readonly policyEnvelope?: ExecutionPolicyEnvelope;\n    readonly policy?: InvokeRpcPolicyOptions;\n    readonly stepLease?: StepCredentialLease;\n    readonly timeoutMs?: number;\n    readonly signal?: AbortSignal;\n    readonly onStream?: (frame: RpcStreamFrame) => void;\n}',
+  },
+  {
+    name: 'InvokeRpcPolicyOptions',
+    declaration: 'export interface InvokeRpcPolicyOptions {\n    readonly sessionId?: string;\n    readonly turnId?: string;\n    readonly grantTier: GrantTier;\n    readonly workspaceRoot?: string;\n    readonly writePaths?: readonly string[];\n    readonly readOnlyPaths?: readonly string[];\n    readonly dshFsRoots?: readonly string[];\n    readonly nmemAgentId?: string;\n    readonly allowNetwork?: boolean;\n    readonly ttlMs?: number;\n    readonly stepCredentialLeases?: readonly StepCredentialLease[];\n}',
+  },
+  {
+    name: 'IssuedStepCredential',
+    declaration: 'export interface IssuedStepCredential {\n    readonly lease: StepCredentialLease;\n    readonly sessionId: string;\n    readonly leaseEpoch: LeaseEpoch;\n    readonly secretValue: string;\n}',
+  },
+  {
+    name: 'IssuePairingTokenBaseInput',
+    declaration: 'export interface IssuePairingTokenBaseInput {\n    readonly hubId: string;\n    readonly hubUrl: string;\n    readonly hubNoiseStaticPubHex?: string;\n    readonly hubNoiseStaticPubB64?: string;\n    readonly tokenId?: string;\n    readonly nowMs?: number;\n    readonly ttlMs?: number;\n    readonly directTailscaleHint?: DirectTailscaleHint;\n    readonly relay?: PairingRelayBootstrap;\n    readonly suggestedName?: string;\n    readonly defaultTags?: readonly string[];\n    readonly permissionCeiling?: readonly DaemonPermission[];\n    readonly originOptions?: SafeHubOriginOptions;\n}',
+  },
+  {
+    name: 'IssuePairingTokenInput',
+    declaration: 'export type IssuePairingTokenInput = (IssuePairingTokenBaseInput & {\n    readonly kind: \'persistent\';\n    readonly requireTerminalFingerprintConfirm?: boolean;\n}) | (IssuePairingTokenBaseInput & {\n    readonly kind: \'ephemeral\';\n    readonly preallocatedMachineId: string;\n    readonly destroyEpoch: number;\n    readonly ephemeralPrefix?: typeof PAIRING_TOKEN_PREFIXES.EPHEMERAL_JOIN | typeof EPHEMERAL_TOKEN_ALIAS_PREFIX;\n}) | (IssuePairingTokenBaseInput & {\n    readonly kind: \'headless_ci\';\n    readonly keyId?: `dak_${string}`;\n    readonly allowedTags?: readonly string[];\n    readonly replaceExisting?: boolean;\n});',
+  },
+  {
+    name: 'IssuePolicyEnvelopeInput',
+    declaration: 'export interface IssuePolicyEnvelopeInput {\n    readonly machineId: MachineId;\n    readonly sessionId: string;\n    readonly turnId?: string;\n    readonly grantTier: GrantTier;\n    readonly workspaceRoot: string;\n    readonly writePaths: readonly string[];\n    readonly readOnlyPaths?: readonly string[];\n    readonly allowNetwork: boolean;\n    readonly stepCredentialLeases?: readonly StepCredentialLease[];\n    readonly nmemEnvScrub: NmemEnvScrub;\n    readonly ttlMs: number;\n}',
+  },
+  {
+    name: 'IssueStepCredentialInput',
+    declaration: 'export interface IssueStepCredentialInput {\n    readonly sessionId: string;\n    readonly stepId: string;\n    readonly leaseEpoch: LeaseEpoch;\n    readonly provider: string;\n    readonly envVarName: string;\n    readonly scopes: readonly string[];\n    readonly ttlMs: number;\n    readonly secretValue: string;\n    readonly onRevoke?: StepCredentialRevokeCallback;\n}',
+  },
+  {
+    name: 'IssueStorePairingTokenInput',
+    declaration: 'export type IssueStorePairingTokenInput = (Omit<Extract<IssuePairingTokenInput, {\n    readonly kind: \'persistent\';\n}>, \'hubId\' | \'hubNoiseStaticPubHex\' | \'hubNoiseStaticPubB64\'>) | (Omit<Extract<IssuePairingTokenInput, {\n    readonly kind: \'ephemeral\';\n}>, \'hubId\' | \'hubNoiseStaticPubHex\' | \'hubNoiseStaticPubB64\'>) | (Omit<Extract<IssuePairingTokenInput, {\n    readonly kind: \'headless_ci\';\n}>, \'hubId\' | \'hubNoiseStaticPubHex\' | \'hubNoiseStaticPubB64\'>);',
+  },
+  {
     name: 'JobAppendOptions',
     declaration: 'export interface JobAppendOptions {\n    channel?: JobChannel;\n    gapBefore?: true;\n}',
   },
@@ -10512,15 +11311,19 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'KvTable',
-    declaration: 'export interface KvTable<K extends string, V> {\n    get(key: K): V | undefined;\n    entries(): IterableIterator<[\n        K,\n        V\n    ]>;\n    keys(): IterableIterator<K>;\n    readonly size: number;\n    put(key: K, value: V): Promise<void>;\n    delete(key: K): Promise<boolean>;\n    deleteMany(keys: readonly K[]): Promise<number>;\n    update(key: K, fn: (current: V) => V): Promise<V>;\n}',
+    declaration: 'export interface KvTable<K extends string, V> {\n    get(key: K): V | undefined;\n    entries(): IterableIterator<[\n        K,\n        V\n    ]>;\n    iterateEntries(): AsyncIterableIterator<[\n        K,\n        V\n    ]>;\n    keys(): IterableIterator<K>;\n    readonly size: number;\n    put(key: K, value: V): Promise<void>;\n    putMany(entries: ReadonlyArray<readonly [\n        K,\n        V\n    ]>): Promise<void>;\n    delete(key: K): Promise<boolean>;\n    deleteMany(keys: readonly K[]): Promise<number>;\n    update(key: K, fn: (current: V) => V): Promise<V>;\n}',
   },
   {
     name: 'KvUnit',
-    declaration: 'export interface KvUnit {\n    loadAll(): Promise<{\n        tables: Record<string, Record<string, unknown>>;\n        global: unknown;\n    }>;\n    putRecord(table: string, key: string, value: unknown): Promise<void>;\n    deleteRecord(table: string, key: string): Promise<void>;\n    deleteRecords(table: string, keys: readonly string[]): Promise<void>;\n    readRecordSync?(table: string, key: string): unknown;\n    backupRecord?(table: string, key: string): Promise<string>;\n    setGlobal(value: unknown): Promise<void>;\n    close(): Promise<void>;\n}',
+    declaration: 'export interface KvUnit {\n    loadAll(): Promise<{\n        tables: Record<string, Record<string, unknown>>;\n        global: unknown;\n    }>;\n    putRecord(table: string, key: string, value: unknown): Promise<void>;\n    putRecords?(table: string, entries: ReadonlyArray<readonly [\n        string,\n        unknown\n    ]>): Promise<void>;\n    deleteRecord(table: string, key: string): Promise<void>;\n    deleteRecords(table: string, keys: readonly string[]): Promise<void>;\n    readRecordSync?(table: string, key: string): unknown;\n    readRecord?(table: string, key: string): Promise<unknown>;\n    backupRecord?(table: string, key: string): Promise<string>;\n    setGlobal(value: unknown): Promise<void>;\n    close(): Promise<void>;\n}',
   },
   {
     name: 'KvUnitDescriptor',
     declaration: 'export interface KvUnitDescriptor {\n    readonly name: string;\n    readonly version: number;\n    readonly tables: readonly string[];\n    readonly hasGlobal: boolean;\n    readonly layout?: \'single\' | \'per-record\';\n    readonly compatibleVersions?: readonly number[];\n    readonly compact?: boolean;\n}',
+  },
+  {
+    name: 'LeaseEpoch',
+    declaration: 'export type LeaseEpoch = BrandedNumber<\'LeaseEpoch\'>;',
   },
   {
     name: 'ListBundlesOptions',
@@ -10603,6 +11406,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface LlmProviderInfo {\n    id: string;\n    name: string;\n}',
   },
   {
+    name: 'LlmProxyLease',
+    declaration: 'export interface LlmProxyLease {\n    readonly leaseId: string;\n    readonly sessionId: string;\n    readonly machineId: MachineId;\n    readonly leaseEpoch: LeaseEpoch;\n    readonly issuedAtMs: number;\n    readonly expiresAtMs: number;\n    readonly revoked: boolean;\n}',
+  },
+  {
     name: 'LlmReasoningEffortInfo',
     declaration: 'export interface LlmReasoningEffortInfo {\n    id: ReasoningEffortId;\n    name: string;\n    description?: string;\n}',
   },
@@ -10672,7 +11479,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'LspQueryRequest',
-    declaration: 'export interface LspQueryRequest {\n    readonly operation: LspOperation;\n    readonly filePath: string;\n    readonly position: LspPosition;\n    readonly workspaceRoot: string;\n}',
+    declaration: 'export interface LspQueryRequest {\n    readonly operation: LspOperation;\n    readonly filePath: string;\n    readonly position: LspPosition;\n    readonly workspaceRoot: string;\n    readonly machineId?: string;\n}',
   },
   {
     name: 'LspQueryResult',
@@ -10681,6 +11488,34 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'LspRange',
     declaration: 'export interface LspRange {\n    readonly start: LspPosition;\n    readonly end: LspPosition;\n}',
+  },
+  {
+    name: 'MachineCapabilities',
+    declaration: 'export interface MachineCapabilities {\n    readonly executionTiers: readonly DaemonExecutionTier[];\n    readonly sandbox: DaemonSandboxCapability;\n    readonly detectedAcpEngines: readonly string[];\n    readonly hasDesktopGui: boolean;\n    readonly supportsDetachedPtyV10: boolean;\n    readonly supportsLocalPtc: boolean;\n}',
+  },
+  {
+    name: 'MachineId',
+    declaration: 'export type MachineId = Branded<\'MachineId\'>;',
+  },
+  {
+    name: 'MachineLifecycleKind',
+    declaration: 'export type MachineLifecycleKind = \'persistent\' | \'ephemeral\';',
+  },
+  {
+    name: 'MachineNode',
+    declaration: 'export interface MachineNode {\n    readonly machineId: MachineId;\n    readonly label: string;\n    readonly lifecycle: MachineLifecycleKind;\n    readonly status: MachineOnlineStatus;\n    readonly carrierEpoch: CarrierEpoch;\n    readonly daemonEd25519PubB64: Ed25519PublicKeyB64;\n    readonly daemonNoiseStaticPubB64: X25519PublicKeyB64;\n    readonly platform: DaemonPlatform;\n    readonly arch: DaemonArch;\n    readonly daemonVersion: string;\n    readonly protocolVersion: number;\n    readonly tags: readonly string[];\n    readonly capabilities: MachineCapabilities;\n    readonly activeEndpoint?: TransportEndpoint;\n    readonly candidateEndpoints: readonly TransportEndpoint[];\n    readonly rttMs?: number;\n    readonly pairedAtMs: number;\n    readonly lastSeenAtMs: number;\n    readonly destroyEpoch?: number;\n}',
+  },
+  {
+    name: 'MachineNodeChangeEvent',
+    declaration: 'export interface MachineNodeChangeEvent {\n    readonly kind: \'paired\' | \'status_changed\' | \'endpoint_switched\' | \'revoked\' | \'archived\';\n    readonly machine: MachineNode;\n    readonly previousStatus?: MachineOnlineStatus;\n}',
+  },
+  {
+    name: 'MachineOnlineStatus',
+    declaration: 'export type MachineOnlineStatus = \'pending_pairing\' | \'online\' | \'offline\' | \'draining\' | \'revoked\' | \'archived\';',
+  },
+  {
+    name: 'MachineSasState',
+    declaration: 'export type MachineSasState = \'not_required\' | \'pending\' | \'confirmed\';',
   },
   {
     name: 'ManagementError',
@@ -10883,6 +11718,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface MessageSourceMap {\n    user: {\n        kind: \'user\';\n    };\n    model: ModelMessageSource;\n    tool: ToolMessageSource;\n    \'system-prompt\': SystemPromptMessageSource;\n}',
   },
   {
+    name: 'MintDirectAttachTicketInput',
+    declaration: 'export interface MintDirectAttachTicketInput {\n    readonly machineId: MachineId;\n    readonly clientSessionId: string;\n    readonly authEpoch: number;\n    readonly scope: DirectAttachScope;\n    readonly ttlMs: number;\n}',
+  },
+  {
     name: 'MissingSessionWorktree',
     declaration: 'export interface MissingSessionWorktree {\n    readonly branchExists: boolean | null;\n}',
   },
@@ -10965,6 +11804,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'NativePrepare',
     declaration: 'export type NativePrepare = Pick<z.infer<typeof Prepare>, \'pointer\'>;',
+  },
+  {
+    name: 'NmemEnvScrub',
+    declaration: 'export interface NmemEnvScrub {\n    readonly scrubKeys: readonly string[];\n    readonly injectNmemAgentId?: string;\n}',
   },
   {
     name: 'NormalRetryPolicyConfig',
@@ -11103,6 +11946,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface PackageResult {\n    exitCode: number;\n    output: string;\n    truncated: boolean;\n    logPath: string;\n    kind?: PluginInstallFailureKind;\n    timedOut?: boolean;\n    incompatible?: IncompatiblePlugin[];\n    unmet?: \'unexpected-package\' | \'not-bundle\';\n}',
   },
   {
+    name: 'PairingRelayBootstrap',
+    declaration: 'export interface PairingRelayBootstrap {\n    readonly relayUrl: `wss://${string}`;\n    readonly routeId: RouteId;\n    readonly routeSecretB64Url: string;\n}',
+  },
+  {
+    name: 'PairingTokenId',
+    declaration: 'export type PairingTokenId = Branded<\'PairingTokenId\'>;',
+  },
+  {
     name: 'PaneOpenArgs',
     declaration: 'export interface PaneOpenArgs {\n    id: string;\n    title?: string;\n    focus?: true;\n    closeOnEscape?: true;\n    holdToasts?: true;\n    rows?: number;\n    columns?: number;\n}',
   },
@@ -11133,6 +11984,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'PendingRemoteEventInfo',
     declaration: 'export interface PendingRemoteEventInfo {\n    readonly event: string;\n    readonly agentId: RemoteEventAgentId;\n}',
+  },
+  {
+    name: 'PendingSasRecord',
+    declaration: 'export interface PendingSasRecord {\n    readonly machineId: MachineId;\n    readonly tokenId: PairingTokenId;\n    readonly daemonEd25519PubHex: string;\n    readonly noiseHandshakeHashHex: Sha256Hex;\n    readonly sasShortCode: string;\n    readonly sasSha256: Sha256Hex;\n    readonly createdAtMs: number;\n    confirmedAtMs?: number;\n}',
   },
   {
     name: 'PermissionCatalog',
@@ -11332,7 +12187,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'PresetDefinition',
-    declaration: 'export interface PresetDefinition {\n    readonly id: string;\n    readonly name?: string;\n    readonly description?: string;\n    readonly order?: number;\n    readonly plugins: readonly (Omit<EntryOptions, \'id\' | \'disabled\'> & {\n        id?: string;\n        disabled?: EntryOptions[\'disabled\'] | JsExpr;\n    })[];\n}',
+    declaration: 'export interface PresetDefinition {\n    readonly id: string;\n    readonly name?: string;\n    readonly description?: string;\n    readonly order?: number;\n    readonly availability?: typeof PRESET_AVAILABILITIES[number];\n    readonly plugins: readonly (Omit<EntryOptions, \'id\' | \'disabled\'> & {\n        id?: string;\n        disabled?: EntryOptions[\'disabled\'] | JsExpr;\n    })[];\n}',
   },
   {
     name: 'PresetDisplaySource',
@@ -11340,7 +12195,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'PresetOption',
-    declaration: 'export interface PresetOption {\n    value: string;\n    name: string;\n    description?: string;\n}',
+    declaration: 'export interface PresetOption {\n    value: string;\n    name: string;\n    description?: string;\n    requiresConfirmation?: true;\n}',
   },
   {
     name: 'PresetSpec',
@@ -11511,6 +12366,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export abstract class PtcRuntime extends Service {\n    abstract readonly language: string;\n    abstract readonly isolation: string;\n    get programFormat(): PtcProgramFormat;\n    get retainsState(): boolean;\n    release(owner: object): Promise<void>;\n    registerEnvironmentInitializer(program: string): () => Promise<void>;\n    get executionInstructions(): string;\n    get sandboxMode(): SandboxMode | undefined;\n    get timeout(): {\n        defaultMs: number;\n        maxMs: number;\n    } | undefined;\n    constructor(ctx: Context);\n    abstract resolve(request: PtcRunRequest): PtcRunSpec;\n    abstract run(spec: PtcRunSpec): Promise<PtcRunResult>;\n}',
   },
   {
+    name: 'PtyV10FrameHeader',
+    declaration: 'export interface PtyV10FrameHeader {\n    readonly version: typeof PTY_V10_PROTOCOL_VERSION;\n    readonly opcode: PtyV10FrameOpcode;\n    readonly streamId: number;\n    readonly payloadLength: number;\n}',
+  },
+  {
+    name: 'PtyV10FrameOpcode',
+    declaration: 'export type PtyV10FrameOpcode = \'data\' | \'resize\' | \'credit_grant\' | \'exit\' | \'ping\' | \'pong\';',
+  },
+  {
+    name: 'PublicHubIdentity',
+    declaration: 'export interface PublicHubIdentity {\n    readonly hubId: HubId;\n    readonly hubEd25519PubHex: string;\n    readonly hubEd25519PubB64: Ed25519PublicKeyB64;\n    readonly hubNoiseStaticPubHex: string;\n    readonly hubNoiseStaticPubB64: X25519PublicKeyB64;\n    readonly createdAtMs: number;\n}',
+  },
+  {
     name: 'QuestionTimeoutEvent',
     declaration: 'export type QuestionTimeoutEvent = {\n    remainingMs: number;\n} | {\n    held: true;\n};',
   },
@@ -11663,6 +12530,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface RemoteAccessRole<K extends RemoteAccessResourceKind> {\n    readonly name: string;\n    readonly resource: K;\n    readonly actions: readonly RemoteAccessAction[];\n}',
   },
   {
+    name: 'RemoteDshFsEntry',
+    declaration: 'export interface RemoteDshFsEntry {\n    readonly name: string;\n    readonly kind: \'file\' | \'directory\';\n    readonly sizeBytes?: number;\n}',
+  },
+  {
+    name: 'RemoteDshFsErrorCode',
+    declaration: 'export type RemoteDshFsErrorCode = \'DSH_FS_READ_ONLY\' | \'DSH_FS_VALIDATION_FAILED\' | \'DSH_FS_CONFLICT\' | \'DSH_FS_NOT_FOUND\' | \'DSH_FS_FORBIDDEN\' | \'DSH_FS_INVALID_URI\';',
+  },
+  {
+    name: 'RemoteDshFsRequest',
+    declaration: 'export type RemoteDshFsRequest = {\n    readonly method: \'dshfs.read\';\n    readonly uri: DshFsUri;\n    readonly offset?: number;\n    readonly limit?: number;\n} | {\n    readonly method: \'dshfs.list\';\n    readonly uri: DshFsUri;\n} | {\n    readonly method: \'dshfs.stat\';\n    readonly uri: DshFsUri;\n} | {\n    readonly method: \'dshfs.write\';\n    readonly uri: WritableDshFsUri;\n    readonly content: string;\n    readonly expectedRev?: number;\n    readonly mode: \'create\' | \'update\' | \'patch\';\n};',
+  },
+  {
+    name: 'RemoteDshFsResponse',
+    declaration: 'export type RemoteDshFsResponse = {\n    readonly ok: true;\n    readonly method: \'dshfs.read\';\n    readonly content: string;\n    readonly rev?: number;\n} | {\n    readonly ok: true;\n    readonly method: \'dshfs.list\';\n    readonly entries: readonly RemoteDshFsEntry[];\n} | {\n    readonly ok: true;\n    readonly method: \'dshfs.stat\';\n    readonly exists: boolean;\n    readonly kind?: \'file\' | \'directory\';\n    readonly sizeBytes?: number;\n    readonly rev?: number;\n    readonly writable: boolean;\n} | {\n    readonly ok: true;\n    readonly method: \'dshfs.write\';\n    readonly uri: WritableDshFsUri;\n    readonly committedRev: number;\n} | {\n    readonly ok: false;\n    readonly code: RemoteDshFsErrorCode;\n    readonly message: string;\n    readonly allowed?: readonly string[];\n    readonly latestRev?: number;\n};',
+  },
+  {
     name: 'RemoteError',
     declaration: 'export class RemoteError<Code extends RemoteErrorCode = RemoteErrorCode> extends HarnessError {\n    readonly isDSHRemoteError: true;\n    constructor(override readonly code: Code, message: string, readonly details: RemoteErrorDetailsMap[Code], options?: ErrorOptions);\n}',
   },
@@ -11747,6 +12630,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ResolvedCredential {\n    value: string;\n    source: string;\n}',
   },
   {
+    name: 'ResolvedDshFsRoots',
+    declaration: 'export interface ResolvedDshFsRoots {\n    readonly fsRoot: string;\n    readonly roRoot: string;\n    readonly runRoot: string;\n}',
+  },
+  {
     name: 'ResolvedNormalRetryPolicy',
     declaration: 'export interface ResolvedNormalRetryPolicy extends ResolvedRetryBackoff {\n    readonly mode: \'normal\';\n    readonly maxRetries: number;\n    readonly retryableCodes: readonly string[];\n}',
   },
@@ -11759,8 +12646,16 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ResolvedRetryPolicy = ResolvedNormalRetryPolicy | ResolvedAlwaysRetryPolicy;',
   },
   {
+    name: 'ResolvedShellEnvOverlay',
+    declaration: 'export interface ResolvedShellEnvOverlay {\n    readonly envOverrides: Readonly<Record<string, string | undefined>>;\n    readonly scrubbedKeys: readonly string[];\n    readonly env: Readonly<Record<string, string>>;\n}',
+  },
+  {
     name: 'ResolvedSubagentStartRequest',
     declaration: 'export interface ResolvedSubagentStartRequest extends SubagentStartRequest {\n    readonly cwd: string;\n}',
+  },
+  {
+    name: 'ResolveInterceptedEnvInput',
+    declaration: 'export interface ResolveInterceptedEnvInput {\n    readonly sessionId: string;\n    readonly machineId?: string;\n    readonly cwd: string;\n    readonly baseEnv?: Readonly<Record<string, string | undefined>>;\n    readonly stepOverrides?: Readonly<Record<string, string | undefined>>;\n    readonly scrubKeys?: readonly string[];\n}',
   },
   {
     name: 'RestartReason',
@@ -11791,8 +12686,24 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ReviewVerdict = \'approved\' | \'changes-requested\' | \'commented\' | \'dismissed\';',
   },
   {
+    name: 'RevokeSessionLeasesResult',
+    declaration: 'export interface RevokeSessionLeasesResult {\n    readonly revokedCount: number;\n    readonly revokedLeaseIds: readonly string[];\n    readonly revokedAtMs: number;\n    readonly elapsedMs: number;\n}',
+  },
+  {
+    name: 'RouteAuthV1',
+    declaration: 'export interface RouteAuthV1 {\n    readonly v: 1;\n    readonly routeId: RouteId;\n    readonly derivationDomain: typeof RELAY_ROUTE_DOMAIN;\n    readonly bearerPreimage: `preimage.v1.${string}`;\n}',
+  },
+  {
+    name: 'RouteId',
+    declaration: 'export type RouteId = Branded<\'RouteId\'>;',
+  },
+  {
     name: 'RpcId',
     declaration: 'export type RpcId = Branded<\'rpc-id\'>;',
+  },
+  {
+    name: 'RpcStreamFrame',
+    declaration: 'export interface RpcStreamFrame {\n    readonly type: \'rpc_stream\';\n    readonly id: string;\n    readonly seq: number;\n    readonly done: boolean;\n    readonly chunk?: unknown;\n    readonly binaryBase64?: string;\n}',
   },
   {
     name: 'RRuleScheduleRecord',
@@ -11803,12 +12714,28 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface RunnerFailureRule {\n    allowedExitCodes?: readonly number[];\n    fatalSignatures: readonly string[];\n    informationalLines?: readonly string[];\n}',
   },
   {
+    name: 'SafeHubOriginOptions',
+    declaration: 'export interface SafeHubOriginOptions {\n    readonly allowLoopback?: boolean;\n    readonly allowTailscale?: boolean;\n    readonly allowPrivateLan?: boolean;\n    readonly expectedOrigin?: string;\n}',
+  },
+  {
     name: 'SampleRequest',
     declaration: 'export interface SampleRequest {\n    readonly voice: string;\n    readonly language: string;\n}',
   },
   {
     name: 'SandboxBackendDescription',
     declaration: 'export interface SandboxBackendDescription {\n    readonly runner: SandboxRunner;\n    readonly enforcement: SandboxEnforcement;\n}',
+  },
+  {
+    name: 'SandboxCreateSpec',
+    declaration: 'export interface SandboxCreateSpec {\n    readonly machineId: MachineId;\n    readonly destroyEpoch: DestroyEpoch;\n    readonly imageRef: string;\n    readonly joinEnv: EphemeralJoinEnv;\n    readonly idleSleepMs: number;\n    readonly ttlMs: number;\n    readonly cpuMillis?: number;\n    readonly memoryMiB?: number;\n    readonly labels?: Readonly<Record<string, string>>;\n}',
+  },
+  {
+    name: 'SandboxDaemonRegistryBackend',
+    declaration: 'export interface SandboxDaemonRegistryBackend {\n    issuePairingToken(input: Omit<Extract<IssueStorePairingTokenInput, {\n        readonly kind: \'ephemeral\';\n    }>, \'hubUrl\'> & {\n        readonly hubUrl?: string;\n    }): StoreIssuedPairingToken;\n    getHubUrl?(): string;\n    getMachine(machineId: MachineId): MachineNode | undefined;\n    invoke?(machineId: MachineId, method: string, params: Readonly<Record<string, unknown>>, opts?: {\n        readonly timeoutMs?: number;\n    }): Promise<unknown>;\n    registerSandboxProvider?(provider: SandboxProviderContract): CoreDisposer;\n    revokeMachine(machineId: MachineId, reason?: string, destroyEpoch?: number): Promise<void>;\n    recordDestroyEpoch?(machineId: MachineId, destroyEpoch: number): void;\n    readonly store?: {\n        revokeToken(tokenId: string): boolean;\n        recordDestroyEpochTombstone(machineId: MachineId, destroyEpoch: number): void;\n        getDestroyEpochTombstone(machineId: MachineId): number | undefined;\n    };\n}',
+  },
+  {
+    name: 'SandboxDestroyReason',
+    declaration: 'export type SandboxDestroyReason = \'idle_ttl\' | \'task_complete\' | \'manual_destroy\' | \'preempted\';',
   },
   {
     name: 'SandboxEnforcement',
@@ -11819,8 +12746,32 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SandboxExecutionPolicy {\n    mode: SandboxMode;\n    workspaceRoot: string;\n    additionalWritableRoots?: readonly string[];\n    sessionId?: SessionId;\n}',
   },
   {
+    name: 'SandboxInstanceRecord',
+    declaration: 'export interface SandboxInstanceRecord {\n    readonly sandboxId: string;\n    readonly machineId: MachineId;\n    readonly providerId: string;\n    readonly providerRef?: SandboxProviderRef;\n    readonly state: SandboxLifecycleState;\n    readonly vmStatus: SandboxVmStatus;\n    readonly inActiveSidebar: boolean;\n    readonly destroyEpoch: DestroyEpoch;\n    readonly prevDestroyEpoch: DestroyEpoch;\n    readonly providerDestroyEpoch?: DestroyEpoch;\n    readonly joinTokenId: PairingTokenId;\n    readonly tokenState: EphemeralTokenState;\n    readonly tokenConsumeCount: number;\n    readonly imageRef: string;\n    readonly workspacePath: string;\n    readonly idleSleepMs: number;\n    readonly ttlMs: number;\n    readonly createdAtMs: number;\n    readonly lastActivityAtMs: number;\n    readonly expiresAtMs: number;\n    readonly sleptAtMs?: number;\n    readonly destroyedAtMs?: number;\n    readonly wakeCount: number;\n    readonly activeLeaseIds: readonly string[];\n    readonly leasesIssued: number;\n    readonly leasesRevoked: number;\n    readonly archiveBarrierDone: boolean;\n    readonly archive?: SandboxPatchArchive;\n    readonly destroyReason?: SandboxDestroyReason;\n    readonly labels?: Readonly<Record<string, string>>;\n}',
+  },
+  {
+    name: 'SandboxJoinValidationResult',
+    declaration: 'export type SandboxJoinValidationResult = {\n    readonly ok: true;\n    readonly sandboxId: string;\n    readonly machineId: MachineId;\n    readonly destroyEpoch: DestroyEpoch;\n} | {\n    readonly ok: false;\n    readonly code: \'DESTROY_EPOCH_STALE\' | \'TOKEN_EXPIRED\' | \'TOKEN_REUSED\' | \'SANDBOX_NOT_FOUND\';\n    readonly message: string;\n    readonly expectedEpoch?: DestroyEpoch;\n    readonly tombstoneEpoch?: number;\n};',
+  },
+  {
+    name: 'SandboxLifecycleEvent',
+    declaration: 'export interface SandboxLifecycleEvent {\n    readonly sandboxId: string;\n    readonly machineId: MachineId;\n    readonly previousState: SandboxLifecycleState | null;\n    readonly state: SandboxLifecycleState;\n    readonly destroyEpoch: DestroyEpoch;\n    readonly timestampMs: number;\n    readonly archive?: SandboxPatchArchive;\n}',
+  },
+  {
+    name: 'SandboxLifecycleState',
+    declaration: 'export type SandboxLifecycleState = \'provisioning\' | \'running\' | \'sleeping\' | \'archiving\' | \'destroyed\';',
+  },
+  {
     name: 'SandboxMode',
     declaration: 'export type SandboxMode = \'read-only\' | \'workspace-write\' | \'danger-full-access\';',
+  },
+  {
+    name: 'SandboxPatchArchive',
+    declaration: 'export interface SandboxPatchArchive {\n    readonly sandboxId: string;\n    readonly machineId: MachineId;\n    readonly destroyEpoch: DestroyEpoch;\n    readonly patchFilePath: string;\n    readonly metadataFilePath: string;\n    readonly sha256Hex: Sha256Hex;\n    readonly sizeBytes: number;\n    readonly hasDirtyChanges: boolean;\n    readonly headSha?: string | null;\n    readonly reason: SandboxDestroyReason;\n    readonly archivedAtMs: number;\n    readonly expiresAtMs: number;\n}',
+  },
+  {
+    name: 'SandboxPatchExporter',
+    declaration: 'export type SandboxPatchExporter = (record: Readonly<SandboxInstanceRecord>) => Promise<ExportedSandboxPatch | null>;',
   },
   {
     name: 'SandboxPolicy',
@@ -11831,8 +12782,24 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SandboxPolicyRequest {\n    session?: Session;\n    mode?: SandboxMode;\n    parent?: symbol;\n}',
   },
   {
+    name: 'SandboxProviderAdapter',
+    declaration: 'export interface SandboxProviderAdapter extends SandboxProviderContract {\n    isAvailable?(): Promise<boolean>;\n    sleep?(providerInstanceId: string, destroyEpoch?: DestroyEpoch): Promise<void>;\n    wake?(providerInstanceId: string, destroyEpoch?: DestroyEpoch): Promise<void>;\n    exportPatch?(ref: SandboxProviderRef): Promise<ExportedSandboxPatch | null>;\n}',
+  },
+  {
+    name: 'SandboxProviderContract',
+    declaration: 'export interface SandboxProviderContract {\n    readonly providerId: string;\n    readonly supportsPauseResume: boolean;\n    create(spec: SandboxCreateSpec): Promise<SandboxProviderRef>;\n    pause?(ref: SandboxProviderRef, destroyEpoch: DestroyEpoch): Promise<void>;\n    resume?(ref: SandboxProviderRef, destroyEpoch: DestroyEpoch): Promise<void>;\n    destroy(ref: SandboxProviderRef, destroyEpoch: DestroyEpoch): Promise<void>;\n    inspect(ref: SandboxProviderRef): Promise<{\n        readonly running: boolean;\n        readonly paused: boolean;\n    }>;\n}',
+  },
+  {
+    name: 'SandboxProviderRef',
+    declaration: 'export interface SandboxProviderRef {\n    readonly providerId: string;\n    readonly instanceId: string;\n    readonly region?: string;\n}',
+  },
+  {
     name: 'SandboxRunner',
     declaration: 'export type SandboxRunner = typeof SANDBOX_RUNNERS[number];',
+  },
+  {
+    name: 'SandboxVmStatus',
+    declaration: 'export type SandboxVmStatus = \'running\' | \'paused\' | \'destroyed\';',
   },
   {
     name: 'SaveFileAttachment',
@@ -12307,6 +13274,30 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SessionId = Branded<\'SessionId\'>;',
   },
   {
+    name: 'SessionLeaseFenceReason',
+    declaration: 'export type SessionLeaseFenceReason = \'normal_return\' | \'heartbeat_timeout\' | \'machine_revoked\' | \'operator_reclaim\';',
+  },
+  {
+    name: 'SessionLeaseState',
+    declaration: 'export type SessionLeaseState = {\n    readonly state: \'master_owned\';\n    readonly sessionId: string;\n    readonly leaseEpoch: LeaseEpoch;\n    readonly lastSyncedWalSeq: number;\n} | {\n    readonly state: \'handoff_pending\';\n    readonly sessionId: string;\n    readonly targetMachineId: MachineId;\n    readonly pendingLeaseEpoch: LeaseEpoch;\n    readonly initiatedAtMs: number;\n    readonly deadlineMs: number;\n} | {\n    readonly state: \'worker_leased\';\n    readonly sessionId: string;\n    readonly ownerMachineId: MachineId;\n    readonly leaseEpoch: LeaseEpoch;\n    readonly llmProxyLease: LlmProxyLease;\n    readonly lastAckWalSeq: number;\n    readonly leasedAtMs: number;\n} | {\n    readonly state: \'fencing\';\n    readonly sessionId: string;\n    readonly fencedMachineId: MachineId;\n    readonly fencedLeaseEpoch: LeaseEpoch;\n    readonly tokenRevokedAtMs?: number;\n    readonly reason: \'normal_return\' | \'heartbeat_timeout\' | \'machine_revoked\' | \'operator_reclaim\';\n    readonly fencingStartedAtMs: number;\n};',
+  },
+  {
+    name: 'SessionLeaseTransitionEvent',
+    declaration: 'export interface SessionLeaseTransitionEvent {\n    readonly sessionId: string;\n    readonly previousState: SessionLeaseState;\n    readonly nextState: SessionLeaseState;\n    readonly tsMs: number;\n}',
+  },
+  {
+    name: 'SessionLifecycleEvent',
+    declaration: 'export interface SessionLifecycleEvent {\n    readonly kind: SessionLifecycleEventKind;\n    readonly sessionId: string;\n    readonly tsMs: number;\n    readonly machineId?: MachineId;\n    readonly previousMachineId?: MachineId;\n    readonly turnId?: string;\n    readonly reason?: string;\n}',
+  },
+  {
+    name: 'SessionLifecycleEventInput',
+    declaration: 'export type SessionLifecycleEventInput = Omit<SessionLifecycleEvent, \'tsMs\'> & {\n    readonly tsMs?: number;\n};',
+  },
+  {
+    name: 'SessionLifecycleEventKind',
+    declaration: 'export type SessionLifecycleEventKind = \'created\' | \'turn_started\' | \'turn_finished\' | \'idle\' | \'disposed\' | \'machine_rebound\' | \'queued_machine_offline\';',
+  },
+  {
     name: 'SessionLineageNode',
     declaration: 'export interface SessionLineageNode {\n    session: SessionRecord;\n    descendants: SessionLineageNode[];\n}',
   },
@@ -12480,7 +13471,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionPromptValue',
-    declaration: 'export interface SessionPromptValue {\n    readonly accepted: true;\n}',
+    declaration: 'export interface SessionPromptValue {\n    readonly accepted: true;\n    readonly admitted?: boolean;\n}',
   },
   {
     name: 'SessionQueuedItem',
@@ -12703,6 +13694,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionStateSnapshot {\n    readonly asOfSeq: SessionSeqCursor;\n    readonly states: Record<string, unknown>;\n    readonly meta: Record<string, SessionStateMeta>;\n    readonly error?: unknown;\n}',
   },
   {
+    name: 'SessionStepCredentialRevokeSummary',
+    declaration: 'export interface SessionStepCredentialRevokeSummary {\n    readonly sessionId: string;\n    readonly revokedCount: number;\n    readonly maxLatencyMs: number;\n    readonly allWithinSla: boolean;\n    readonly outcomes: readonly StepCredentialRevokeOutcome[];\n}',
+  },
+  {
     name: 'SessionStopRequest',
     declaration: 'export interface SessionStopRequest {\n    readonly sessionIds: readonly SessionId[];\n}',
   },
@@ -12785,6 +13780,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionWaitValue',
     declaration: 'export interface SessionWaitValue {\n    readonly reason: \'idle\' | \'input-required\' | \'timeout\';\n    readonly state: SessionState;\n    readonly output: SessionWaitOutput;\n}',
+  },
+  {
+    name: 'SessionWalEntry',
+    declaration: 'export interface SessionWalEntry {\n    readonly seq: number;\n    readonly leaseEpoch: LeaseEpoch;\n    readonly tsMs: number;\n    readonly eventJson: string;\n}',
   },
   {
     name: 'SessionWireEvent',
@@ -12875,6 +13874,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SettingsSecretView {\n    path: string[];\n    set: boolean;\n}',
   },
   {
+    name: 'Sha256Hex',
+    declaration: 'export type Sha256Hex = Branded<\'Sha256Hex\'>;',
+  },
+  {
     name: 'ShareAccess',
     declaration: 'export interface ShareAccess {\n    readonly mode: \'open\' | \'selected\';\n    readonly selected: readonly ShareAccessSelection[];\n    readonly deploymentAllowedSubjectIds: readonly string[];\n    readonly shareAllowedSubjectIds: readonly string[];\n    readonly broadenedByDeploymentSubjects: boolean;\n    readonly identityKeyAcl: true;\n}',
   },
@@ -12931,6 +13934,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ShareSessions {\n    readonly shareId: string;\n    readonly sessionIds: readonly string[];\n}',
   },
   {
+    name: 'ShellEnvInterceptContext',
+    declaration: 'export interface ShellEnvInterceptContext {\n    readonly sessionId: string;\n    readonly machineId?: string;\n    readonly cwd: string;\n    readonly envOverrides: Record<string, string | undefined>;\n}',
+  },
+  {
+    name: 'ShellEnvInterceptor',
+    declaration: 'export type ShellEnvInterceptor = (context: ShellEnvInterceptContext) => Promise<void> | void;',
+  },
+  {
     name: 'ShellExecRequest',
     declaration: 'export interface ShellExecRequest {\n    command: string;\n    workdir?: string | undefined;\n    timeoutMs?: number | undefined;\n    onExpiry?: ShellExpiryPolicy | undefined;\n    stdoutMaxBytes?: number | undefined;\n    signal?: AbortSignal | undefined;\n    stdin?: string | undefined;\n    env?: Record<string, string> | undefined;\n    dshEnv?: DshEnvironment | undefined;\n    sandboxPolicy?: SandboxExecutionPolicy | undefined;\n}',
   },
@@ -12985,6 +13996,26 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SidechatForkValue',
     declaration: 'export interface SidechatForkValue {\n    readonly sessionId: SessionId;\n}',
+  },
+  {
+    name: 'SignedEphemeralPairingPayload',
+    declaration: 'export interface SignedEphemeralPairingPayload extends SignedPairingTokenBase {\n    readonly kind: \'ephemeral\';\n    readonly singleUse: true;\n    readonly requireTerminalFingerprintConfirm: false;\n    readonly preallocatedMachineId: MachineId;\n    readonly destroyEpoch: number;\n}',
+  },
+  {
+    name: 'SignedHeadlessCiPairingPayload',
+    declaration: 'export interface SignedHeadlessCiPairingPayload extends SignedPairingTokenBase {\n    readonly kind: \'headless_ci\';\n    readonly singleUse: false;\n    readonly requireTerminalFingerprintConfirm: false;\n    readonly keyId: `dak_${string}`;\n    readonly allowedTags: readonly string[];\n    readonly replaceExisting: boolean;\n}',
+  },
+  {
+    name: 'SignedPairingTokenBase',
+    declaration: 'export interface SignedPairingTokenBase {\n    readonly v: 1;\n    readonly tokenId: PairingTokenId;\n    readonly issuedAtMs: number;\n    readonly expiresAtMs: number;\n    readonly hubId: HubId;\n    readonly hubUrl: string;\n    readonly hubNoiseStaticPubB64: X25519PublicKeyB64;\n    readonly hubVerifyEd25519PubB64: Ed25519PublicKeyB64;\n    readonly directTailscaleHint?: DirectTailscaleHint;\n    readonly relay?: PairingRelayBootstrap;\n    readonly suggestedName?: string;\n    readonly defaultTags: readonly string[];\n    readonly permissionCeiling: readonly DaemonPermission[];\n    readonly credentialSecret?: string;\n}',
+  },
+  {
+    name: 'SignedPairingTokenPayload',
+    declaration: 'export type SignedPairingTokenPayload = SignedPersistentPairingPayload | SignedEphemeralPairingPayload | SignedHeadlessCiPairingPayload;',
+  },
+  {
+    name: 'SignedPersistentPairingPayload',
+    declaration: 'export interface SignedPersistentPairingPayload extends SignedPairingTokenBase {\n    readonly kind: \'persistent\';\n    readonly singleUse: true;\n    readonly requireTerminalFingerprintConfirm: boolean;\n}',
   },
   {
     name: 'SignInAttemptId',
@@ -13143,10 +14174,6 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SpeechUnavailableReason = \'sign-in-required\';',
   },
   {
-    name: 'SpillLocator',
-    declaration: 'export type SpillLocator = Branded<\'SpillLocator\'>;',
-  },
-  {
     name: 'SpillOwner',
     declaration: 'export interface SpillOwner {\n    sessionId: SessionId;\n}',
   },
@@ -13179,6 +14206,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type StatusLevel = \'brief\' | \'snapshot\';',
   },
   {
+    name: 'StepCredentialLease',
+    declaration: 'export interface StepCredentialLease {\n    readonly leaseId: StepCredentialLeaseId;\n    readonly provider: string;\n    readonly envVarName: string;\n    readonly scopes: readonly string[];\n    readonly stepId: string;\n    readonly issuedAtMs: number;\n    readonly expiresAtMs: number;\n    readonly maxRevokeLatencyMs: typeof STEP_CREDENTIAL_MAX_REVOKE_LATENCY_MS;\n    readonly persistence: \'memory_only_no_disk\';\n}',
+  },
+  {
+    name: 'StepCredentialLeaseId',
+    declaration: 'export type StepCredentialLeaseId = Branded<\'StepCredentialLeaseId\'>;',
+  },
+  {
+    name: 'StepCredentialRevokeCallback',
+    declaration: 'export type StepCredentialRevokeCallback = (lease: StepCredentialLease, reason: string) => Promise<void> | void;',
+  },
+  {
+    name: 'StepCredentialRevokeOutcome',
+    declaration: 'export interface StepCredentialRevokeOutcome {\n    readonly leaseId: StepCredentialLeaseId;\n    readonly stepId: string;\n    readonly sessionId: string;\n    readonly leaseEpoch: LeaseEpoch;\n    readonly revokedAtMs: number;\n    readonly latencyMs: number;\n    readonly withinSla: boolean;\n    readonly timedOut: boolean;\n    readonly error?: string;\n}',
+  },
+  {
     name: 'StopShareRequest',
     declaration: 'export interface StopShareRequest {\n    readonly shareId: string;\n}',
   },
@@ -13201,6 +14244,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'StoredImageAttachment',
     declaration: 'export interface StoredImageAttachment {\n    ref: ImageAttachmentRef;\n    data: Uint8Array;\n}',
+  },
+  {
+    name: 'StoredMachineRecord',
+    declaration: 'export interface StoredMachineRecord {\n    node: MachineNode;\n    readonly daemonEd25519PubHex: string;\n    readonly daemonNoiseStaticPubHex: string;\n    credentialVerifier: CredentialVerifierHash;\n    sasState: MachineSasState;\n    revocationEpoch: number;\n    revokedAtMs?: number;\n    revocationReason?: string;\n    highestCarrierEpoch: number;\n    readonly permissionCeiling: readonly DaemonPermission[];\n    readonly issuedByKeyId?: string;\n}',
+  },
+  {
+    name: 'StoredPairingTokenRecord',
+    declaration: 'export interface StoredPairingTokenRecord {\n    readonly tokenId: PairingTokenId;\n    readonly kind: SignedPairingTokenPayload[\'kind\'];\n    readonly singleUse: boolean;\n    readonly requireTerminalFingerprintConfirm: boolean;\n    readonly credentialVerifier: CredentialVerifierHash;\n    readonly issuedAtMs: number;\n    readonly expiresAtMs: number;\n    readonly suggestedName?: string;\n    readonly defaultTags: readonly string[];\n    readonly permissionCeiling: readonly DaemonPermission[];\n    readonly preallocatedMachineId?: MachineId;\n    readonly destroyEpoch?: number;\n    readonly keyId?: `dak_${string}`;\n    readonly allowedTags?: readonly string[];\n    readonly replaceExisting?: boolean;\n    claimedAtMs?: number;\n    claimedByMachineId?: MachineId;\n    revokedAtMs?: number;\n}',
+  },
+  {
+    name: 'StoreIssuedPairingToken',
+    declaration: 'export interface StoreIssuedPairingToken {\n    readonly token: string;\n    readonly tokenId: PairingTokenId;\n    readonly payload: SignedPairingTokenPayload;\n    readonly record: StoredPairingTokenRecord;\n}',
   },
   {
     name: 'StreamableHttpConfig',
@@ -13799,6 +14854,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ToolMessageSource {\n    kind: \'tool\';\n    callId: ToolCallId;\n}',
   },
   {
+    name: 'ToolMiddleware',
+    declaration: 'export type ToolMiddleware = (context: ToolMiddlewareContext, next: () => Promise<unknown>) => Promise<unknown>;',
+  },
+  {
+    name: 'ToolMiddlewareContext',
+    declaration: 'export interface ToolMiddlewareContext {\n    readonly sessionId: string;\n    readonly toolName: string;\n    readonly machineId?: string;\n    readonly rpcCall?: unknown;\n    readonly execution: ToolRunContext;\n}',
+  },
+  {
     name: 'ToolOutputDefinition',
     declaration: 'export interface ToolOutputDefinition {\n    readonly schema: JsonSchemaNode;\n    render(args: unknown, value: JsonValue): ContentBlock[];\n    presentationMeta?(args: unknown, value: JsonValue): JsonValue;\n}',
   },
@@ -13808,7 +14871,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ToolRegistry',
-    declaration: 'export interface ToolRegistry {\n    register(tool: ToolDefinition): () => void;\n    include(registry: Pick<ToolRegistry, \'get\' | \'getAll\'>): () => void;\n    get(name: string, scope?: ScopeKey): ToolDefinition | undefined;\n    getAll(scope?: ScopeKey): readonly ToolDefinition[];\n}',
+    declaration: 'export interface ToolRegistry {\n    register(tool: ToolDefinition): () => void;\n    include(registry: Pick<ToolRegistry, \'get\' | \'getAll\'>): () => void;\n    get(name: string, scope?: ScopeKey, toolStep?: ToolStep): ToolDefinition | undefined;\n    getAll(scope?: ScopeKey): readonly ToolDefinition[];\n}',
   },
   {
     name: 'ToolRemovalBlock',
@@ -13844,7 +14907,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ToolsService',
-    declaration: 'export class ToolsService extends Service implements ToolRegistry {\n    static inject;\n    static Config;\n    constructor(ctx: Context);\n    register(tool: ToolDefinition): () => void;\n    include(registry: Pick<ToolRegistry, \'get\' | \'getAll\'>): () => void;\n    restrict(filter: ToolRestriction): () => void;\n    getRegistration(name: string, scope?: ScopeKey): ToolDefinition | undefined;\n    get(name: string, scope?: ScopeKey): ToolDefinition | undefined;\n    getAll(scope?: ScopeKey): readonly ToolDefinition[];\n    setRoot(registry: ToolRegistry): () => void;\n    setHosts(registry: ToolRegistry): () => void;\n    async execute(input: ToolBatchInput): Promise<ToolBatchResult>;\n    guard(guard: ToolGuard): () => void;\n    checkGuards(exec: ToolExecution): ToolGuardDenial | undefined;\n}',
+    declaration: 'export class ToolsService extends Service implements ToolRegistry {\n    static inject;\n    static Config;\n    constructor(ctx: Context);\n    register(tool: ToolDefinition): () => void;\n    include(registry: Pick<ToolRegistry, \'get\' | \'getAll\'>): () => void;\n    restrict(filter: ToolRestriction): () => void;\n    getRegistration(name: string, scope?: ScopeKey, toolStep?: ToolStep): ToolDefinition | undefined;\n    get(name: string, scope?: ScopeKey, toolStep?: ToolStep): ToolDefinition | undefined;\n    getAll(scope?: ScopeKey): readonly ToolDefinition[];\n    setRoot(registry: ToolRegistry): () => void;\n    setHosts(registry: ToolRegistry): () => void;\n    async execute(input: ToolBatchInput): Promise<ToolBatchResult>;\n    guard(guard: ToolGuard): () => void;\n    checkGuards(exec: ToolExecution): ToolGuardDenial | undefined;\n    useMiddleware(middleware: ToolMiddleware): () => void;\n    getMiddlewares(exec: ToolExecution): readonly ToolMiddleware[];\n}',
   },
   {
     name: 'ToolStep',
@@ -13883,6 +14946,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type Transport = \'streamable-http\' | \'stdio\';',
   },
   {
+    name: 'TransportEndpoint',
+    declaration: 'export type TransportEndpoint = {\n    readonly kind: \'local_ipc\';\n    readonly tier: 0;\n    readonly transport: \'unix_0600_socket\' | \'win_128bit_named_pipe\';\n    readonly address: string;\n    readonly electronBridge?: \'utility_process_message_port_main\';\n    readonly maxSocketPathBytes?: 103;\n    readonly neverDegradeToNetwork: true;\n} | {\n    readonly kind: \'tailscale_direct\';\n    readonly tier: 1;\n    readonly priority: \'tier_1a\';\n    readonly ip: string;\n    readonly port: number;\n    readonly magicDnsHost?: string;\n    readonly browserFastPathWssUrl?: `wss://${string}`;\n    readonly interfaceName?: string;\n} | {\n    readonly kind: \'lan_direct\';\n    readonly tier: 1;\n    readonly priority: \'tier_1a\';\n    readonly ip: string;\n    readonly port: number;\n    readonly tlsFingerprintSha256?: Sha256Hex;\n} | {\n    readonly kind: \'hub_wss\';\n    readonly tier: 1;\n    readonly priority: \'tier_1b\';\n    readonly url: `wss://${string}`;\n} | {\n    readonly kind: \'public_relay_rt\';\n    readonly tier: 1;\n    readonly priority: \'tier_1c\';\n    readonly relayUrl: `wss://${string}`;\n    readonly routeAuth: RouteAuthV1;\n};',
+  },
+  {
     name: 'TurnBoundaryProjection',
     declaration: 'export interface TurnBoundaryProjection {\n    readonly openTurnStartSeq: OptionalSessionSeq;\n    readonly lastStepStartSeq: OptionalSessionSeq;\n    readonly lastStepBoundary: {\n        readonly kind: \'start\' | \'end\';\n        readonly seq: SessionSeq;\n    } | null;\n    readonly lastTurn: number;\n}',
   },
@@ -13917,6 +14984,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'TurnUsage',
     declaration: 'export interface TurnUsage {\n    input_tokens: number;\n    output_tokens: number;\n    cache_read_input_tokens: number;\n    cache_creation_input_tokens: number;\n    model: string;\n}',
+  },
+  {
+    name: 'TurnWalAppendResult',
+    declaration: 'export type TurnWalAppendResult = {\n    readonly ok: true;\n    readonly status: \'appended\' | \'duplicate\';\n    readonly ackSeq: number;\n    readonly leaseEpoch: LeaseEpoch;\n    readonly record: TurnWalRecord;\n} | {\n    readonly ok: false;\n    readonly status: \'rejected\';\n    readonly code: TurnWalRejectCode;\n    readonly message: string;\n    readonly ackSeq: number;\n    readonly expectedEpoch?: LeaseEpoch;\n    readonly expectedSeq?: number;\n};',
+  },
+  {
+    name: 'TurnWalDrainOptions',
+    declaration: 'export interface TurnWalDrainOptions {\n    readonly fromEpoch?: number;\n    readonly afterSeq?: number;\n}',
+  },
+  {
+    name: 'TurnWalRecord',
+    declaration: 'export interface TurnWalRecord {\n    readonly sessionId: string;\n    readonly leaseEpoch: LeaseEpoch;\n    readonly seq: number;\n    readonly tsMs: number;\n    readonly eventJson: string;\n    readonly writerId?: string;\n}',
+  },
+  {
+    name: 'TurnWalRejectCode',
+    declaration: 'export type TurnWalRejectCode = \'WAL_EPOCH_STALE\' | \'WAL_NON_CONTIGUOUS_SEQ\' | \'WAL_NOT_ACTIVE_OWNER\';',
   },
   {
     name: 'TypertCodec',
@@ -14111,6 +15194,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface VerifiedWebhookDelivery<K extends string = string> {\n    readonly kind: K;\n    readonly source: WebhookSourceId;\n    readonly deliveryId: WebhookDeliveryId;\n    readonly event: WebhookEventOf<K>;\n    readonly receivedAt: number;\n}',
   },
   {
+    name: 'VerifyReconnectResult',
+    declaration: 'export type VerifyReconnectResult = {\n    readonly ok: true;\n    readonly record: StoredMachineRecord;\n} | {\n    readonly ok: false;\n    readonly errorCode: \'MACHINE_NOT_FOUND\' | \'MACHINE_REVOKED\' | \'DESTROY_EPOCH_STALE\' | \'KEY_PIN_MISMATCH\' | \'CREDENTIAL_INVALID\';\n    readonly message: string;\n};',
+  },
+  {
     name: 'ViewerPluginAccess',
     declaration: 'export type ViewerPluginAccess = \'all\' | \'none\' | \'custom\';',
   },
@@ -14121,6 +15208,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'VoiceSelection',
     declaration: 'export interface VoiceSelection {\n    readonly voice: string;\n}',
+  },
+  {
+    name: 'WalAckFrame',
+    declaration: 'export interface WalAckFrame {\n    readonly type: \'wal_ack\';\n    readonly sessionId: string;\n    readonly leaseEpoch: number;\n    readonly seq: number;\n    readonly ok: boolean;\n    readonly reason?: \'stale_lease_epoch\' | \'non_contiguous_seq\' | \'session_not_leased\';\n    readonly expectedSeq?: number;\n}',
+  },
+  {
+    name: 'WalAppendFrame',
+    declaration: 'export interface WalAppendFrame {\n    readonly type: \'wal_append\';\n    readonly sessionId: string;\n    readonly leaseEpoch: number;\n    readonly seq: number;\n    readonly tsMs: number;\n    readonly eventJson: string;\n    readonly entries?: readonly SessionWalEntry[];\n}',
+  },
+  {
+    name: 'WalDrainResult',
+    declaration: 'export type WalDrainResult = {\n    readonly ok: true;\n    readonly ackedUpToSeq: number;\n} | {\n    readonly ok: false;\n    readonly reason: \'stale_lease_epoch\' | \'non_contiguous_seq\' | \'session_not_leased\';\n    readonly expectedSeq?: number;\n};',
   },
   {
     name: 'Watch',
@@ -14344,7 +15443,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'WorkspaceCreateRequest',
-    declaration: 'export interface WorkspaceCreateRequest {\n    readonly path: string;\n}',
+    declaration: 'export interface WorkspaceCreateRequest {\n    readonly path: string;\n    readonly acceptInstallationDirectory?: boolean;\n}',
   },
   {
     name: 'WorkspaceCreateValue',
@@ -14514,13 +15613,29 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     name: 'WorktreeUiWorktree',
     declaration: 'export interface WorktreeUiWorktree extends SessionWorktreeState {\n    readonly blocker: WorktreeUiBlocker | null;\n}',
   },
+  {
+    name: 'WritableDshFsArea',
+    declaration: 'export type WritableDshFsArea = \'fs\' | \'run\';',
+  },
+  {
+    name: 'WritableDshFsUri',
+    declaration: 'export type WritableDshFsUri = `dshfs://${WritableDshFsArea}/${string}`;',
+  },
+  {
+    name: 'X25519KeyPair',
+    declaration: 'export interface X25519KeyPair {\n    readonly publicKeyHex: string;\n    readonly privateKeyDer: Buffer;\n}',
+  },
+  {
+    name: 'X25519PublicKeyB64',
+    declaration: 'export type X25519PublicKeyB64 = Branded<\'X25519PublicKeyB64\'>;',
+  },
 ]
 
 /** The inherited `ctx` API (cordis core + loader/hmr/timer), in curated order. */
 export const INHERITED_CTX_API: readonly InheritedApiEntry[] = [
   { name: 'ctx.on / ctx.once', summary: 'Register an event listener (disposable).' },
   { name: 'ctx.emit / ctx.parallel / ctx.serial / ctx.bail / ctx.waterfall', summary: 'Dispatch an event (sync / awaited / first-bail / short-circuit chain).' },
-  { name: 'ctx.plugin / ctx.inject', summary: 'Load a plugin / declare required services.' },
+  { name: 'ctx.use / ctx.inject', summary: 'Load a plugin / declare required services.' },
   { name: 'ctx.effect', summary: 'Register a disposable side effect tied to the fiber.' },
   { name: 'ctx.get / ctx.set / ctx.provide / ctx.accessor / ctx.mixin', summary: 'Low-level service-store access and binding.' },
   { name: 'ctx.extend / ctx.isolate / ctx.intercept', summary: 'Derive a child context (scoped services / isolation / interception).' },

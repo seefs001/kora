@@ -7,6 +7,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { QuoteSelectionAction, type SelectionActionOwnerProps } from './QuoteSelection.tsx'
 import { QuotedUserText } from './QuotedUserText.tsx'
+import { clearQuoteHighlight, dismissQuoteReturnPill } from './quote-jump.ts'
 import { quoteRule } from './quote-rule.ts'
 import { en, ja, es, fr, de, ru, pt, NS, zh, type MessageQuotesKey } from './locales.ts'
 
@@ -53,7 +54,11 @@ export function apply(ctx: Context): void {
       'conversation.chat.selection-actions': { kind: 'list', scope: 'session' },
     },
   }, QuoteSelectionAction))
+  ctx.effect(() => () => {
+    clearQuoteHighlight()
+    dismissQuoteReturnPill()
+  }, 'message-quotes: quote-jump cleanup')
   ctx.slots.inject('conversation.user.text.node', () => ctx.slots.register({
-    name: 'conversation.user.text.node', key: 'quote', priority: 100,
+    name: 'conversation.user.text.node', key: 'quote', priority: 100, locale: NS,
   }, QuotedUserText))
 }

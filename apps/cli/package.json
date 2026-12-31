@@ -1,7 +1,7 @@
 {
   "name": "@deepseek-ai/dsh",
   "description": "dsh CLI: profile launch, plugin management, and configuration inspection",
-  "version": "0.4.0-rc.1",
+  "version": "0.4.1-alpha.1",
   "publishConfig": {
     "access": "public"
   },
@@ -86,6 +86,7 @@
     "@deepseek-ai/dsh-tool-jobs": "workspace:*",
     "@deepseek-ai/dsh-tool-pwsh": "workspace:*",
     "@deepseek-ai/dsh-tool-pwsh-persistent": "workspace:*",
+    "@deepseek-ai/dsh-tool-cua": "workspace:*",
     "@deepseek-ai/dsh-tool-schedule": "workspace:*",
     "@deepseek-ai/dsh-tool-skill": "workspace:*",
     "@deepseek-ai/dsh-tool-str-replace-editor": "workspace:*",
@@ -120,7 +121,42 @@
     "@deepseek-ai/dsh-client-ui-connectors": "workspace:*",
     "@deepseek-ai/dsh-office-frame-forwarding-bundle": "workspace:*",
     "@deepseek-ai/dsh-session-auto-resume": "workspace:*",
-    "@deepseek-ai/dsh-client-ui-exec-host": "workspace:*"
+    "@deepseek-ai/dsh-client-ui-exec-host": "workspace:*",
+    "@deepseek-ai/dsh-workbench": "workspace:*",
+    "dsh-acp-workbench": "workspace:*",
+    "dsh-annotations": "workspace:*",
+    "dsh-artifacts": "workspace:*",
+    "dsh-auto-review-model": "workspace:*",
+    "dsh-bark-notify": "workspace:*",
+    "dsh-branch-switcher": "workspace:*",
+    "dsh-cheat-sheet": "workspace:*",
+    "dsh-chief-of-staff": "workspace:*",
+    "dsh-compute": "workspace:*",
+    "dsh-config-backup": "workspace:*",
+    "dsh-diagram-preview": "workspace:*",
+    "dsh-event-router": "workspace:*",
+    "dsh-git-changes": "workspace:*",
+    "dsh-github-panel": "workspace:*",
+    "dsh-herdr": "workspace:*",
+    "dsh-image-gen": "workspace:*",
+    "dsh-live-ui": "workspace:*",
+    "dsh-message-actions": "workspace:*",
+    "dsh-message-edit": "workspace:*",
+    "dsh-model-favorites": "workspace:*",
+    "dsh-model-reference": "workspace:*",
+    "dsh-paseo-hub": "workspace:*",
+    "dsh-patch-preview": "workspace:*",
+    "dsh-pi-mcp": "workspace:*",
+    "dsh-pi-tools": "workspace:*",
+    "dsh-prompt-optimizer": "workspace:*",
+    "dsh-prompt-shortcut": "workspace:*",
+    "dsh-roles": "workspace:*",
+    "dsh-session-groups": "workspace:*",
+    "dsh-side-chat": "workspace:*",
+    "dsh-task-board": "workspace:*",
+    "dsh-web-access": "workspace:*",
+    "dsh-workspace-manager": "workspace:*",
+    "dsh-open-in-default": "workspace:*"
   },
   "devDependencies": {
     "@deepseek-ai/dsh-brand": "workspace:*",
@@ -176,7 +212,8 @@
     "execa": "^10.0.1",
     "ws": "8.21.3",
     "@deepseek-ai/dsh-deepseek-auth": "workspace:*",
-    "@deepseek-ai/dsh-util-bwrap": "workspace:*"
+    "@deepseek-ai/dsh-util-bwrap": "workspace:*",
+    "@deepseek-ai/dsh-util-text-secrets": "workspace:*"
   },
   "exports": {
     "./profile-boot": {

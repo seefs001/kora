@@ -39,6 +39,8 @@ export interface ResolveDirectAttachEndpointOptions {
   readonly tailscalePort?: number
   /** Optional Cloud Hub proxy WebSocket/HTTP fallback URL. */
   readonly hubProxyUrl?: string
+  /** Pinned Hub Ed25519 public key (64 hex chars) used to verify the ticket signature. */
+  readonly hubEd25519PubHex?: string
   /** Optional clock override in Unix milliseconds (defaults to `Date.now()`). */
   readonly nowMs?: number
 }
@@ -86,7 +88,11 @@ export function resolveDirectAttachEndpoint(
   options: ResolveDirectAttachEndpointOptions,
 ): DirectAttachEndpointResolution {
   const nowMs = options.nowMs ?? Date.now()
-  const basic = verifyDirectAttachTicketLocal(ticket, { nowMs, requireLocalIpc: false })
+  const basic = verifyDirectAttachTicketLocal(ticket, {
+    ...(options.hubEd25519PubHex === undefined ? {} : { hubEd25519PubHex: options.hubEd25519PubHex }),
+    nowMs,
+    requireLocalIpc: false,
+  })
   if (!basic.ok) {
     return {
       mode: 'rejected',
@@ -282,10 +288,17 @@ export class DesktopDirectAttachCoordinator {
       throw new Error('Cannot attach direct-attach port to a destroyed WebContents.')
     }
 
+    const pinnedHubPubHex = typeof request.hubEd25519PubHex === 'string'
+      ? request.hubEd25519PubHex.trim()
+      : ''
+    if (pinnedHubPubHex.length === 0) {
+      throw new Error('DirectAttachTicket rejected (missing_hub_public_key): pinned Hub Ed25519 public key is required.')
+    }
+
     const nowFn = this.#options.now ?? Date.now
     const nowMs = nowFn()
     const check = verifyDirectAttachTicketLocal(request.ticket, {
-      ...(request.hubEd25519PubHex === undefined ? {} : { hubEd25519PubHex: request.hubEd25519PubHex }),
+      hubEd25519PubHex: pinnedHubPubHex,
       minAuthEpoch: this.#minAuthEpoch,
       nowMs,
       requireLocalIpc: true,
@@ -337,7 +350,7 @@ export class DesktopDirectAttachCoordinator {
       sessionId,
       ticket: request.ticket,
       socketPath,
-      ...(request.hubEd25519PubHex === undefined ? {} : { hubEd25519PubHex: request.hubEd25519PubHex }),
+      hubEd25519PubHex: pinnedHubPubHex,
       minAuthEpoch: this.#minAuthEpoch,
     }, [channel.port1])
 

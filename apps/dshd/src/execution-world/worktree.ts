@@ -5,14 +5,21 @@
  * @module @deepseek-ai/dsh-dshd/execution-world/worktree
  */
 
+import { isSafeGitRef } from '@deepseek-ai/dsh-daemon-protocol'
 import { assertPathAccess } from '../policy.ts'
 import { ExecutionWorldError, type ExecutionCallContext } from './errors.ts'
 import {
-  handleGitExec,
   parseWorktreePorcelain,
+  runGitCommand,
   type GitLaneScheduler,
   type GitWorktreeEntry,
 } from './git.ts'
+
+function assertSafeWorktreeRef(value: string, name: string): void {
+  if (!isSafeGitRef(value)) {
+    throw new ExecutionWorldError('POLICY_DENIED', `Unsafe git reference for "${name}": "${value}".`)
+  }
+}
 
 /**
  * List all Git worktrees belonging to a repository.
@@ -27,7 +34,7 @@ export async function handleWorktreeList(
   ctx: ExecutionCallContext,
 ): Promise<{ readonly worktrees: readonly GitWorktreeEntry[] }> {
   const cwd = params.repoPath ?? params.cwd ?? ctx.policy?.workspaceRoot ?? ctx.fallbackRoot ?? process.cwd()
-  const res = await handleGitExec(scheduler, { cwd, args: ['worktree', 'list', '--porcelain'], priority: 'normal' }, ctx)
+  const res = await runGitCommand(scheduler, cwd, ['worktree', 'list', '--porcelain'], 'normal', ctx, 'read')
   if (res.exitCode !== 0) {
     throw new ExecutionWorldError('INTERNAL_ERROR', res.stderr.trim() || 'git worktree list failed')
   }
@@ -53,6 +60,10 @@ export async function handleWorktreeCreate(
   },
   ctx: ExecutionCallContext,
 ): Promise<{ readonly targetDir: string; readonly branch: string; readonly stdout: string }> {
+  assertSafeWorktreeRef(params.branch, 'branch')
+  if (params.baseRef !== undefined && params.baseRef.length > 0) {
+    assertSafeWorktreeRef(params.baseRef, 'baseRef')
+  }
   const cwd = params.repoPath ?? params.cwd ?? ctx.policy?.workspaceRoot ?? ctx.fallbackRoot ?? process.cwd()
   const targetAccess = await assertPathAccess(params.targetDir, 'write', {
     policy: ctx.policy,
@@ -69,7 +80,7 @@ export async function handleWorktreeCreate(
     args.push(targetAccess.realPath, params.branch)
   }
 
-  const res = await handleGitExec(scheduler, { cwd, args, write: true, priority: 'high' }, ctx)
+  const res = await runGitCommand(scheduler, cwd, args, 'high', ctx, 'write')
   if (res.exitCode !== 0) {
     throw new ExecutionWorldError('INTERNAL_ERROR', res.stderr.trim() || 'git worktree add failed')
   }
@@ -105,8 +116,8 @@ export async function handleWorktreeRemove(
   })
   const args = ['worktree', 'remove']
   if (params.force === true) args.push('--force')
-  args.push(targetAccess.realPath)
-  const res = await handleGitExec(scheduler, { cwd, args, write: true, priority: 'high' }, ctx)
+  args.push('--', targetAccess.realPath)
+  const res = await runGitCommand(scheduler, cwd, args, 'high', ctx, 'write')
   if (res.exitCode !== 0) {
     throw new ExecutionWorldError('INTERNAL_ERROR', res.stderr.trim() || 'git worktree remove failed')
   }
@@ -126,10 +137,13 @@ export async function handleWorktreePrune(
   ctx: ExecutionCallContext,
 ): Promise<{ readonly pruned: true; readonly stdout: string }> {
   const cwd = params.repoPath ?? params.cwd ?? ctx.policy?.workspaceRoot ?? ctx.fallbackRoot ?? process.cwd()
-  const res = await handleGitExec(
+  const res = await runGitCommand(
     scheduler,
-    { cwd, args: ['worktree', 'prune', '--verbose'], write: true, priority: 'normal' },
+    cwd,
+    ['worktree', 'prune', '--verbose'],
+    'normal',
     ctx,
+    'write',
   )
   if (res.exitCode !== 0) {
     throw new ExecutionWorldError('INTERNAL_ERROR', res.stderr.trim() || 'git worktree prune failed')
@@ -149,16 +163,19 @@ export async function handleWorktreeDiffPatch(
   params: { readonly worktreePath?: string; readonly cwd?: string; readonly baseRef?: string },
   ctx: ExecutionCallContext,
 ): Promise<{ readonly patch: string; readonly headSha: string | null }> {
-  const cwd = params.worktreePath ?? params.cwd ?? ctx.policy?.workspaceRoot ?? ctx.fallbackRoot ?? process.cwd()
-  const diffArgs = ['diff', '--binary']
   if (params.baseRef !== undefined && params.baseRef.length > 0) {
-    diffArgs.push(params.baseRef)
+    assertSafeWorktreeRef(params.baseRef, 'baseRef')
+  }
+  const cwd = params.worktreePath ?? params.cwd ?? ctx.policy?.workspaceRoot ?? ctx.fallbackRoot ?? process.cwd()
+  const diffArgs = ['diff', '--no-color', '--binary']
+  if (params.baseRef !== undefined && params.baseRef.length > 0) {
+    diffArgs.push(params.baseRef, '--')
   } else {
-    diffArgs.push('HEAD')
+    diffArgs.push('HEAD', '--')
   }
   const [diffRes, headRes] = await Promise.all([
-    handleGitExec(scheduler, { cwd, args: diffArgs, priority: 'normal' }, ctx),
-    handleGitExec(scheduler, { cwd, args: ['rev-parse', 'HEAD'], priority: 'normal' }, ctx),
+    runGitCommand(scheduler, cwd, diffArgs, 'normal', ctx, 'read'),
+    runGitCommand(scheduler, cwd, ['rev-parse', 'HEAD'], 'normal', ctx, 'read'),
   ])
   if (diffRes.exitCode !== 0) {
     throw new ExecutionWorldError('INTERNAL_ERROR', diffRes.stderr.trim() || 'git diff failed')

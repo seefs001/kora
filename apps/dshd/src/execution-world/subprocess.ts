@@ -8,7 +8,8 @@
 
 import { spawn } from 'node:child_process'
 import { access } from 'node:fs/promises'
-import { constants } from 'node:fs'
+import { constants, realpathSync } from 'node:fs'
+import { resolve } from 'node:path'
 import type { DaemonSandboxCapability } from '@deepseek-ai/dsh-daemon-protocol'
 import { assertPathAccess, buildSanitizedEnv } from '../policy.ts'
 import { ExecutionWorldError, type ExecutionCallContext } from './errors.ts'
@@ -33,8 +34,8 @@ export interface SubprocessExecParams {
   readonly timeoutMs?: number
   /** Maximum bytes to capture per stream (defaults to 4 MiB). */
   readonly maxOutputBytes?: number
-  /** Optional sandbox backend override for `sandbox.exec` / `sandbox.run`. */
-  readonly backend?: DaemonSandboxCapability
+  /** Optional sandbox backend override for `sandbox.exec` / `sandbox.run` (`'none'` is rejected). */
+  readonly backend?: Exclude<DaemonSandboxCapability, 'none'>
 }
 
 /** Captured output and exit metadata from `subprocess.exec` or `sandbox.exec`. */
@@ -91,26 +92,46 @@ function escapeSbplString(value: string): string {
   return value.replaceAll('\\', '\\\\').replaceAll('"', '\\"')
 }
 
+function canonicalizeSandboxPath(targetPath: string, baseDir?: string): string {
+  const abs = baseDir !== undefined ? resolve(baseDir, targetPath) : resolve(targetPath)
+  try {
+    return realpathSync(abs)
+  } catch (_err) {
+    return abs
+  }
+}
+
 function buildSeatbeltProfile(
   workspaceRoot: string,
   writePaths: readonly string[],
+  readOnlyPaths: readonly string[],
   allowNetwork: boolean,
   profileDir: string,
 ): string {
+  const realWorkspaceRoot = canonicalizeSandboxPath(workspaceRoot)
+  const absProfileDir = resolve(profileDir)
+  const realProfileDir = canonicalizeSandboxPath(absProfileDir)
+
   const lines: string[] = [
     '(version 1)',
     '(allow default)',
-    `(deny file-read* file-write* (subpath "${escapeSbplString(profileDir)}/identity.json"))`,
-    `(deny file-read* file-write* (subpath "${escapeSbplString(profileDir)}/hub-pin.json"))`,
-    `(deny file-read* file-write* (subpath "${escapeSbplString(profileDir)}/pty"))`,
     '(deny file-write*)',
     '(allow file-write* (subpath "/dev"))',
     '(allow file-write* (subpath "/tmp"))',
     '(allow file-write* (subpath "/private/tmp"))',
   ]
   for (const writeRoot of writePaths) {
-    const resolvedRoot = writeRoot.startsWith('/') ? writeRoot : `${workspaceRoot}/${writeRoot}`
+    const resolvedRoot = canonicalizeSandboxPath(writeRoot, realWorkspaceRoot)
     lines.push(`(allow file-write* (subpath "${escapeSbplString(resolvedRoot)}"))`)
+  }
+  for (const roPath of readOnlyPaths) {
+    const resolvedRo = canonicalizeSandboxPath(roPath, realWorkspaceRoot)
+    lines.push(`(deny file-write* (subpath "${escapeSbplString(resolvedRo)}"))`)
+  }
+  // Place daemon profile deny rules LAST because Seatbelt SBPL evaluates last-match-wins.
+  lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(realProfileDir)}"))`)
+  if (absProfileDir !== realProfileDir) {
+    lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(absProfileDir)}"))`)
   }
   if (!allowNetwork) {
     lines.push('(deny network*)')
@@ -221,13 +242,13 @@ function runChildProcess(
 }
 
 /**
- * Execute a subprocess under policy cwd validation, `NMEM_AGENT_ID` env scrubbing,
- * step-scoped in-memory credential injection, and timeout enforcement.
+ * Execute an internal daemon-vetted subprocess (such as a policy-checked Git command)
+ * under cwd validation, env scrubbing, step-scoped in-memory credentials, and timeouts.
  * @param params - Command, args, cwd, env, and timeout configuration.
  * @param ctx - Active execution call context.
  * @returns Captured {@link SubprocessExecResult}.
  */
-export async function handleSubprocessExec(
+export async function runSanitizedSubprocess(
   params: SubprocessExecParams,
   ctx: ExecutionCallContext,
 ): Promise<SubprocessExecResult> {
@@ -261,8 +282,26 @@ export async function handleSubprocessExec(
 }
 
 /**
- * Execute a command inside an OS sandbox (`sandbox-exec` on macOS or `bwrap` on Linux when available,
- * falling back to strict policy env/cwd containment when OS primitives are unavailable).
+ * Execute a subprocess under policy cwd validation, `NMEM_AGENT_ID` env scrubbing,
+ * step-scoped in-memory credential injection, and timeout enforcement.
+ * Rejects calls under `read_only` execution grants.
+ * @param params - Command, args, cwd, env, and timeout configuration.
+ * @param ctx - Active execution call context.
+ * @returns Captured {@link SubprocessExecResult}.
+ */
+export async function handleSubprocessExec(
+  params: SubprocessExecParams,
+  ctx: ExecutionCallContext,
+): Promise<SubprocessExecResult> {
+  if (ctx.policy !== undefined && ctx.policy.grantTier === 'read_only') {
+    throw new ExecutionWorldError('POLICY_DENIED', 'subprocess.exec is forbidden under read_only execution grant.')
+  }
+  return runSanitizedSubprocess(params, ctx)
+}
+
+/**
+ * Execute a command inside a mandatory OS sandbox (`sandbox-exec` on macOS or `bwrap` on Linux).
+ * Fails closed with `POLICY_DENIED` if no OS sandbox backend is available or if `backend: 'none'` is requested.
  * @param params - Command, args, cwd, optional backend override, and timeout configuration.
  * @param ctx - Active execution call context.
  * @returns Captured {@link SubprocessExecResult} tagged with the active `sandboxBackend`.
@@ -273,6 +312,9 @@ export async function handleSandboxExec(
 ): Promise<SubprocessExecResult> {
   if (params.command.trim().length === 0) {
     throw new ExecutionWorldError('POLICY_DENIED', 'sandbox.exec command must not be empty.')
+  }
+  if ((params.backend as string | undefined) === 'none') {
+    throw new ExecutionWorldError('POLICY_DENIED', 'sandbox.exec forbids disabling OS sandboxing via backend="none".')
   }
   const targetCwd = params.cwd ?? ctx.policy?.workspaceRoot ?? ctx.fallbackRoot ?? process.cwd()
   const cwdAccess = await assertPathAccess(targetCwd, 'read', {
@@ -289,16 +331,36 @@ export async function handleSandboxExec(
   const timeoutMs = Math.max(100, params.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const maxOutputBytes = Math.max(1024, params.maxOutputBytes ?? MAX_CAPTURE_BYTES)
   const detected = await probeSandboxCapability()
+  if (detected === 'none') {
+    throw new ExecutionWorldError(
+      'POLICY_DENIED',
+      'No supported OS sandbox backend is available on this host; refusing unsandboxed execution.',
+    )
+  }
   const backend = params.backend ?? detected
+  if (backend !== detected) {
+    throw new ExecutionWorldError(
+      'POLICY_DENIED',
+      `Requested sandbox backend "${backend}" does not match available host backend "${detected}".`,
+    )
+  }
   const allowNetwork = ctx.policy?.allowNetwork ?? false
-  const writePaths = ctx.policy !== undefined
-    ? (ctx.policy.grantTier === 'read_only' ? [] : ctx.policy.writePaths)
-    : [cwdAccess.realPath]
+  let writePaths: readonly string[]
+  if (ctx.policy === undefined) {
+    writePaths = [cwdAccess.realPath]
+  } else if (ctx.policy.grantTier === 'read_only') {
+    writePaths = []
+  } else {
+    writePaths = ctx.policy.writePaths
+  }
+  const readOnlyPaths = ctx.policy?.readOnlyPaths ?? []
+  const workspaceRoot = ctx.policy?.workspaceRoot ?? cwdAccess.realPath
 
-  if (backend === 'seatbelt' && process.platform === 'darwin' && detected === 'seatbelt') {
+  if (backend === 'seatbelt' && process.platform === 'darwin') {
     const profile = buildSeatbeltProfile(
-      ctx.policy?.workspaceRoot ?? cwdAccess.realPath,
+      workspaceRoot,
       writePaths,
+      readOnlyPaths,
       allowNetwork,
       ctx.profileDir,
     )
@@ -314,7 +376,9 @@ export async function handleSandboxExec(
     )
   }
 
-  if (backend === 'bwrap_landlock' && process.platform === 'linux' && detected === 'bwrap_landlock') {
+  if (backend === 'bwrap_landlock' && process.platform === 'linux') {
+    const realWorkspaceRoot = canonicalizeSandboxPath(workspaceRoot)
+    const realProfileDir = canonicalizeSandboxPath(ctx.profileDir)
     const bwrapArgs: string[] = [
       '--ro-bind', '/', '/',
       '--dev', '/dev',
@@ -322,9 +386,15 @@ export async function handleSandboxExec(
       '--tmpfs', '/tmp',
     ]
     for (const writeRoot of writePaths) {
-      const resolvedRoot = writeRoot.startsWith('/') ? writeRoot : `${cwdAccess.realPath}/${writeRoot}`
+      const resolvedRoot = canonicalizeSandboxPath(writeRoot, realWorkspaceRoot)
       bwrapArgs.push('--bind', resolvedRoot, resolvedRoot)
     }
+    for (const roPath of readOnlyPaths) {
+      const resolvedRo = canonicalizeSandboxPath(roPath, realWorkspaceRoot)
+      bwrapArgs.push('--ro-bind', resolvedRo, resolvedRo)
+    }
+    // Mount empty tmpfs over daemon profileDir AFTER --ro-bind / / and --bind writePaths to hide all daemon secrets/sockets.
+    bwrapArgs.push('--tmpfs', realProfileDir)
     if (!allowNetwork) {
       bwrapArgs.push('--unshare-net')
     }
@@ -341,14 +411,8 @@ export async function handleSandboxExec(
     )
   }
 
-  return runChildProcess(
-    params.command,
-    params.args ?? [],
-    cwdAccess.realPath,
-    env,
-    timeoutMs,
-    maxOutputBytes,
-    'none',
-    params.stdin,
+  throw new ExecutionWorldError(
+    'POLICY_DENIED',
+    `OS sandbox backend "${backend}" is not supported on platform "${process.platform}"; refusing unsandboxed execution.`,
   )
 }

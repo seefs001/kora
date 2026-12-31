@@ -11,7 +11,12 @@ import { SubagentRowActions, type SubagentRowActionsInjected } from './SubagentR
 import {
   SubagentReadOnlyComposer, type SubagentReadOnlyMatch,
 } from './SubagentReadOnlyComposer.tsx'
-import { registerSidebarChat, subagentChatAddress } from './sidebar-chat/index.tsx'
+import {
+  SubagentPeek, SubagentWaitingDock, type SubagentPeekInjected,
+} from './SubagentPeek.tsx'
+import { createPeekSeenStore, type PeekTargetHost } from './subagent-peek-model.ts'
+import { registerSidebarChat, sessionChatAddress, subagentChatAddress } from './sidebar-chat/index.tsx'
+import type { SessionTarget } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -35,6 +40,10 @@ export type { SubagentRowActionsInjected, SubagentRowActionsProps } from './Suba
 export type {
   SubagentReadOnlyComposerProps, SubagentReadOnlyMatch,
 } from './SubagentReadOnlyComposer.tsx'
+export { SubagentPeek, SubagentWaitingDock } from './SubagentPeek.tsx'
+export type {
+  SubagentPeekInjected, SubagentPeekProps, SubagentWaitingDockProps,
+} from './SubagentPeek.tsx'
 
 /**
  * Required services for subagent presentation and navigation. `uiSession:sessionStatus` provides the
@@ -124,6 +133,28 @@ export function apply(ctx: ClientContext): void {
       preferNewPane: true,
     })
   }
+  const seenStore = createPeekSeenStore()
+  ctx.effect(() => () => { seenStore.clear() }, 'ui-subagent: peek seen cache')
+  const openPeekTarget = (target: SessionTarget, host: PeekTargetHost): void => {
+    if (host === 'main') {
+      ctx.uiWorkspace.openSession(target)
+      return
+    }
+    const address = typeof target === 'string'
+      ? sessionChatAddress(target)
+      : subagentChatAddress(target)
+    ctx.sidebarRight.openResource(address, {
+      kind: 'subagentchat',
+      destination: host,
+    })
+  }
+  const peekActions = (): SubagentPeekInjected => ({
+    openTarget: openPeekTarget,
+    refreshProjections(sessionId: SessionId) {
+      return ctx.sessions.refreshProjections(sessionId)
+    },
+    seenStore,
+  })
   const catalogActions = (_parentSessionId: SessionId): SubagentCatalogInjected => ({
     openChild(address: SubagentAddress) {
       ctx.uiWorkspace.openSession(address)
@@ -170,6 +201,26 @@ export function apply(ctx: ClientContext): void {
       locale: NS,
       inject: catalogActions,
     }, SubagentHeaderLineage),
+  )
+  ctx.slots.inject(
+    'conversation.session.header.utilities',
+    () => ctx.slots.register({
+      name: 'conversation.session.header.utilities',
+      id: 'subagent-peek',
+      order: 20,
+      locale: NS,
+      inject: peekActions,
+    }, SubagentPeek),
+  )
+  ctx.slots.inject(
+    'conversation.input.dock',
+    () => ctx.slots.register({
+      name: 'conversation.input.dock',
+      id: 'subagent-peek',
+      order: 35,
+      locale: NS,
+      inject: peekActions,
+    }, SubagentWaitingDock),
   )
   ctx.slots.inject(
     'conversation.composer',

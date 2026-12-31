@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Workspace manager",
+    "description": "Inspect saved workspaces, clean up idle resources, and attach multiple project directories per conversation with cross-repo context and write access."
+  }
+}

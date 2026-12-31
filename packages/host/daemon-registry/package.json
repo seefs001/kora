@@ -1,7 +1,7 @@
 {
   "name": "@deepseek-ai/dsh-daemon-registry",
   "description": "Cloud Hub daemon registry, Noise_NK WSS broker, epoch fencing, Execution World RPC client, ctx.dshFs, and ctx.sessionLifecycle",
-  "version": "0.4.0-rc.1",
+  "version": "0.4.1-alpha.1",
   "publishConfig": {
     "access": "public"
   },

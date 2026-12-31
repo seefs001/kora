@@ -27,11 +27,11 @@ function SidebarFrame({ renderSlot }: PropsRenderSlots<'sidebar'>) {
 async function bench(declare = true) {
   const root = new Context()
   let ctx: Context | undefined
-  const owner = root.plugin((owned: Context) => { ctx = owned })
+  const owner = root.use((owned: Context) => { ctx = owned })
   owners.add(owner)
   await owner.await()
   if (ctx === undefined) throw new Error('the sidebar fixture owner did not activate')
-  await ctx.plugin(SlotRegistry).await()
+  await ctx.use(SlotRegistry).await()
   const layout = { toggleSidebar: vi.fn(), selectPanel: vi.fn() }
   const uiWorkspace = { startSession: vi.fn() }
   ctx.provide('shortcuts', { catalog: createSnapshotStore([]) } as never)
@@ -63,7 +63,7 @@ describe('ui-sidebar apply', () => {
 
   it('registers the shell and declares its child seats', async () => {
     const b = await bench()
-    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    await b.ctx.use({ inject: [...inject], apply }).await()
     expect(b.slots.entries('sidebar')).toHaveLength(1)
     expect(b.slots.spec('sidebar.brand.mark')).toEqual({ kind: 'single', scope: 'root' })
     expect(b.slots.spec('sidebar.brand.name')).toEqual({ kind: 'single', scope: 'root' })
@@ -105,7 +105,7 @@ describe('ui-sidebar apply', () => {
 
   it('waits for the sidebar declaration before registering', async () => {
     const b = await bench(false)
-    const fiber = b.ctx.plugin({ inject: [...inject], apply })
+    const fiber = b.ctx.use({ inject: [...inject], apply })
     await fiber.await()
     expect(b.slots.entries('sidebar')).toHaveLength(0)
     expect(b.slots.spec('sidebar.panellist')).toBeUndefined()
@@ -129,10 +129,10 @@ describe('ui-sidebar apply', () => {
 
   it('projects plugin-owned panel entries and removes them with their owner', async () => {
     const b = await bench()
-    const sidebar = b.ctx.plugin({ inject: [...inject], apply })
+    const sidebar = b.ctx.use({ inject: [...inject], apply })
     await sidebar.await()
     const injected = (b.slots.entries('sidebar')[0]!.inject as () => SidebarRootInjected)()
-    const panel = b.ctx.plugin({
+    const panel = b.ctx.use({
       inject: ['slots'],
       apply(ctx: Context) {
         ctx.slots.register({ name: 'main', key: 'custom-panel' }, () => 'Custom panel')
@@ -160,7 +160,7 @@ describe('ui-sidebar apply', () => {
 
   it('removes the entry and child declaration on teardown', async () => {
     const b = await bench()
-    const fiber = b.ctx.plugin({ inject: [...inject], apply })
+    const fiber = b.ctx.use({ inject: [...inject], apply })
     await fiber.await()
     await fiber.dispose()
     expect(b.slots.entries('sidebar')).toHaveLength(0)

@@ -247,13 +247,14 @@ export type PairingTokenDispatchResult =
     readonly kind: 'headless_ci'
     readonly prefix: typeof PAIRING_TOKEN_PREFIXES.HEADLESS_API_KEY
     readonly channel: PairingTokenInputChannel
-    readonly requiresOfflineEd25519Verify: false
-    readonly keySecret: string
+    readonly requiresOfflineEd25519Verify: true
+    readonly payloadB64Url: string
+    readonly signatureB64Url: Ed25519SignatureB64Url
   }
   | {
     readonly ok: true
     readonly kind: 'ephemeral'
-    readonly prefix: typeof PAIRING_TOKEN_PREFIXES.EPHEMERAL_JOIN
+    readonly prefix: typeof PAIRING_TOKEN_PREFIXES.EPHEMERAL_JOIN | 'dsh_ephemeral_v1_'
     readonly envVar: typeof PAIRING_TOKEN_ENV_VAR
     readonly channel: PairingTokenInputChannel
     readonly ttlMs: typeof PAIRING_TOKEN_TTL_MS.ephemeral
@@ -372,6 +373,7 @@ const SAS_SHORT_CODE_RE = /^[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/u
 const URL_SCHEME_OR_QUERY_RE = /^(?:https?|wss?):\/\/|[?&#]token=/iu
 const WHITESPACE_RE = /\s/u
 const UTF8_ENCODER = new TextEncoder()
+const EPHEMERAL_JOIN_ALIAS_PREFIX = 'dsh_ephemeral_v1_' as const
 
 /**
  * Validate whether a string matches the `hub_<id>` Hub identifier grammar.
@@ -494,14 +496,20 @@ export function dispatchPairingToken(
     }
   }
 
+  let ephemeralPrefix: typeof PAIRING_TOKEN_PREFIXES.EPHEMERAL_JOIN | typeof EPHEMERAL_JOIN_ALIAS_PREFIX | null = null
   if (trimmed.startsWith(PAIRING_TOKEN_PREFIXES.EPHEMERAL_JOIN)) {
-    const body = trimmed.slice(PAIRING_TOKEN_PREFIXES.EPHEMERAL_JOIN.length)
+    ephemeralPrefix = PAIRING_TOKEN_PREFIXES.EPHEMERAL_JOIN
+  } else if (trimmed.startsWith(EPHEMERAL_JOIN_ALIAS_PREFIX)) {
+    ephemeralPrefix = EPHEMERAL_JOIN_ALIAS_PREFIX
+  }
+  if (ephemeralPrefix !== null) {
+    const body = trimmed.slice(ephemeralPrefix.length)
     const split = splitSignedTokenBody(body)
     if (!split.ok) return split
     return {
       ok: true,
       kind: 'ephemeral',
-      prefix: PAIRING_TOKEN_PREFIXES.EPHEMERAL_JOIN,
+      prefix: ephemeralPrefix,
       envVar: PAIRING_TOKEN_ENV_VAR,
       channel,
       ttlMs: PAIRING_TOKEN_TTL_MS.ephemeral,
@@ -512,28 +520,24 @@ export function dispatchPairingToken(
   }
 
   if (trimmed.startsWith(PAIRING_TOKEN_PREFIXES.HEADLESS_API_KEY)) {
-    const keySecret = trimmed.slice(PAIRING_TOKEN_PREFIXES.HEADLESS_API_KEY.length)
-    if (keySecret.length < 24 || !B64URL_RE.test(keySecret)) {
-      return {
-        ok: false,
-        code: 'malformed_encoding',
-        message: 'Headless API key token body must be at least 24 base64url characters.',
-      }
-    }
+    const body = trimmed.slice(PAIRING_TOKEN_PREFIXES.HEADLESS_API_KEY.length)
+    const split = splitSignedTokenBody(body)
+    if (!split.ok) return split
     return {
       ok: true,
       kind: 'headless_ci',
       prefix: PAIRING_TOKEN_PREFIXES.HEADLESS_API_KEY,
       channel,
-      requiresOfflineEd25519Verify: false,
-      keySecret,
+      requiresOfflineEd25519Verify: true,
+      payloadB64Url: split.payloadB64Url,
+      signatureB64Url: split.signatureB64Url,
     }
   }
 
   return {
     ok: false,
     code: 'unknown_prefix',
-    message: `Unsupported pairing token prefix; expected ${PAIRING_TOKEN_PREFIXES.PERSISTENT}, ${PAIRING_TOKEN_PREFIXES.HEADLESS_API_KEY}, or ${PAIRING_TOKEN_PREFIXES.EPHEMERAL_JOIN}.`,
+    message: `Unsupported pairing token prefix; expected ${PAIRING_TOKEN_PREFIXES.PERSISTENT}, ${PAIRING_TOKEN_PREFIXES.HEADLESS_API_KEY}, ${PAIRING_TOKEN_PREFIXES.EPHEMERAL_JOIN}, or ${EPHEMERAL_JOIN_ALIAS_PREFIX}.`,
   }
 }
 

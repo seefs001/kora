@@ -10,6 +10,29 @@ import type { createLayoutStore } from './stores.ts'
 /** Identity shared by a sidebar panel entry and its main-slot occupant. */
 export type MainPanelId = Branded<'MainPanelId'>
 
+/** Target payload passed to a registered panel navigator. */
+export interface PanelNavigationTarget {
+  /** Target panel identifier. */
+  readonly panelId: string
+  /** Optional sub-route or view key inside the panel. */
+  readonly route?: string
+  /** Optional structured navigation parameters. */
+  readonly params?: Readonly<Record<string, unknown>>
+}
+
+/** Result returned by {@link ILayout.navigatePanel}. */
+export interface PanelNavigationResult {
+  /** True when a panel navigator or main panel handled the request. */
+  readonly handled: boolean
+  /** Optional error reason when handling failed. */
+  readonly error?: string
+}
+
+/** Handler invoked when another feature navigates to a registered panel. */
+export type PanelNavigator = (
+  target: PanelNavigationTarget,
+) => PanelNavigationResult | Promise<PanelNavigationResult> | boolean | void
+
 /** Root-scoped navigation state exposed to panel-aware components. */
 export interface PanelInfo {
   /** Null displays the Conversation. A global panel hides it without releasing the main Session. */
@@ -56,11 +79,30 @@ export interface ILayout {
    *   installs a fullscreen exit at once.
    */
   closeRightbar(instant?: boolean): void
+  /**
+   * Register a panel-specific navigation handler for cross-feature deep links.
+   * @param panelId - target panel key.
+   * @param navigator - callback executed when {@link navigatePanel} targets this panel.
+   * @returns disposer that unregisters this handler.
+   */
+  registerPanelNavigator(panelId: string, navigator: PanelNavigator): () => void
+  /**
+   * Navigate to a panel by id, delegating to a registered {@link PanelNavigator} when present
+   * or falling back to {@link selectPanel} for registered main panels.
+   * @param panelId - target panel key.
+   * @param options - optional sub-route and structured parameters.
+   * @returns whether a navigator or main panel handled the request.
+   */
+  navigatePanel(
+    panelId: string,
+    options?: { readonly route?: string; readonly params?: Readonly<Record<string, unknown>> },
+  ): Promise<PanelNavigationResult>
 }
 
 /** Cross-plugin panel-action face (ctx.layout). */
 export class LayoutController implements ILayout {
   private navigation = new AbortController()
+  private readonly panelNavigators = new Map<string, PanelNavigator>()
 
   /**
    * @param panels - actions of the instance shared with the root entry.
@@ -95,6 +137,7 @@ export class LayoutController implements ILayout {
   /** Invalidate pending navigations when the layout owner is unloaded. */
   dispose(): void {
     this.navigation.abort()
+    this.panelNavigators.clear()
   }
 
   /** Toggle the sidebar panel (closed ⟷ contract default width). */
@@ -110,5 +153,40 @@ export class LayoutController implements ILayout {
   /** Report the right panel as hidden: no track, no handle. */
   closeRightbar(instant?: boolean): void {
     this.panels.closeRightbar(instant)
+  }
+
+  /** Register a panel-specific navigation handler for cross-feature deep links. */
+  registerPanelNavigator(panelId: string, navigator: PanelNavigator): () => void {
+    this.panelNavigators.set(panelId, navigator)
+    return () => {
+      if (this.panelNavigators.get(panelId) === navigator) {
+        this.panelNavigators.delete(panelId)
+      }
+    }
+  }
+
+  /** Navigate to a panel via its registered handler or main-slot fallback. */
+  async navigatePanel(
+    panelId: string,
+    options?: { readonly route?: string; readonly params?: Readonly<Record<string, unknown>> },
+  ): Promise<PanelNavigationResult> {
+    const target: PanelNavigationTarget = {
+      panelId,
+      ...(options?.route !== undefined ? { route: options.route } : {}),
+      ...(options?.params !== undefined ? { params: options.params } : {}),
+    }
+    const navigator = this.panelNavigators.get(panelId)
+    if (navigator !== undefined) {
+      const outcome = await navigator(target)
+      if (typeof outcome === 'boolean') return { handled: outcome }
+      if (outcome !== undefined) return outcome
+      return { handled: true }
+    }
+    const mainId = panelId as MainPanelId
+    if (this.hasMainPanel(mainId)) {
+      this.selectPanel(mainId)
+      return { handled: true }
+    }
+    return { handled: false }
   }
 }

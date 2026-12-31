@@ -6,6 +6,7 @@ import type {} from '@deepseek-ai/dsh-fs'
 import { canOpenNativePath, nativeFileManager, nativeFileApplications, openNativeFileApplication, openNativeAssociatedPath, revealNativePath } from '@deepseek-ai/dsh-native-command'
 import type { NativeFileApplication } from '@deepseek-ai/dsh-native-command/types'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { resolveSpecialHubPath } from './scope-auth.ts'
 import type { DesktopFileOpenRequest, DesktopFileOpenValue } from './types.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -127,7 +128,8 @@ export class DesktopFiles extends TypertRemoteService {
   private async verifyDesktopPath(path: string, signal: AbortSignal): Promise<string> {
     if (path.length === 0) throw new RemoteError('gateway/bad-request', 'A non-empty file path is required', {})
     signal.throwIfAborted()
-    const hostPath = resolve(path)
+    const special = resolveSpecialHubPath(this.ctx, path)
+    const hostPath = resolve(special?.path ?? path)
     const { fs } = this.ctx
     const mapped = fs.processPathFromHostPath(hostPath)
     if (mapped === undefined || fs.processPath(await fs.resolve(mapped, { signal })) !== hostPath) {

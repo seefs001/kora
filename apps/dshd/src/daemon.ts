@@ -133,7 +133,8 @@ export async function performDaemonJoin(options: PerformDaemonJoinOptions): Prom
       tokenId: verified.payload.tokenId,
       credentialSecret,
       ...(destroyEpoch !== undefined ? { destroyEpoch } : {}),
-      ...(verified.payload.requireTerminalFingerprintConfirm && options.onSasPrompt !== undefined
+      ...((verified.payload.requireTerminalFingerprintConfirm || verified.payload.kind !== 'ephemeral')
+        && options.onSasPrompt !== undefined
         ? { onSasVerify: options.onSasPrompt }
         : {}),
     },
@@ -141,6 +142,12 @@ export async function performDaemonJoin(options: PerformDaemonJoinOptions): Prom
 
   // Close initial pairing carrier cleanly; persistent daemon run reconnects with pinned credentials.
   opened.ws.close(1000, 'pairing_complete')
+
+  const ackMinAuthEpoch = opened.ack.minAuthEpoch !== undefined
+    && Number.isSafeInteger(opened.ack.minAuthEpoch)
+    && opened.ack.minAuthEpoch >= 0
+    ? opened.ack.minAuthEpoch
+    : undefined
 
   const hubPin: HubPinRecord = {
     v: 1,
@@ -155,6 +162,8 @@ export async function performDaemonJoin(options: PerformDaemonJoinOptions): Prom
     pairedAtMs: Date.now(),
     ...(label !== undefined ? { label } : {}),
     tags,
+    permissionCeiling: [...verified.payload.permissionCeiling],
+    ...(ackMinAuthEpoch !== undefined ? { minAuthEpoch: ackMinAuthEpoch } : {}),
     ...(verified.payload.directTailscaleHint !== undefined
       ? { directTailscaleHint: verified.payload.directTailscaleHint }
       : {}),
@@ -258,24 +267,55 @@ export class DaemonCore {
     this.#startedAtMs = Date.now()
     const paths = resolveProfilePaths(this.#profileDir)
 
-    // Zero-touch ephemeral sandbox bootstrap: read & immediately delete DSH_JOIN_TOKEN from process.env!
+    // Zero-touch ephemeral sandbox bootstrap: always read & immediately scrub DSH_JOIN_TOKEN from process.env!
     const ephemeralEnvToken = process.env[PAIRING_TOKEN_ENV_VAR]
-    if (ephemeralEnvToken !== undefined && ephemeralEnvToken.trim().length > 0) {
+    if (ephemeralEnvToken !== undefined) {
       Reflect.deleteProperty(process.env, PAIRING_TOKEN_ENV_VAR)
-      const joined = await performDaemonJoin({
-        profileDir: this.#profileDir,
-        rawToken: ephemeralEnvToken,
-        ...(this.#options.originOptions !== undefined ? { originOptions: this.#options.originOptions } : {}),
-      })
-      this.#identity = joined.identity
-      this.#hubPin = joined.hubPin
-      await this.#logger.info('core', 'Completed zero-touch ephemeral pairing via DSH_JOIN_TOKEN', {
-        machineId: joined.identity.machineId,
-        hubId: joined.hubPin.hubId,
-      })
-    } else {
-      this.#identity = await loadOrCreateIdentity(this.#profileDir)
-      this.#hubPin = await loadHubPin(this.#profileDir)
+    }
+
+    this.#identity = await loadOrCreateIdentity(this.#profileDir)
+    this.#hubPin = await loadHubPin(this.#profileDir)
+
+    if (ephemeralEnvToken !== undefined && ephemeralEnvToken.trim().length > 0) {
+      if (this.#hubPin !== null) {
+        await this.#logger.warn(
+          'core',
+          'Refusing DSH_JOIN_TOKEN auto-join because hub-pin.json already exists; preserving existing Hub pin.',
+          { existingHubId: this.#hubPin.hubId },
+        )
+      } else {
+        const offlineCheck = parseAndVerifyPairingTokenOffline(
+          ephemeralEnvToken,
+          undefined,
+          this.#options.originOptions !== undefined ? { originOptions: this.#options.originOptions } : undefined,
+        )
+        if (!offlineCheck.ok) {
+          await this.#logger.warn(
+            'core',
+            `Refusing DSH_JOIN_TOKEN auto-join after offline token verification failure (${offlineCheck.reason}).`,
+          )
+          throw new Error(`Offline pairing token verification failed (${offlineCheck.reason}): ${offlineCheck.message}`)
+        }
+        if (offlineCheck.payload.kind !== 'ephemeral') {
+          await this.#logger.warn(
+            'core',
+            `Refusing DSH_JOIN_TOKEN auto-join for non-ephemeral token kind "${offlineCheck.payload.kind}"; pair interactively via --stdin-token.`,
+            { tokenKind: offlineCheck.payload.kind },
+          )
+        } else {
+          const joined = await performDaemonJoin({
+            profileDir: this.#profileDir,
+            rawToken: ephemeralEnvToken,
+            ...(this.#options.originOptions !== undefined ? { originOptions: this.#options.originOptions } : {}),
+          })
+          this.#identity = joined.identity
+          this.#hubPin = joined.hubPin
+          await this.#logger.info('core', 'Completed zero-touch ephemeral pairing via DSH_JOIN_TOKEN', {
+            machineId: joined.identity.machineId,
+            hubId: joined.hubPin.hubId,
+          })
+        }
+      }
     }
 
     const identity = this.#identity
@@ -285,7 +325,9 @@ export class DaemonCore {
       profileDir: this.#profileDir,
       machineId: identity.machineId,
       profile: this.#profile,
-      ...(hubPin !== null ? { hubEd25519PubHex: hubPin.hubEd25519PubHex } : {}),
+      ...(hubPin !== null ? { hubId: hubPin.hubId, hubUrl: hubPin.hubUrl, hubEd25519PubHex: hubPin.hubEd25519PubHex } : {}),
+      ...(this.#options.originOptions !== undefined ? { originOptions: this.#options.originOptions } : {}),
+      getPermissionCeiling: () => this.#hubPin?.permissionCeiling,
       enforcePolicyEnvelope: this.#options.enforcePolicyEnvelope ?? (hubPin !== null),
       ...(this.#options.defaultWorkspaceRoot !== undefined
         ? { defaultWorkspaceRoot: this.#options.defaultWorkspaceRoot }
@@ -322,6 +364,15 @@ export class DaemonCore {
           if (this.#hubPin !== null) {
             this.#hubPin = { ...this.#hubPin, carrierEpoch: epoch }
             await saveHubPin(this.#profileDir, this.#hubPin)
+          }
+        },
+        onMinAuthEpochAdvance: async (minAuthEpoch) => {
+          if (this.#hubPin !== null) {
+            const nextEpoch = Math.max(this.#hubPin.minAuthEpoch ?? 0, minAuthEpoch)
+            if (nextEpoch !== this.#hubPin.minAuthEpoch) {
+              this.#hubPin = { ...this.#hubPin, minAuthEpoch: nextEpoch }
+              await saveHubPin(this.#profileDir, this.#hubPin)
+            }
           }
         },
         onRevoked: async () => {

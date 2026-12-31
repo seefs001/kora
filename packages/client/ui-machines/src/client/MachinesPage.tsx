@@ -237,7 +237,7 @@ export function MachinesPage({ t }: MachinesPageProps) {
               <p className={css.meta}>{t('machineId')} {row.machineId}</p>
               {facts(row).length > 0 ? <p className={css.meta}>{facts(row)}</p> : null}
               <p className={css.meta}>
-                {row.rttMs === undefined ? t('rttUnknown') : `${t('rtt')} ${String(Math.round(row.rttMs))} ms`}
+                {row.rttMs === undefined ? t('rttUnknown') : `${t('rtt')} ${t('rttMs', { ms: Math.round(row.rttMs) })}`}
               </p>
               {pending !== undefined ? (
                 <>

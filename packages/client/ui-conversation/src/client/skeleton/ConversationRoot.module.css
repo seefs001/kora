@@ -21,6 +21,7 @@
   --dsh-chat-end-inset: initial;
   --dsh-composer-height: initial;
   --dsh-conversation-viewport-height: initial;
+  --dsh-frame-leading-clearance: inherit;
 }
 
 /* `conversation.hero.frame` contract on the home: layer decorations at negative z-index paint above this
@@ -100,6 +101,18 @@
 
 .titleRow:has(> .headerCorner:not(:empty)) {
   padding-inline-end: 0;
+}
+
+/* Only the title row uses the frame inset. Its controls and the tab strip
+   follow their containing boxes, not the width of the window controls. */
+.headerLeading,
+.headerMain,
+.titleCluster,
+.headerUtilities,
+.headerOverflow,
+.headerCorner,
+.tabs {
+  --dsh-frame-leading-clearance: initial;
 }
 
 /* The corner stays on the title line. Wrap the action group as a unit
@@ -292,10 +305,58 @@
   .tabs {
     margin-top: 6px;
     gap: 8px 14px;
+    align-items: center;
   }
 
   :global(html:not([data-platform])) .tabs {
     padding-left: 0;
+  }
+}
+
+/* Trailing slot on the View tab strip: hosts compact mobile context pills
+   (e.g. desk switcher or return-to-desk) without crowding the title row. */
+.tabsTrailing {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-left: auto;
+  margin-top: -3px;
+}
+
+.tabsTrailing:empty,
+.tabsTrailing:has(> [data-slot]:empty),
+.tabsTrailing:has(> [data-slot] > [data-slot-item]:empty:only-child) {
+  display: none;
+}
+
+@media (max-width: 639px) {
+  .headerMain {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+
+  .titleCluster {
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+    overflow: hidden;
+    mask-image: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .headerUtilities {
+    flex: none;
+    flex-wrap: nowrap;
+    gap: 4px;
+    margin-left: 4px;
+  }
+
+  .headerOverflow,
+  .headerCorner {
+    margin-left: 4px;
   }
 }
 
@@ -353,7 +414,8 @@
   bottom: -0.5px;
   left: var(--dsh-tab-hit-inline);
   height: 2px;
-  border-radius: 2px;
+  border-radius: 999px;
+  corner-shape: round;
   background: transparent;
 }
 
@@ -639,6 +701,8 @@
    handles here keeps their full-height strips and glow under the header's
    bottom edge at every header height. */
 .body {
+  /* The window controls are above this band, never over the transcript. */
+  --dsh-frame-leading-clearance: initial;
   position: relative;
   display: flex;
   flex: 1;
@@ -831,7 +895,7 @@
 .heroWorkspaceRow {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
   min-width: 0;
   margin-top: 4px;
   /* figma drew px 8; left nudged +12 so the chip's folder glyph lines up
@@ -840,12 +904,35 @@
   padding: 0 16px 0 20px;
 }
 
+.heroWorkspaceGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.heroWorkspaceTrailing {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.heroWorkspaceTrailing:empty,
+.heroWorkspaceTrailing:has(> [data-slot]:empty),
+.heroWorkspaceTrailing:has(> [data-slot] > [data-slot-item]:empty:only-child) {
+  display: none;
+}
+
 /* Plugin options share the row, pushed to its right edge. */
 .heroOptions {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
   min-width: 0;
   margin-left: auto;
 }
@@ -854,21 +941,84 @@
   display: none;
 }
 
-@media (max-width: 600px) {
-  .heroWorkspaceRow {
-    box-sizing: border-box;
-    max-width: 100%;
-    flex-wrap: wrap;
-    gap: 6px 4px;
-    padding: 0 12px;
-  }
+.heroWorkspaceRow[data-hero-options-folded] .heroOptions > [data-slot] > [data-slot-item]:not(:has([data-hero-primary], [data-hero-active])) {
+  display: none;
+}
 
-  .heroOptions {
-    flex: 0 1 auto;
-    flex-wrap: wrap;
-    max-width: 100%;
-    margin-left: 0;
+.heroOptionsToggleDesktop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.heroOptionsToggleDesktop[aria-expanded='true'] {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-interactive-bg-hover));
+}
+
+@media (hover: hover) {
+  .heroOptionsToggleDesktop:hover {
+    color: var(--dsw-alias-label-primary);
+    background: var(--dsw-alias-interactive-bg-hover);
   }
+}
+
+.heroOptionsToggleDesktop:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+.heroOptionsToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 32px;
+  padding: 0 10px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-interactive-bg-hover));
+  color: var(--dsw-alias-label-secondary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.heroOptionsToggle[aria-expanded='true'] {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.heroOptionsBadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--dsw-alias-interactive-bg-active);
+  color: var(--dsw-alias-label-primary);
+  font-size: 11px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.composerHeroBottom {
+  display: contents;
 }
 
 /* Hero: the composer sits inside the session scroll body; center there so
@@ -877,6 +1027,68 @@
 .embeddedBody[data-content-phase='hero'] :where(:scope, *) .scrollBody {
   justify-content: center;
   overflow-y: auto;
+}
+
+@media (max-width: 639px) {
+  .root[data-phase='hero'] :where(:scope, *) .scrollBody {
+    justify-content: flex-start;
+  }
+
+  .root[data-phase='hero'] :where(:scope, *) .composerSeat {
+    flex: 1 0 auto;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .composerHeroMobile {
+    flex: 1 1 auto;
+    justify-content: space-between;
+    padding-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+    gap: 12px;
+  }
+
+  .composerHeroBottom {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .heroWorkspaceRow {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 100%;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px 6px;
+    margin-top: 0;
+    padding: 0 12px;
+  }
+
+  .heroOptions {
+    display: flex;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    max-width: 100%;
+    margin-left: 0;
+  }
+
+  .heroWorkspaceRow[data-hero-options-folded] .heroOptions > [data-slot] > [data-slot-item]:not(:has([data-hero-primary], [data-hero-active])) {
+    display: none;
+  }
+
+  .heroWorkspaceRow[data-hero-options-open] .heroOptions {
+    width: 100%;
+    padding: 8px 10px;
+    border: 0.5px solid var(--dsw-alias-border-l2);
+    border-radius: var(--dsw-radius-md, 12px);
+    background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-interactive-bg-hover));
+  }
 }
 
 /* Settling (session replaying, hero/docked unknown): keep the composer seat

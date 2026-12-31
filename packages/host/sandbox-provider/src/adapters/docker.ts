@@ -38,6 +38,7 @@ export type DockerCommandRunner = (
   binary: string,
   args: readonly string[],
   timeoutMs: number,
+  extraEnv?: Readonly<Record<string, string>>,
 ) => Promise<DockerCommandResult>
 
 /** Configuration options for {@link DockerSandboxAdapter}. */
@@ -77,12 +78,15 @@ async function defaultRunDockerCommand(
   binary: string,
   args: readonly string[],
   timeoutMs: number,
+  extraEnv?: Readonly<Record<string, string>>,
 ): Promise<DockerCommandResult> {
   try {
+    const execEnv = extraEnv === undefined ? process.env : { ...process.env, ...extraEnv }
     const res = await execFileAsync(binary, [...args], {
       timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       encoding: 'utf8',
+      env: execEnv,
     })
     return {
       stdout: res.stdout,
@@ -188,8 +192,16 @@ export class DockerSandboxAdapter implements SandboxProviderAdapter {
     }
 
     // Inject ONLY ephemeral join env vars (never long-lived Hub secrets).
+    // Pass DSH_JOIN_TOKEN by variable name only in argv and supply its value via child process env
+    // so the join secret never appears in ps or /proc/<pid>/cmdline.
+    const childEnv: Record<string, string> = {}
     for (const [key, value] of Object.entries(envMap)) {
-      args.push('-e', `${key}=${value}`)
+      if (key === 'DSH_JOIN_TOKEN') {
+        args.push('-e', 'DSH_JOIN_TOKEN')
+        childEnv['DSH_JOIN_TOKEN'] = value
+      } else {
+        args.push('-e', `${key}=${value}`)
+      }
     }
     args.push('-e', 'MALLOC_ARENA_MAX=2')
 
@@ -198,7 +210,12 @@ export class DockerSandboxAdapter implements SandboxProviderAdapter {
     }
     args.push(imageRef)
 
-    const res = await this.#runCommand(this.#dockerBinary, args, this.#commandTimeoutMs)
+    const res = await this.#runCommand(
+      this.#dockerBinary,
+      args,
+      this.#commandTimeoutMs,
+      Object.keys(childEnv).length > 0 ? childEnv : undefined,
+    )
     if (res.exitCode !== 0) {
       throw new SandboxProviderError(
         SANDBOX_PROVIDER_ERROR_CODES.PROVIDER_OPERATION_FAILED,

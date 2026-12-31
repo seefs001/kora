@@ -563,6 +563,48 @@ export class SessionStore {
   }
 
   /**
+   * Return all persisted account `authEpoch` records from SQLite.
+   * Used by periodic cross-process reconciliation to detect out-of-band CLI revocations.
+   * @returns Array of normalized usernames paired with their persisted `authEpoch`.
+   */
+  listAuthEpochs(): { readonly username: string; readonly authEpoch: number }[] {
+    if (this.closed) return []
+    const rows = this.db.prepare('SELECT username, auth_epoch FROM user_auth_epochs').all()
+    const out: { readonly username: string; readonly authEpoch: number }[] = []
+    for (const row of rows) {
+      if (
+        typeof row.username === 'string'
+        && row.username.length > 0
+        && typeof row.auth_epoch === 'number'
+        && Number.isSafeInteger(row.auth_epoch)
+      ) {
+        out.push({ username: row.username, authEpoch: row.auth_epoch })
+      }
+    }
+    return out
+  }
+
+  /**
+   * Return every distinct username currently tracked in `sessions` or `user_auth_epochs`.
+   * @returns Array of distinct normalized usernames.
+   */
+  listTrackedUsernames(): string[] {
+    this.assertOpen()
+    const rows = this.db.prepare(`
+      SELECT username FROM sessions
+      UNION
+      SELECT username FROM user_auth_epochs
+    `).all()
+    const usernames: string[] = []
+    for (const row of rows) {
+      if (typeof row.username === 'string' && row.username.length > 0) {
+        usernames.push(row.username)
+      }
+    }
+    return usernames
+  }
+
+  /**
    * Atomically advance a user's monotonic `authEpoch`, invalidate all stale sessions,
    * optionally promote one explicitly kept session to the new epoch, and fire change hooks.
    * @param username - Normalized account username.
@@ -781,6 +823,20 @@ export class SessionStore {
       'DELETE FROM passkeys WHERE credential_id = ? AND username = ?',
     ).run(credentialId, username)
     return Number(result.changes) > 0
+  }
+
+  /**
+   * Delete all registered passkey credentials belonging to `username`.
+   * Prevents orphaned passkeys from being inherited if a deleted username is later recreated.
+   * @param username - Normalized account username whose passkeys will be deleted.
+   * @returns Number of deleted passkey rows.
+   */
+  deletePasskeysForUser(username: string): number {
+    this.assertOpen()
+    const result = this.db.prepare(
+      'DELETE FROM passkeys WHERE username = ?',
+    ).run(username)
+    return Number(result.changes)
   }
 
   /**

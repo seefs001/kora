@@ -284,4 +284,150 @@ overrideOf(session: Session): SandboxMode | undefined
 Types: [Session](session.zh.md)
 
 Source: [`packages/sandbox/sandbox-policy/src/index.ts`](../../packages/sandbox/sandbox-policy/src/index.ts)
+
+<a id="ctxsandboxprovider--cordissandboxproviderservice"></a>
+
+### `ctx.sandboxProvider` — `CordisSandboxProviderService`
+
+Cordis service wrapper installing EphemeralSandboxManager as `ctx.sandboxProvider`.
+
+```ts cordis-catalog
+/**
+ * Register a custom {@link SandboxProviderAdapter} (also mirrored onto `ctx.daemonRegistry`).
+ * @param adapter - Provider adapter implementation.
+ * @returns Synchronous disposer.
+ */
+registerAdapter(adapter: SandboxProviderAdapter): CoreDisposer
+
+/**
+ * Look up a registered provider adapter by ID.
+ * @param providerId - Provider identifier.
+ * @returns Registered adapter or `undefined`.
+ */
+getAdapter(providerId: string): SandboxProviderAdapter | undefined
+
+/**
+ * Spawn a new ephemeral sandbox with zero-touch 5-minute `DSH_JOIN_TOKEN`.
+ * @param spec - Ephemeral sandbox launch specification.
+ * @returns Initial sandbox record in `provisioning` state.
+ */
+createSandbox(spec?: EphemeralSandboxSpec): Promise<SandboxInstanceRecord>
+
+/**
+ * Transition a `provisioning` sandbox to `running` once enrolled.
+ * @param sandboxIdOrMachineId - Sandbox ID or `MachineId`.
+ * @param incomingEpoch - Optional destroy epoch reported on join.
+ * @returns Updated sandbox record in `running` state.
+ */
+markRunning(sandboxIdOrMachineId: string, incomingEpoch?: number): SandboxInstanceRecord
+
+/**
+ * Validate an incoming join/reconnect attempt against the monotonic `destroyEpoch` fence.
+ * @param sandboxIdOrMachineId - Sandbox ID or `MachineId`.
+ * @param incomingEpoch - Candidate destroy epoch.
+ * @returns Discriminated validation outcome.
+ */
+validateJoinAttempt(sandboxIdOrMachineId: string, incomingEpoch: number): SandboxJoinValidationResult
+
+/**
+ * Record activity on a sandbox, resetting its `idleSleep` timer.
+ * @param sandboxIdOrMachineId - Sandbox ID or `MachineId`.
+ * @returns Updated sandbox record.
+ */
+recordActivity(sandboxIdOrMachineId: string): SandboxInstanceRecord
+
+/**
+ * Pause a `running` sandbox into `sleeping` (`idleSleep`).
+ * @param sandboxId - Target sandbox ID.
+ * @returns Updated sandbox record in `sleeping` state.
+ */
+sleep(sandboxId: string): Promise<SandboxInstanceRecord>
+
+/**
+ * Wake a `sleeping` sandbox back into `running`.
+ * @param sandboxId - Target sandbox ID.
+ * @returns Updated sandbox record in `running` state.
+ */
+wake(sandboxId: string): Promise<SandboxInstanceRecord>
+
+/**
+ * Look up a managed sandbox snapshot by ID or `MachineId`.
+ * @param sandboxIdOrMachineId - Sandbox ID or `MachineId`.
+ * @returns Sandbox snapshot or `undefined`.
+ */
+getSandbox(sandboxIdOrMachineId: string): SandboxInstanceRecord | undefined
+
+/**
+ * List managed sandboxes with optional filtering.
+ * @param filter - Optional state, provider, or sidebar filter.
+ * @returns Array of sandbox snapshots.
+ */
+listSandboxes(filter?: { readonly state?: SandboxLifecycleState readonly providerId?: string readonly activeOnly?: boolean }): readonly SandboxInstanceRecord[]
+
+/**
+ * Read persisted `.patch` archive metadata for a destroyed sandbox.
+ * @param sandboxId - Target sandbox ID.
+ * @returns Durable archive metadata or `undefined`.
+ */
+getArchive(sandboxId: string): SandboxPatchArchive | undefined
+
+/**
+ * Read the monotonic `destroyEpoch` tombstone for an ephemeral machine.
+ * @param machineId - Target machine identifier.
+ * @returns Tombstoned epoch or `undefined`.
+ */
+getDestroyEpochTombstone(machineId: MachineId): number | undefined
+
+/**
+ * Subscribe to committed sandbox lifecycle state transitions.
+ * @param listener - Lifecycle transition listener.
+ * @returns Unsubscribe disposer.
+ */
+onLifecycleEvent(listener: (event: SandboxLifecycleEvent) => void): CoreDisposer
+
+/**
+ * Protocol {@link SandboxProviderContract.create} pass-through.
+ * @param spec - Protocol create specification.
+ * @returns Provider-native sandbox reference.
+ */
+create(spec: SandboxCreateSpec): Promise<SandboxProviderRef>
+
+/**
+ * Protocol {@link SandboxProviderContract.pause} pass-through.
+ * @param ref - Provider reference.
+ * @param destroyEpoch - Monotonic destroy epoch.
+ */
+pause(ref: SandboxProviderRef, destroyEpoch: DestroyEpoch): Promise<void>
+
+/**
+ * Protocol {@link SandboxProviderContract.resume} pass-through.
+ * @param ref - Provider reference.
+ * @param destroyEpoch - Monotonic destroy epoch.
+ */
+resume(ref: SandboxProviderRef, destroyEpoch: DestroyEpoch): Promise<void>
+
+/**
+ * Destroy a managed sandbox by ID with pre-destroy `.patch` archive barrier and epoch tombstone.
+ * @param sandboxId - Target sandbox ID.
+ * @param reason - Optional destroy trigger reason.
+ * @returns Terminal sandbox record.
+ */
+destroy(sandboxId: string, reason?: SandboxDestroyReason): Promise<SandboxInstanceRecord>
+
+/**
+ * Protocol {@link SandboxProviderContract.destroy} overload.
+ * @param ref - Provider reference.
+ * @param destroyEpoch - Monotonic destroy epoch.
+ */
+destroy(ref: SandboxProviderRef, destroyEpoch: DestroyEpoch): Promise<void>
+
+/**
+ * Protocol {@link SandboxProviderContract.inspect} pass-through.
+ * @param ref - Provider reference.
+ * @returns Running and paused status flags.
+ */
+inspect(ref: SandboxProviderRef): Promise<{ readonly running: boolean; readonly paused: boolean }>
+```
+
+Source: [`packages/host/sandbox-provider/src/index.ts`](../../packages/host/sandbox-provider/src/index.ts)
 <!-- END GENERATED cordis-surface -->

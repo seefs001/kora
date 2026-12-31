@@ -113,6 +113,20 @@ export class SessionPeers {
   }
 
   /**
+   * Snapshot every currently active, non-closing session peer managed by this tracker.
+   * Used for periodic SQLite revocation and `authEpoch` reconciliation.
+   * @returns Readonly array of active {@link PeerSessionIdentity} entries.
+   */
+  listActiveSessions(): readonly PeerSessionIdentity[] {
+    const active: PeerSessionIdentity[] = []
+    for (const entry of this.byPublicId.values()) {
+      if (entry.closing !== undefined || entry.peer.signal.aborted) continue
+      active.push({ publicId: entry.publicId, username: entry.username })
+    }
+    return active
+  }
+
+  /**
    * Track an upgraded WebSocket transport under its owning session for immediate kill on revocation.
    * Destroys the socket and returns false when the peer is no longer live or this tracker is disposed.
    * @param peer - Admitted PeerScope for the upgrade.

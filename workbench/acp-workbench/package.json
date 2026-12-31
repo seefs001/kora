@@ -1,0 +1,60 @@
+{
+  "name": "dsh-acp-workbench",
+  "version": "0.2.0",
+  "description": "Run or resume Grok Build, Antigravity, Claude Code, and Pi inside DSH conversations, with continuable subagents, tool traces, and approvals.",
+  "keywords": [
+    "dsh-plugin",
+    "dsh",
+    "acp",
+    "grok-build",
+    "agents"
+  ],
+  "license": "MIT",
+  "author": "seefs001",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/seefs001/deepseek-harness.git",
+    "directory": "workbench/acp-workbench"
+  },
+  "type": "module",
+  "icon": "icon.svg",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "locale",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": ">=0.4.0-alpha.2"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-session-panel",
+        "@deepseek-ai/dsh-client-input-trigger"
+      ]
+    }
+  }
+}

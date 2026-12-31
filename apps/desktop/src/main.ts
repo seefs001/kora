@@ -34,6 +34,7 @@ import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError 
 import { DesktopPlatformView, PLATFORM_IPC, platformBounds } from './platform-view.ts'
 import { installDesktopFileDrag } from './file-drag.ts'
 import { installDesktopDirectoryPicker } from './directory-picker.ts'
+import { installationDirectoryEnvironment } from './installation-directory.ts'
 import { installMicrophonePermissions } from './microphone-permissions.ts'
 import { DesktopBackendController } from './backend-controller.ts'
 import { DESKTOP_IPC, SCHEME, assertDesktopOrCloudHubSender, assertDesktopSender, type DesktopUpdateState } from './ipc.ts'
@@ -44,7 +45,8 @@ import {
   type ResolvedDesktopHubConfig,
 } from './cloud-hub-config.ts'
 import { DesktopDirectAttachCoordinator, type DirectAttachRequest } from './direct-attach.ts'
-import { probeLocalDshdStatus } from './local-dshd-status.ts'
+import { resolveDefaultLocalDshdSocketPath } from './direct-attach-worker.ts'
+import { probeLocalDshdStatus, resolveLocalDshdProfileDir } from './local-dshd-status.ts'
 import { desktopUpdateReadyConfirmation, desktopUpdateWarning, formatDesktopMessage, resolveDesktopLocale, resolveDesktopStartupLocale } from './locale.ts'
 import type { DesktopMessages } from './locale.ts'
 import { claimDesktopSingleInstance } from './single-instance.ts'
@@ -603,7 +605,11 @@ async function main(): Promise<void> {
   const backend = new DesktopBackendController((onFailure) => {
     const host = new DesktopHostProcess(resources.node, resources.dsh, activeProject, {
       inspectPort: developmentHostInspectPort(development),
-      environment: { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion() },
+      environment: {
+        ...hostEnvironment,
+        DSH_CLIENT_VERSION: desktopClientVersion(),
+        ...installationDirectoryEnvironment(process.platform, app.isPackaged, process.execPath),
+      },
       primaryRuntime,
       packageManager: resources,
       frameReceiverPath: resources.frameReceiverPath,
@@ -971,12 +977,47 @@ async function main(): Promise<void> {
     assertHubOrProductSender(event)
     return probeLocalDshdStatus()
   })
-  ipcMain.handle(DESKTOP_IPC.directAttachOpen, (event, request: unknown) => {
+  const readPinnedLocalHubEd25519PubHex = async (): Promise<string> => {
+    const pinPath = join(resolveLocalDshdProfileDir(), 'hub-pin.json')
+    let raw: string
+    try {
+      raw = await readFile(pinPath, 'utf8')
+    } catch (_err) {
+      throw new Error('dsh desktop: local daemon is not paired (missing ~/.dsh/daemon/hub-pin.json)')
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch (_err) {
+      throw new Error('dsh desktop: local daemon hub-pin.json is corrupt')
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new Error('dsh desktop: local daemon hub-pin.json is invalid')
+    }
+    const record = parsed as Record<string, unknown>
+    if (record['revoked'] === true) {
+      throw new Error('dsh desktop: local daemon pairing is revoked')
+    }
+    const pubHex = record['hubEd25519PubHex']
+    if (typeof pubHex !== 'string' || !/^[0-9a-fA-F]{64}$/u.test(pubHex.trim())) {
+      throw new Error('dsh desktop: local daemon hub-pin.json is missing a valid pinned hubEd25519PubHex')
+    }
+    return pubHex.trim()
+  }
+
+  ipcMain.handle(DESKTOP_IPC.directAttachOpen, async (event, request: unknown) => {
     const owner = assertHubOrProductSender(event)
     if (typeof request !== 'object' || request === null || Array.isArray(request) || !('ticket' in request)) {
       throw new Error('dsh desktop: direct-attach request must include a signed DirectAttachTicket')
     }
-    return directAttach.attach(owner.webContents, request as DirectAttachRequest)
+    const pinnedHubEd25519PubHex = await readPinnedLocalHubEd25519PubHex()
+    const rawRequest = request as { readonly ticket: DirectAttachRequest['ticket'] }
+    // Security: always resolve socketPath and pinned hubEd25519PubHex in main process; never trust renderer overrides.
+    return directAttach.attach(owner.webContents, {
+      ticket: rawRequest.ticket,
+      socketPath: resolveDefaultLocalDshdSocketPath(),
+      hubEd25519PubHex: pinnedHubEd25519PubHex,
+    })
   })
   ipcMain.handle(DESKTOP_IPC.directAttachClose, (event, sessionId: unknown) => {
     assertHubOrProductSender(event)

@@ -135,13 +135,25 @@ export interface Config {
   /** Reaper poll interval in milliseconds (`0` disables automatic background reaper; default `15_000`). */
   readonly reaperIntervalMs?: number
   /** Optional Docker CLI adapter configuration. */
-  readonly docker?: DockerSandboxAdapterOptions & { readonly enabled?: boolean }
+  readonly docker?: DockerSandboxAdapterOptions & {
+    /** Whether the Docker adapter is enabled. */
+    readonly enabled?: boolean
+  }
   /** Optional ComputeSDK HTTP adapter configuration. */
-  readonly computesdk?: ComputeSdkSandboxAdapterOptions & { readonly enabled?: boolean }
+  readonly computesdk?: ComputeSdkSandboxAdapterOptions & {
+    /** Whether the ComputeSDK adapter is enabled. */
+    readonly enabled?: boolean
+  }
   /** Optional E2B REST adapter configuration. */
-  readonly e2b?: E2bSandboxAdapterOptions & { readonly enabled?: boolean }
+  readonly e2b?: E2bSandboxAdapterOptions & {
+    /** Whether the E2B adapter is enabled. */
+    readonly enabled?: boolean
+  }
   /** Optional local-process adapter configuration. */
-  readonly localProcess?: LocalProcessSandboxAdapterOptions & { readonly enabled?: boolean }
+  readonly localProcess?: LocalProcessSandboxAdapterOptions & {
+    /** Whether the local-process adapter is enabled. */
+    readonly enabled?: boolean
+  }
 }
 
 /** Runtime configuration schema for `@deepseek-ai/dsh-sandbox-provider`. */
@@ -191,7 +203,7 @@ export const Config: z<Config> = z.object({
 export const name = 'sandbox-provider'
 
 /** Required Cordis service dependencies. */
-export const inject = ['daemonRegistry'] as const
+export const inject = ['daemonRegistry']
 
 /** Cordis service wrapper installing {@link EphemeralSandboxManager} as `ctx.sandboxProvider`. */
 export class CordisSandboxProviderService extends Service implements SandboxProviderContract {

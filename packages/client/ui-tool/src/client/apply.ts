@@ -1,4 +1,5 @@
 /** Register the Tool call tree, details renderer, and built-in atomic views. */
+import { createElement } from 'react'
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { RemoteHostFacts } from '@deepseek-ai/dsh-api-remotes/client'
 import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
@@ -6,9 +7,10 @@ import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
-import { toolFileInject } from './tool/file-menu.ts'
+import { toolFileInject, toolFileTarget } from './tool/file-menu.ts'
 import { ToolCallTree } from './tool/ToolCallTree.tsx'
 import { CONVERSATION_NS as NS } from './locale.ts'
+import { GenericToolCard } from './tool/toolviews/GenericToolCard.tsx'
 import { askQuestionToolview } from './tool/toolviews/ask-question-row.tsx'
 import { bashToolviewSample } from './tool/toolviews/bash-sample.tsx'
 import { fileMutationToolview } from './tool/toolviews/file-mutation-row.tsx'
@@ -20,6 +22,8 @@ import { sourceCodeToolview } from './tool/toolviews/source-code-row.tsx'
 import { detailsToolview } from './tool/toolviews/details-row.tsx'
 import { todoToolview } from './tool/toolviews/todo-row.tsx'
 import { webToolview } from './tool/toolviews/web-row.tsx'
+import { applyToolLens } from './lens/apply.ts'
+import type { ToolCallViewProps } from './contract/slots.ts'
 
 /** Required services: Slots, live Session paths, and the Remote face carrying the Host home used for POSIX `~`. */
 export const inject = ['slots', 'remote', 'sessions']
@@ -55,19 +59,33 @@ export function apply(ctx: ClientContext): void {
     locale: NS,
     children: {
       'tool.call.toolview': { kind: 'keyed', scope: 'session' },
+      'tool.call.annotation': { kind: 'list', scope: 'session', inline: true },
     },
     inject: toolInject,
   }, ToolCallTree))
 
-  ctx.plugin(bashToolviewSample)
-  ctx.plugin(readToolview)
-  ctx.plugin(readImageToolview)
-  ctx.plugin(officeToolview)
-  ctx.plugin(fileMutationToolview)
-  ctx.plugin(searchToolview)
-  ctx.plugin(sourceCodeToolview)
-  ctx.plugin(webToolview)
-  ctx.plugin(todoToolview)
-  ctx.plugin(detailsToolview)
-  ctx.plugin(askQuestionToolview)
+  ctx.use(bashToolviewSample)
+  ctx.use(readToolview)
+  ctx.use(readImageToolview)
+  ctx.use(officeToolview)
+  ctx.use(fileMutationToolview)
+  ctx.use(searchToolview)
+  ctx.use(sourceCodeToolview)
+  ctx.use(webToolview)
+  ctx.use(todoToolview)
+  ctx.use(detailsToolview)
+  ctx.use(askQuestionToolview)
+  applyToolLens(ctx, {
+    renderFallback: (props: ToolCallViewProps) => {
+      const { getTriggerProps } = props.useContextMenu()
+      const injected = fileInject(props.sessionId)
+      const getFileTriggerProps = (path: string) =>
+        getTriggerProps(() => toolFileTarget(props.sessionId, path, injected.resolveFilePath, injected.resolveFileHost))
+      return createElement(GenericToolCard, {
+        ...props,
+        t: ctx.locale.bind(NS),
+        getFileTriggerProps,
+      })
+    },
+  })
 }

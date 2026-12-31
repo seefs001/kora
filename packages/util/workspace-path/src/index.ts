@@ -35,6 +35,24 @@ function isWindowsStylePath(value: string): boolean {
 }
 
 /**
+ * Whether a path is a Hub-authoritative DSH-FS URI (`dshfs://fs/...`, `dshfs://ro/...`, `dshfs://run/...`).
+ * @param path - the path to classify.
+ * @returns `true` for a DSH-FS URI; `false` otherwise.
+ */
+export function isDshFsUri(path: string): boolean {
+  return /^dshfs:\/\/(?:fs|ro|run)(?:\/|$)/u.test(path)
+}
+
+/**
+ * Whether a path is a DSH-FS URI (`dshfs://(fs|ro|run)/...`) or tilde-prefixed DSH-FS path (`~/.dsh/(fs|ro|run)/...`).
+ * @param path - the path to classify.
+ * @returns `true` for a DSH-FS path; `false` otherwise.
+ */
+export function isDshFsPath(path: string): boolean {
+  return isDshFsUri(path) || /^~[/\\]\.dsh[/\\](?:fs|ro|run)(?:[/\\]|$)/u.test(path)
+}
+
+/**
  * Whether a path is absolute in either spelling the Host accepts: POSIX (`/a/b`) or Windows drive or UNC.
  * @param path - the path to classify.
  * @returns `true` for an absolute path; `false` for a Workspace-relative one.
@@ -46,11 +64,11 @@ export function isAbsoluteWorkspacePath(path: string): boolean {
 /**
  * Resolve a Workspace-relative path into the Host-facing spelling used by path operations.
  * @param cwd - Session Workspace root, when known.
- * @param path - Absolute or Workspace-relative path; leading `./` segments are dropped when joining.
+ * @param path - Absolute, DSH-FS, or Workspace-relative path; leading `./` segments are dropped when joining.
  * @returns an absolute path when a Workspace root is available, otherwise the original path.
  */
 export function resolveWorkspacePath(cwd: string | undefined, path: string): string {
-  if (isAbsoluteWorkspacePath(path)) return path
+  if (isAbsoluteWorkspacePath(path) || isDshFsPath(path)) return path
   if (cwd === undefined || cwd === '') return path
   const separator = isWindowsStylePath(cwd) && cwd.includes('\\') ? '\\' : '/'
   const base = cwd.replace(/[/\\]+$/, '')
@@ -168,7 +186,8 @@ export function fileAddressFor(
   path: string,
   hostId?: string,
 ): string {
-  return sessionFileAddress(sessionId, resolveWorkspacePath(cwd, path), hostId)
+  const resolved = resolveWorkspacePath(cwd, path)
+  return sessionFileAddress(sessionId, resolved, isDshFsPath(resolved) ? undefined : hostId)
 }
 
 /**

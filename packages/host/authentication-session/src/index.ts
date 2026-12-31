@@ -5,7 +5,9 @@
  * @module @deepseek-ai/dsh-host-authentication-session
  */
 
+import { timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { isIP } from 'node:net'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { ConnectionTrustRequest, PeerScope } from '@deepseek-ai/dsh-client-connection'
@@ -34,7 +36,7 @@ import {
 } from './rate-limiter.ts'
 import { SessionPeers } from './session-peers.ts'
 import { SessionStore } from './session-store.ts'
-import { buildOtpAuthUri, generateTotpSecret, verifyTotpCode } from './totp.ts'
+import { buildOtpAuthUri, generateTotpSecret, hashRecoveryCode, verifyTotpCode } from './totp.ts'
 import type {
   AuthEpochBumpReason,
   AuthEpochChangeEvent,
@@ -73,7 +75,11 @@ declare module '@deepseek-ai/cordis' {
     }
   }
   interface Events {
-    /** Fired synchronously whenever an account's monotonic `authEpoch` advances. */
+    /**
+     * Fired synchronously whenever an account's monotonic `authEpoch` advances.
+     * @mode emit
+     * @param event - Epoch change payload containing the new monotonic `authEpoch`.
+     */
     'auth-session/epoch-changed'(event: AuthEpochChangeEvent): void
   }
 }
@@ -87,6 +93,7 @@ const HOUR_MS = 60 * 60 * 1000
 const DAY_MS = 24 * HOUR_MS
 const MINUTE_MS = 60 * 1000
 const PRUNE_INTERVAL_MS = 10 * MINUTE_MS
+const RECONCILE_INTERVAL_MS = 5_000
 const MAX_AUTH_JSON_BYTES = 4096
 const MAX_PASSKEY_JSON_BYTES = 16_384
 const SESSIONS_PREFIX_PATH = '/api/auth/sessions'
@@ -127,6 +134,8 @@ export interface Config {
   passkeyOrigins?: string[]
   /** Control whether cookies carry Secure and __Host- prefix; default auto (follows TLS). */
   secureCookie?: SecureCookiePolicy
+  /** Trusted reverse proxy IPs or CIDR ranges allowed to supply X-Forwarded-For and X-Forwarded-Proto; default empty. */
+  trustedProxies?: string[]
   /** Maximum wait for graceful Peer teardown after revocation; default 3000 ms. */
   logoutCloseTimeoutMs?: number
 }
@@ -147,6 +156,7 @@ interface ResolvedConfig {
   readonly passkeyRpName?: string
   readonly passkeyOrigins?: string[]
   readonly secureCookie: SecureCookiePolicy
+  readonly trustedProxies: string[]
   readonly logoutCloseTimeoutMs: number
 }
 
@@ -167,6 +177,7 @@ export const Config: z<Partial<Config>, ResolvedConfig> = z.object({
   passkeyRpName: z.string().min(1).max(64),
   passkeyOrigins: z.array(z.string().min(1)),
   secureCookie: z.union(['auto', 'always', 'never']).default('auto'),
+  trustedProxies: z.array(z.string().min(1)).default([]),
   logoutCloseTimeoutMs: z.natural().min(1).max(2_147_483_647).default(3000),
 })
 
@@ -184,9 +195,181 @@ function readHeader(headers: ConnectionTrustRequest['headers'], headerName: stri
   return typeof value === 'string' ? value : undefined
 }
 
-function readIpAddress(req: IncomingMessage): string {
+function stripIpZoneAndBrackets(raw: string): string {
+  let cleaned = raw.trim()
+  if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
+    cleaned = cleaned.slice(1, -1).trim()
+  }
+  const zoneIdx = cleaned.indexOf('%')
+  if (zoneIdx !== -1) {
+    cleaned = cleaned.slice(0, zoneIdx)
+  }
+  return cleaned
+}
+
+function parseIpv4ToBigInt(ip: string): bigint | undefined {
+  if (isIP(ip) !== 4) return undefined
+  const parts = ip.split('.')
+  if (parts.length !== 4) return undefined
+  let value = 0n
+  for (const part of parts) {
+    const octet = Number(part)
+    if (!Number.isSafeInteger(octet) || octet < 0 || octet > 255) return undefined
+    value = (value << 8n) | BigInt(octet)
+  }
+  return value
+}
+
+function parseIpv6ToBigInt(ip: string): bigint | undefined {
+  if (isIP(ip) !== 6) return undefined
+  let normalized = ip.toLowerCase()
+  const lastColon = normalized.lastIndexOf(':')
+  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes('.')) {
+    const embeddedV4 = parseIpv4ToBigInt(normalized.slice(lastColon + 1))
+    if (embeddedV4 === undefined) return undefined
+    const hi = ((embeddedV4 >> 16n) & 0xffffn).toString(16)
+    const lo = (embeddedV4 & 0xffffn).toString(16)
+    normalized = `${normalized.slice(0, lastColon)}:${hi}:${lo}`
+  }
+  const halves = normalized.split('::')
+  if (halves.length > 2) return undefined
+  const left = halves[0] !== undefined && halves[0].length > 0 ? halves[0].split(':') : []
+  const right = halves.length === 2 && halves[1] !== undefined && halves[1].length > 0
+    ? halves[1].split(':')
+    : []
+  let groups: string[]
+  if (halves.length === 1) {
+    if (left.length !== 8) return undefined
+    groups = left
+  } else {
+    const missing = 8 - left.length - right.length
+    if (missing < 1) return undefined
+    groups = [...left, ...new Array<string>(missing).fill('0'), ...right]
+  }
+  if (groups.length !== 8) return undefined
+  let value = 0n
+  for (const group of groups) {
+    const parsed = Number.parseInt(group, 16)
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 0xffff) return undefined
+    value = (value << 16n) | BigInt(parsed)
+  }
+  return value
+}
+
+interface ParsedIpAddress {
+  readonly family: 4 | 6
+  readonly value: bigint
+}
+
+function parseNormalizedIp(raw: string): ParsedIpAddress | undefined {
+  const cleaned = stripIpZoneAndBrackets(raw)
+  const version = isIP(cleaned)
+  if (version === 4) {
+    const value = parseIpv4ToBigInt(cleaned)
+    return value === undefined ? undefined : { family: 4, value }
+  }
+  if (version === 6) {
+    const value = parseIpv6ToBigInt(cleaned)
+    if (value === undefined) return undefined
+    // Normalize IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) to their IPv4 equivalent.
+    if ((value >> 32n) === 0xffffn) {
+      return { family: 4, value: value & 0xffffffffn }
+    }
+    return { family: 6, value }
+  }
+  return undefined
+}
+
+interface ParsedTrustedEntry {
+  readonly family: 4 | 6
+  readonly network: bigint
+  readonly prefixLength: number
+}
+
+function parseTrustedProxyEntry(entry: string): ParsedTrustedEntry | undefined {
+  const trimmed = entry.trim()
+  if (trimmed.length === 0) return undefined
+  const slashIdx = trimmed.indexOf('/')
+  if (slashIdx === -1) {
+    const parsed = parseNormalizedIp(trimmed)
+    if (parsed === undefined) return undefined
+    return {
+      family: parsed.family,
+      network: parsed.value,
+      prefixLength: parsed.family === 4 ? 32 : 128,
+    }
+  }
+  const baseRaw = stripIpZoneAndBrackets(trimmed.slice(0, slashIdx))
+  const prefixRaw = trimmed.slice(slashIdx + 1).trim()
+  if (!/^\d+$/u.test(prefixRaw)) return undefined
+  const prefix = Number(prefixRaw)
+  const version = isIP(baseRaw)
+  if (version === 4) {
+    if (!Number.isSafeInteger(prefix) || prefix < 0 || prefix > 32) return undefined
+    const v4 = parseIpv4ToBigInt(baseRaw)
+    if (v4 === undefined) return undefined
+    return { family: 4, network: v4, prefixLength: prefix }
+  }
+  if (version === 6) {
+    if (!Number.isSafeInteger(prefix) || prefix < 0 || prefix > 128) return undefined
+    const v6 = parseIpv6ToBigInt(baseRaw)
+    if (v6 === undefined) return undefined
+    if ((v6 >> 32n) === 0xffffn && prefix >= 96) {
+      return { family: 4, network: v6 & 0xffffffffn, prefixLength: prefix - 96 }
+    }
+    return { family: 6, network: v6, prefixLength: prefix }
+  }
+  return undefined
+}
+
+/**
+ * Determine whether `remoteIp` belongs to any configured trusted reverse proxy IP or CIDR range.
+ * Supports IPv4 literals/CIDRs (`/0../32`), IPv6 literals/CIDRs (`/0../128`), and `::ffff:` IPv4-mapped addresses.
+ * @param remoteIp - Candidate socket or forwarded IP string.
+ * @param trustedProxies - Configured list of trusted proxy IPs or CIDR ranges.
+ * @returns `true` if `remoteIp` matches at least one trusted proxy entry.
+ */
+export function isTrustedProxyIp(remoteIp: string, trustedProxies: readonly string[]): boolean {
+  if (trustedProxies.length === 0) return false
+  const target = parseNormalizedIp(remoteIp)
+  if (target === undefined) return false
+  for (const entry of trustedProxies) {
+    const parsed = parseTrustedProxyEntry(entry)
+    if (parsed === undefined || parsed.family !== target.family) continue
+    if (parsed.prefixLength === 0) return true
+    const totalBits = target.family === 4 ? 32n : 128n
+    const shift = totalBits - BigInt(parsed.prefixLength)
+    if ((target.value >> shift) === (parsed.network >> shift)) return true
+  }
+  return false
+}
+
+function readIpAddress(req: IncomingMessage, trustedProxies: readonly string[]): string {
   const remote = req.socket.remoteAddress
-  return typeof remote === 'string' && remote.length > 0 ? remote : 'unknown'
+  if (typeof remote !== 'string' || remote.length === 0) return 'unknown'
+  if (trustedProxies.length === 0 || !isTrustedProxyIp(remote, trustedProxies)) {
+    return remote
+  }
+  const forwarded = readHeader(req.headers, 'x-forwarded-for')
+  if (forwarded === undefined || forwarded.trim().length === 0) {
+    return remote
+  }
+  const validIps: string[] = []
+  for (const part of forwarded.split(',')) {
+    const candidate = stripIpZoneAndBrackets(part)
+    if (candidate.length > 0 && isIP(candidate) !== 0) {
+      validIps.push(candidate)
+    }
+  }
+  const fallbackIp = validIps[0]
+  if (fallbackIp === undefined) return remote
+  for (let i = validIps.length - 1; i >= 0; i -= 1) {
+    const candidate = validIps[i]
+    if (candidate !== undefined && !isTrustedProxyIp(candidate, trustedProxies)) {
+      return candidate
+    }
+  }
+  return fallbackIp
 }
 
 function writeJson(
@@ -318,7 +501,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   )
   const totpFlows = new TotpFlowStore()
   const passkeyChallenges = new PasskeyChallengeStore()
+  const observedEpochs = new Map<string, number>()
+  for (const entry of sessions.listAuthEpochs()) {
+    observedEpochs.set(entry.username, entry.authEpoch)
+  }
   const authEpoch = new AuthEpochController(sessions, (event) => {
+    observedEpochs.set(event.username, Math.max(observedEpochs.get(event.username) ?? 0, event.authEpoch))
     totpFlows.clearChallengesForUser(event.username)
     passkeyChallenges.clearForUser(event.username)
     for (const id of event.revokedSessionIds) {
@@ -366,7 +554,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const parsedHostUrl = new URL(`${protocol}//${rawHost}`)
         requestHostname = parsedHostUrl.hostname
         origins.add(parsedHostUrl.origin)
-        const forwardedProto = readHeader(req.headers, 'x-forwarded-proto')?.split(',', 1)[0]?.trim().toLowerCase()
+        const remoteAddr = req.socket.remoteAddress
+        const proxyTrusted = typeof remoteAddr === 'string'
+          && remoteAddr.length > 0
+          && isTrustedProxyIp(remoteAddr, resolved.trustedProxies)
+        const forwardedProto = proxyTrusted
+          ? readHeader(req.headers, 'x-forwarded-proto')?.split(',', 1)[0]?.trim().toLowerCase()
+          : undefined
         if (forwardedProto === 'https' && protocol !== 'https:') {
           origins.add(`https://${parsedHostUrl.host}`)
         }
@@ -400,8 +594,56 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   }, PRUNE_INTERVAL_MS)
   pruneTimer.unref()
 
+  // Periodically reconcile active in-memory session peers and account authEpochs against SQLite
+  // so CLI revocations and out-of-band epoch bumps tear down live WebSockets promptly.
+  const reconcileTimer = setInterval(() => {
+    try {
+      const staleIds: string[] = []
+      const staleByUser = new Map<string, string[]>()
+      for (const activePeer of peers.listActiveSessions()) {
+        const session = sessions.getByPublicId(activePeer.publicId)
+        if (session === undefined || !sessions.validateSessionAuthEpoch(activePeer.publicId, session.authEpoch)) {
+          staleIds.push(activePeer.publicId)
+          let list = staleByUser.get(activePeer.username)
+          if (list === undefined) {
+            list = []
+            staleByUser.set(activePeer.username, list)
+          }
+          list.push(activePeer.publicId)
+        }
+      }
+      if (staleIds.length > 0) {
+        for (const id of staleIds) {
+          totpFlows.clearPendingSetup(id)
+          passkeyChallenges.clearForSession(id)
+        }
+        void peers.revoke(staleIds)
+      }
+      for (const entry of sessions.listAuthEpochs()) {
+        const prev = observedEpochs.get(entry.username) ?? 0
+        if (entry.authEpoch > prev) {
+          observedEpochs.set(entry.username, entry.authEpoch)
+          totpFlows.clearChallengesForUser(entry.username)
+          passkeyChallenges.clearForUser(entry.username)
+          ctx.emit('auth-session/epoch-changed', {
+            username: entry.username,
+            previousEpoch: prev,
+            authEpoch: entry.authEpoch,
+            reason: 'explicit_bump',
+            revokedSessionIds: staleByUser.get(entry.username) ?? [],
+            bumpedAt: Date.now(),
+          })
+        }
+      }
+    } catch (error) {
+      ctx.logger.warn('authentication-session: periodic SQLite session reconciliation failed', error)
+    }
+  }, RECONCILE_INTERVAL_MS)
+  reconcileTimer.unref()
+
   ctx.effect(() => async () => {
     clearInterval(pruneTimer)
+    clearInterval(reconcileTimer)
     passwordGate.dispose()
     rateLimiter.clear()
     totpFlows.clearAll()
@@ -441,8 +683,57 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     }
   }
 
+  type SecondFactorCheckResult =
+    | { readonly ok: false }
+    | { readonly ok: true; readonly kind: 'totp'; readonly step: number }
+    | { readonly ok: true; readonly kind: 'recovery'; readonly recoveryHash: string }
+
+  /** Verify TOTP code (with monotonic SQLite anti-replay) or single-use recovery code, returning matched factor detail. */
+  async function verifySecondFactorDetailed(user: StoredUserRecord, code: string): Promise<SecondFactorCheckResult> {
+    if (code.length === 0) return { ok: false }
+    const secret = await credentials.readTotpSecret(user)
+    if (secret === undefined) return { ok: false }
+    const matchedStep = verifyTotpCode(secret, code, {
+      digits: user.totp?.digits,
+      periodSeconds: user.totp?.periodSeconds,
+    })
+    if (matchedStep !== undefined) {
+      if (!sessions.consumeTotpStep(user.username, matchedStep)) return { ok: false }
+      return { ok: true, kind: 'totp', step: matchedStep }
+    }
+    const recoveryMatched = await credentials.consumeRecoveryCode(user.username, code)
+    if (!recoveryMatched) return { ok: false }
+    return { ok: true, kind: 'recovery', recoveryHash: hashRecoveryCode(code) }
+  }
+
   /** Verify TOTP code (with monotonic SQLite anti-replay) or single-use recovery code. */
   async function verifySecondFactor(user: StoredUserRecord, code: string): Promise<boolean> {
+    const result = await verifySecondFactorDetailed(user, code)
+    return result.ok
+  }
+
+  /** Extract a second-factor code from either `totpCode` or `recoveryCode` request fields. */
+  function readSecondFactorCode(body: Readonly<Record<string, unknown>>): string {
+    if (typeof body.totpCode === 'string' && body.totpCode.trim().length > 0) {
+      return body.totpCode.trim()
+    }
+    if (typeof body.recoveryCode === 'string' && body.recoveryCode.trim().length > 0) {
+      return body.recoveryCode.trim()
+    }
+    return ''
+  }
+
+  /**
+   * Verify second-factor re-authentication for `/auth/passkeys/register/verify`,
+   * accepting either the exact factor already bound to the single-use registration ceremony
+   * (avoiding 30s TOTP replay rejection across options -> verify) or a freshly verified code.
+   */
+  async function verifyPasskeyRegisterSecondFactor(
+    user: StoredUserRecord,
+    code: string,
+    consumedChallenge: { readonly reauthTotpStep?: number; readonly reauthRecoveryHash?: string },
+  ): Promise<boolean> {
+    if (code.length === 0) return false
     const secret = await credentials.readTotpSecret(user)
     if (secret === undefined) return false
     const matchedStep = verifyTotpCode(secret, code, {
@@ -450,7 +741,17 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       periodSeconds: user.totp?.periodSeconds,
     })
     if (matchedStep !== undefined) {
+      if (consumedChallenge.reauthTotpStep !== undefined && consumedChallenge.reauthTotpStep === matchedStep) {
+        return true
+      }
       return sessions.consumeTotpStep(user.username, matchedStep)
+    }
+    if (consumedChallenge.reauthRecoveryHash !== undefined) {
+      const candidateBuf = Buffer.from(hashRecoveryCode(code), 'hex')
+      const expectedBuf = Buffer.from(consumedChallenge.reauthRecoveryHash, 'hex')
+      if (candidateBuf.byteLength === expectedBuf.byteLength && timingSafeEqual(candidateBuf, expectedBuf)) {
+        return true
+      }
     }
     return credentials.consumeRecoveryCode(user.username, code)
   }
@@ -709,7 +1010,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const rawPassword = typeof parsed.value.password === 'string' ? parsed.value.password : ''
       const inlineTotp = typeof parsed.value.totpCode === 'string' ? parsed.value.totpCode.trim() : ''
       const normalizedUser = normalizeUsername(rawUsername)
-      const ip = readIpAddress(req)
+      const ip = readIpAddress(req, resolved.trustedProxies)
 
       const retryAfter = rateLimiter.checkBlocked(ip, normalizedUser)
       if (retryAfter > 0) {
@@ -806,7 +1107,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       }
       const challengeToken = typeof parsed.value.challengeToken === 'string' ? parsed.value.challengeToken.trim() : ''
       const code = typeof parsed.value.code === 'string' ? parsed.value.code.trim() : ''
-      const ip = readIpAddress(req)
+      const ip = readIpAddress(req, resolved.trustedProxies)
       if (challengeToken.length === 0 || code.length === 0) {
         writeError(res, 400, { code: 'INVALID_BODY', message: 'challengeToken and code are required.' })
         return
@@ -1295,9 +1596,36 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       }
       const identity = requireSessionIdentity(res, peer)
       if (identity === undefined) return
-      const parsed = await readOptionalJsonBody(req, MAX_PASSKEY_JSON_BYTES)
+      const parsed = await readJsonBody(req, MAX_PASSKEY_JSON_BYTES)
       if (!parsed.ok) {
         writeError(res, parsed.status, { code: parsed.code, message: parsed.message })
+        return
+      }
+      const currentPassword = typeof parsed.value.currentPassword === 'string' ? parsed.value.currentPassword : ''
+      const pwResult = await runBoundedPasswordWork(res, () => credentials.verifyUserPassword(identity.username, currentPassword))
+      if (!pwResult.ok) return
+      const verifiedUser = pwResult.value
+      if (verifiedUser === undefined) {
+        writeError(res, 400, { code: 'INVALID_CURRENT_PASSWORD', message: 'Current password is incorrect.' })
+        return
+      }
+      let reauthTotpStep: number | undefined
+      let reauthRecoveryHash: string | undefined
+      if (verifiedUser.totp?.enabled === true) {
+        const secondFactorCode = readSecondFactorCode(parsed.value)
+        const sfResult = await verifySecondFactorDetailed(verifiedUser, secondFactorCode)
+        if (!sfResult.ok) {
+          writeError(res, 400, { code: 'INVALID_TOTP', message: 'Invalid verification or recovery code.' })
+          return
+        }
+        if (sfResult.kind === 'totp') {
+          reauthTotpStep = sfResult.step
+        } else {
+          reauthRecoveryHash = sfResult.recoveryHash
+        }
+      }
+      if (sessions.getByPublicId(identity.publicId) === undefined) {
+        writeError(res, 401, { code: 'SESSION_REVOKED', message: 'Session is no longer active.' })
         return
       }
       const attachment = parsed.value.authenticatorAttachment
@@ -1313,6 +1641,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         username: identity.username,
         sessionId: identity.publicId,
         authEpoch: getUserAuthEpoch(identity.username),
+        ...(reauthTotpStep === undefined ? {} : { reauthTotpStep }),
+        ...(reauthRecoveryHash === undefined ? {} : { reauthRecoveryHash }),
       })
       const options = buildPasskeyRegistrationOptions({
         challenge: pending,
@@ -1347,6 +1677,19 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         writeError(res, parsed.status, { code: parsed.code, message: parsed.message })
         return
       }
+      const currentPassword = typeof parsed.value.currentPassword === 'string' ? parsed.value.currentPassword : ''
+      const pwResult = await runBoundedPasswordWork(res, () => credentials.verifyUserPassword(identity.username, currentPassword))
+      if (!pwResult.ok) return
+      const verifiedUser = pwResult.value
+      if (verifiedUser === undefined) {
+        writeError(res, 400, { code: 'INVALID_CURRENT_PASSWORD', message: 'Current password is incorrect.' })
+        return
+      }
+      const secondFactorCode = readSecondFactorCode(parsed.value)
+      if (verifiedUser.totp?.enabled === true && secondFactorCode.length === 0) {
+        writeError(res, 400, { code: 'INVALID_TOTP', message: 'Invalid verification or recovery code.' })
+        return
+      }
       const nested = isPlainObject(parsed.value.response) ? parsed.value.response : parsed.value
       const clientDataJSON = typeof nested.clientDataJSON === 'string' ? nested.clientDataJSON : ''
       const parsedClientData = parseClientDataJson(clientDataJSON)
@@ -1367,20 +1710,29 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         })
         return
       }
-      const credentialId = typeof parsed.value.id === 'string'
-        ? parsed.value.id
-        : typeof parsed.value.rawId === 'string'
-          ? parsed.value.rawId
-          : typeof parsed.value.credentialId === 'string'
-            ? parsed.value.credentialId
-            : undefined
+      if (verifiedUser.totp?.enabled === true) {
+        const secondFactorOk = await verifyPasskeyRegisterSecondFactor(verifiedUser, secondFactorCode, consumed)
+        if (!secondFactorOk) {
+          writeError(res, 400, { code: 'INVALID_TOTP', message: 'Invalid verification or recovery code.' })
+          return
+        }
+      }
+      let credentialId: string | undefined
+      if (typeof parsed.value.id === 'string') {
+        credentialId = parsed.value.id
+      } else if (typeof parsed.value.rawId === 'string') {
+        credentialId = parsed.value.rawId
+      } else if (typeof parsed.value.credentialId === 'string') {
+        credentialId = parsed.value.credentialId
+      }
       const attestationObject = typeof nested.attestationObject === 'string' ? nested.attestationObject : undefined
       const authenticatorData = typeof nested.authenticatorData === 'string' ? nested.authenticatorData : undefined
-      const publicKeySpki = typeof nested.publicKeySpki === 'string'
-        ? nested.publicKeySpki
-        : typeof nested.publicKey === 'string'
-          ? nested.publicKey
-          : undefined
+      let publicKeySpki: string | undefined
+      if (typeof nested.publicKeySpki === 'string') {
+        publicKeySpki = nested.publicKeySpki
+      } else if (typeof nested.publicKey === 'string') {
+        publicKeySpki = nested.publicKey
+      }
       const publicKeyCose = typeof nested.publicKeyCose === 'string' ? nested.publicKeyCose : undefined
       const publicKeyAlgorithm = typeof nested.publicKeyAlgorithm === 'number' ? nested.publicKeyAlgorithm : undefined
       const transports = Array.isArray(nested.transports)
@@ -1468,7 +1820,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const normalizedUser = rawUsername !== undefined && rawUsername.trim().length > 0
         ? normalizeUsername(rawUsername)
         : undefined
-      const ip = readIpAddress(req)
+      const ip = readIpAddress(req, resolved.trustedProxies)
       const retryAfter = rateLimiter.checkBlocked(ip, normalizedUser)
       if (retryAfter > 0) {
         writeError(
@@ -1484,22 +1836,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         return
       }
       const { rpId, expectedOrigins } = resolvePasskeyContext(req)
-      const passkeys = rawUsername !== undefined && rawUsername.trim().length > 0
-        ? (normalizedUser !== undefined ? sessions.listPasskeys(normalizedUser) : [])
-        : sessions.listPasskeys()
       const pending = passkeyChallenges.create({
         purpose: 'login',
         rpId,
         expectedOrigins,
         ...(normalizedUser === undefined ? {} : { username: normalizedUser }),
       })
+      // Never leak credentialIds or user existence on unauthenticated login options; rely on discoverable credentials.
       const options = buildPasskeyLoginOptions({
         challenge: pending,
-        allowCredentials: passkeys.map(item => ({
-          type: 'public-key',
-          id: item.credentialId,
-          ...(item.transports.length > 0 ? { transports: item.transports } : {}),
-        })),
+        allowCredentials: [],
       })
       writeJson(res, 200, options)
     },
@@ -1528,7 +1874,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         writeError(res, parsed.status, { code: parsed.code, message: parsed.message })
         return
       }
-      const ip = readIpAddress(req)
+      const ip = readIpAddress(req, resolved.trustedProxies)
       const ipRetryAfter = rateLimiter.checkBlocked(ip, undefined)
       if (ipRetryAfter > 0) {
         writeError(
@@ -1602,6 +1948,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         return
       }
       const expectedAuthEpoch = getUserAuthEpoch(user.username)
+      const totpEnabled = user.totp?.enabled === true
       const assertion = verifyPasskeyAssertion({
         expectedChallenge: consumed,
         clientDataJSON,
@@ -1610,6 +1957,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         storedPublicKeySpki: passkey.publicKeySpki,
         storedAlgorithm: passkey.algorithm,
         storedSignCount: passkey.signCount,
+        requireUserVerification: totpEnabled,
       })
       if (!assertion.ok) {
         rateLimiter.recordFailure(ip, user.username)
@@ -1628,7 +1976,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       await issueAuthenticatedResponse(req, res, user.username, {
         expectedPasswordChangedAt: user.passwordChangedAt,
         expectedAuthEpoch,
-        secondFactorVerified: true,
+        secondFactorVerified: assertion.userVerified,
         ipAddress: ip,
         passkeyId: passkey.credentialId,
       })

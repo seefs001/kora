@@ -122,15 +122,16 @@ export function extractRelayRouteIdFromPath(pathname: string): string | null {
 
 /**
  * Verify a relay bearer credential against a target `routeId` in constant time without any database.
- * Supports:
+ * When `options.routeVerifiers` is provided, enforces strict route allowlist + SHA-256 verifier checks
+ * (`createRelayToken` / `verifyRelayToken`) and disables stateless open admission.
+ * When `options.routeVerifiers` is omitted (standard zero-DB mode), supports:
  * 1. Canonical stateless `RouteAuthV1`: `Authorization: Bearer preimage.v1.<43-b64url>`
  * 2. Compound stateless `rt-*` bearer: `Authorization: Bearer <routeId>.<43-b64url>` or
  *    `Authorization: Bearer <routeId>.preimage.v1.<43-b64url>`
- * 3. Optional route-bound SHA-256 verifier map (`createRelayToken` / `verifyRelayToken`) when explicitly supplied.
  *
  * @param routeId - Validated `rt-<52 lower-base32>` route ID from the URL path.
  * @param rawAuthHeader - Raw `Authorization` or `x-dsh-relay-auth` header value.
- * @param options - Optional verifier map override (unset in zero-DB mode).
+ * @param options - Optional verifier allowlist map (unset in zero-DB stateless mode).
  * @returns `{ ok: true }` when valid, or rejection reason (`ROUTE_MISMATCH` vs `INVALID_PREIMAGE`).
  */
 export function verifyStatelessRelayAuthorization(
@@ -140,6 +141,27 @@ export function verifyStatelessRelayAuthorization(
 ): { readonly ok: true } | { readonly ok: false; readonly code: 'ROUTE_MISMATCH' | 'INVALID_PREIMAGE' } {
   const token = stripBearerPrefix(rawAuthHeader)
   if (token.length === 0) {
+    return { ok: false, code: 'INVALID_PREIMAGE' }
+  }
+
+  // Strict allowlist mode: when routeVerifiers is configured, NEVER fall back to open stateless admission.
+  if (options.routeVerifiers !== undefined) {
+    const expectedVerifier = options.routeVerifiers.get(routeId)
+    if (expectedVerifier === undefined) {
+      return { ok: false, code: 'INVALID_PREIMAGE' }
+    }
+    if (token.startsWith('rt-')) {
+      const dotIdx = token.indexOf('.')
+      if (dotIdx > 3 && dotIdx < token.length - 1) {
+        const tokenRouteId = token.slice(0, dotIdx)
+        if (!constantTimeEqualStrings(tokenRouteId, routeId)) {
+          return { ok: false, code: 'ROUTE_MISMATCH' }
+        }
+      }
+    }
+    if (verifyRelayToken(token, expectedVerifier)) {
+      return { ok: true }
+    }
     return { ok: false, code: 'INVALID_PREIMAGE' }
   }
 
@@ -163,19 +185,16 @@ export function verifyStatelessRelayAuthorization(
       }
 
       // Accept either `<routeId>.preimage.v1.<43-b64url>` or `<routeId>.<43-b64url>`.
-      const candidatePreimage = tail.startsWith(RELAY_PREIMAGE_PREFIX)
-        ? tail
-        : (B64URL_43_RE.test(tail) ? `${RELAY_PREIMAGE_PREFIX}${tail}` : null)
+      let candidatePreimage: string | null = null
+      if (tail.startsWith(RELAY_PREIMAGE_PREFIX)) {
+        candidatePreimage = tail
+      } else if (B64URL_43_RE.test(tail)) {
+        candidatePreimage = `${RELAY_PREIMAGE_PREFIX}${tail}`
+      }
 
       if (candidatePreimage !== null && verifyStatelessRelayPreimage(routeId, candidatePreimage)) {
         return { ok: true }
       }
-    }
-
-    // Optional verifier-hash check if caller explicitly supplied an in-memory verifier map.
-    const expectedVerifier = options.routeVerifiers?.get(routeId)
-    if (expectedVerifier !== undefined && verifyRelayToken(token, expectedVerifier)) {
-      return { ok: true }
     }
   }
 
@@ -249,6 +268,15 @@ export function authenticateRelayUpgrade(
     }
   }
 
+  if (options.routeVerifiers !== undefined && !options.routeVerifiers.has(rawRouteId)) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'INVALID_PREIMAGE',
+      message: 'Route identifier is not allowlisted on this relay.',
+    }
+  }
+
   const verified = verifyStatelessRelayAuthorization(rawRouteId, authHeader, options)
   if (!verified.ok) {
     return {
@@ -281,12 +309,12 @@ export function authenticateRelayUpgrade(
     }
   }
   const epoch = Number.parseInt(rawEpoch, 10)
-  if (!Number.isSafeInteger(epoch) || epoch < 1) {
+  if (!Number.isSafeInteger(epoch) || epoch < 1 || epoch >= Number.MAX_SAFE_INTEGER) {
     return {
       ok: false,
       statusCode: 400,
       code: 'INVALID_EPOCH',
-      message: 'Relay peer epoch must be >= 1.',
+      message: 'Relay peer epoch must be a positive safe integer strictly less than Number.MAX_SAFE_INTEGER.',
     }
   }
 

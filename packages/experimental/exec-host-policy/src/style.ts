@@ -1,6 +1,6 @@
 /** Execution-host styles and the host registry that offers the selected root's entries through one. @module */
 import type { ScopeKey } from '@deepseek-ai/dsh-scope'
-import type { ToolDefinition, ToolExecutionInput, ToolHostId, ToolHostTarget, ToolRegistry } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolExecutionInput, ToolHostId, ToolHostTarget, ToolRegistry, ToolStep } from '@deepseek-ai/dsh-tools'
 import type { ExecHostAliases } from './aliases.ts'
 import { HostNotAllowedError, type AllowedHost } from './selection.ts'
 
@@ -52,8 +52,8 @@ export class ExecHostToolRegistry implements ToolRegistry {
     return () => { if (this.view === view) this.view = undefined }
   }
 
-  get(name: string, scope?: ScopeKey): ToolDefinition | undefined {
-    return this.view?.get(name, scope)
+  get(name: string, scope?: ScopeKey, toolStep?: ToolStep): ToolDefinition | undefined {
+    return this.view?.get(name, scope, toolStep)
   }
 
   getAll(scope?: ScopeKey): readonly ToolDefinition[] {
@@ -121,8 +121,8 @@ export abstract class EntryStyle implements ExecHostStyle {
 
   rewrite(root: ToolView): ToolView {
     return {
-      get: (name, scope) => {
-        const definition = root.get(name, scope)
+      get: (name, scope, toolStep) => {
+        const definition = root.get(name, scope, toolStep)
         return definition === undefined ? undefined : this.offer(definition)
       },
       getAll: scope => root.getAll(scope).map(definition => this.offer(definition)),

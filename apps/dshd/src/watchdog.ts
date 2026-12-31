@@ -37,6 +37,7 @@ export type CapsuleVerificationResult =
       | 'downgrade_forbidden'
       | 'same_version'
       | 'invalid_semver'
+      | 'missing_pinned_signer'
       | 'signer_mismatch'
       | 'invalid_signature'
       | 'size_mismatch'
@@ -63,7 +64,7 @@ export function buildCapsuleManifestSigningPayload(manifest: DaemonCapsuleManife
  * @param currentVersion - Currently running `dshd` semantic version.
  * @param manifest - Candidate capsule manifest.
  * @param capsuleFilePath - Local filesystem path to the downloaded capsule artifact.
- * @param pinnedReleaseSignerPubHex - Optional pinned Ed25519 release signing public key (64 hex chars).
+ * @param pinnedReleaseSignerPubHex - Pinned Ed25519 release signing public key (64 hex chars); missing/empty fails closed.
  * @returns Structured {@link CapsuleVerificationResult}.
  */
 export async function verifyCapsuleManifestAndArtifact(
@@ -72,6 +73,14 @@ export async function verifyCapsuleManifestAndArtifact(
   capsuleFilePath: string,
   pinnedReleaseSignerPubHex?: string,
 ): Promise<CapsuleVerificationResult> {
+  if (pinnedReleaseSignerPubHex === undefined || pinnedReleaseSignerPubHex.trim().length === 0) {
+    return {
+      ok: false,
+      reason: 'missing_pinned_signer',
+      message: 'Pinned release signer public key is required to verify capsule manifests.',
+    }
+  }
+
   const eligibility = evaluateCapsuleUpgradeEligibility(currentVersion, manifest)
   if (!eligibility.allowed) {
     return {
@@ -92,10 +101,7 @@ export async function verifyCapsuleManifestAndArtifact(
     }
   }
 
-  if (
-    pinnedReleaseSignerPubHex !== undefined
-    && signerHex.toLowerCase() !== pinnedReleaseSignerPubHex.toLowerCase()
-  ) {
+  if (signerHex.toLowerCase() !== pinnedReleaseSignerPubHex.trim().toLowerCase()) {
     return {
       ok: false,
       reason: 'signer_mismatch',

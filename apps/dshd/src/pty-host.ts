@@ -25,6 +25,7 @@ import {
   PTY_V10_FRAME_KINDS,
   PTY_V10_PROTOCOL_VERSION,
 } from '@deepseek-ai/dsh-daemon-protocol'
+import { isBlockedCallerEnvKey } from './policy.ts'
 import {
   ensureSecureDir,
   publishOwnedFile,
@@ -90,6 +91,8 @@ export interface PtyControlRequest {
   readonly rows?: number
   /** Optional sanitized environment variables. */
   readonly env?: Readonly<Record<string, string>>
+  /** When `true`, start child env from `env` instead of inheriting `dshd-pty` process env. */
+  readonly replaceEnv?: boolean
   /** Initial flow-control credit window in bytes (defaults to 256 KiB). */
   readonly initialCreditBytes?: number
   /** Data payload for control `write`. */
@@ -752,14 +755,23 @@ export class PtyHostServer {
     const rows = Math.max(1, Math.floor(req.rows ?? 24))
 
     const env: Record<string, string> = {}
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v !== undefined && k !== 'NMEM_AGENT_ID' && k !== 'DSH_JOIN_TOKEN' && k !== 'ELECTRON_RUN_AS_NODE') {
+    if (req.replaceEnv === true && req.env !== undefined) {
+      for (const [k, v] of Object.entries(req.env)) {
+        const lower = k.toLowerCase()
+        if (lower === 'dsh_join_token' || lower === 'electron_run_as_node') continue
+        if (lower !== 'nmem_agent_id' && isBlockedCallerEnvKey(k)) continue
         env[k] = v
       }
-    }
-    if (req.env !== undefined) {
-      for (const [k, v] of Object.entries(req.env)) {
-        if (k !== 'DSH_JOIN_TOKEN' && k !== 'ELECTRON_RUN_AS_NODE') {
+    } else {
+      for (const [k, v] of Object.entries(process.env)) {
+        const lower = k.toLowerCase()
+        if (v !== undefined && lower !== 'nmem_agent_id' && lower !== 'dsh_join_token' && lower !== 'electron_run_as_node') {
+          env[k] = v
+        }
+      }
+      if (req.env !== undefined) {
+        for (const [k, v] of Object.entries(req.env)) {
+          if (isBlockedCallerEnvKey(k)) continue
           env[k] = v
         }
       }

@@ -197,9 +197,13 @@ export async function runAuthCli(argv: readonly string[]): Promise<number> {
           ? await readPasswordFromStdin()
           : await promptPasswordConfirmed()
         const result = await credentials.upsertUser(username, password)
-        const revoked = sessions.revokeForUser(result.username)
+        const bumpedRevoked = result.updated
+          ? sessions.bumpAuthEpoch(result.username, { reason: 'password_changed' }).revokedSessionIds
+          : []
+        const extraRevoked = sessions.revokeForUser(result.username)
+        const revokedCount = new Set([...bumpedRevoked, ...extraRevoked]).size
         stdout.write(
-          `${result.updated ? 'Updated' : 'Created'} user "${result.username}" in ${dataDir} (revoked ${String(revoked.length)} existing sessions).\n`,
+          `${result.updated ? 'Updated' : 'Created'} user "${result.username}" in ${dataDir} (revoked ${String(revokedCount)} existing sessions).\n`,
         )
         return 0
       }
@@ -215,8 +219,14 @@ export async function runAuthCli(argv: readonly string[]): Promise<number> {
           stderr.write(`dsh auth delete-user: user "${raw}" not found\n`)
           return 1
         }
-        const revoked = sessions.revokeForUser(normalized)
-        stdout.write(`Deleted user "${normalized}" and revoked ${String(revoked.length)} sessions.\n`)
+        const epochEvent = sessions.bumpAuthEpoch(normalized, { reason: 'revoke_all' })
+        const extraRevoked = sessions.revokeForUser(normalized)
+        const revokedCount = new Set([...epochEvent.revokedSessionIds, ...extraRevoked]).size
+        const deletedPasskeys = sessions.deletePasskeysForUser(normalized)
+        sessions.clearTotpSteps(normalized)
+        stdout.write(
+          `Deleted user "${normalized}", revoked ${String(revokedCount)} sessions, and removed ${String(deletedPasskeys)} passkeys.\n`,
+        )
         return 0
       }
       case 'disable-totp': {
@@ -231,8 +241,11 @@ export async function runAuthCli(argv: readonly string[]): Promise<number> {
           stderr.write(`dsh auth disable-totp: TOTP is not enabled for "${raw}"\n`)
           return 1
         }
-        const revoked = sessions.revokeForUser(normalized)
-        stdout.write(`Disabled TOTP 2FA for "${normalized}" and revoked ${String(revoked.length)} sessions.\n`)
+        const epochEvent = sessions.bumpAuthEpoch(normalized, { reason: 'revoke_all' })
+        const extraRevoked = sessions.revokeForUser(normalized)
+        const revokedCount = new Set([...epochEvent.revokedSessionIds, ...extraRevoked]).size
+        sessions.clearTotpSteps(normalized)
+        stdout.write(`Disabled TOTP 2FA for "${normalized}" and revoked ${String(revokedCount)} sessions.\n`)
         return 0
       }
       case 'list-sessions': {
@@ -265,10 +278,23 @@ export async function runAuthCli(argv: readonly string[]): Promise<number> {
         return 0
       }
       case 'revoke-all': {
-        const revoked = parsed.usernameFilter === undefined
-          ? sessions.revokeAll()
-          : sessions.revokeForUser(normalizeUsername(parsed.usernameFilter) ?? parsed.usernameFilter)
-        stdout.write(`Revoked ${String(revoked.length)} sessions.\n`)
+        const revokedIds = new Set<string>()
+        if (parsed.usernameFilter !== undefined) {
+          const targetUser = normalizeUsername(parsed.usernameFilter) ?? parsed.usernameFilter
+          const epochEvent = sessions.bumpAuthEpoch(targetUser, { reason: 'revoke_all' })
+          for (const id of epochEvent.revokedSessionIds) revokedIds.add(id)
+          for (const id of sessions.revokeForUser(targetUser)) revokedIds.add(id)
+        } else {
+          const targetUsers = new Set<string>(sessions.listTrackedUsernames())
+          const configuredUsers = await credentials.listUsers()
+          for (const user of configuredUsers) targetUsers.add(user.username)
+          for (const targetUser of targetUsers) {
+            const epochEvent = sessions.bumpAuthEpoch(targetUser, { reason: 'revoke_all' })
+            for (const id of epochEvent.revokedSessionIds) revokedIds.add(id)
+          }
+          for (const id of sessions.revokeAll()) revokedIds.add(id)
+        }
+        stdout.write(`Revoked ${String(revokedIds.size)} sessions.\n`)
         return 0
       }
       default:

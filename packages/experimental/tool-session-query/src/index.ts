@@ -69,7 +69,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: 'session_search',
     host: 'independent',
-    description: 'Search titles, prompts, responses, thinking, and tool activity of prior sessions in the caller workspace and return one representative match per session (results are host-capped; no limit or cursor parameter).',
+    description: 'Search prior workspace sessions (no limit/cursor, host-capped; filter via session_ids) across titles, prompts, responses, thinking, and tool activity, returning one representative match per session.',
     parameters: toolInput.sessionSearchParameters,
     output: TEXT_OUTPUT,
     timeoutMs: resolved.searchTimeoutMs,
@@ -81,7 +81,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: 'session_event_search',
     host: 'independent',
-    description: 'Search titles, prompts, responses, thinking, and tool activity in one authorized session (results are host-capped; no limit or cursor parameter); the current session excludes the step performing this call.',
+    description: 'Search one authorized session (optional session_id; no limit/cursor, host-capped) across titles, prompts, responses, thinking, and tool activity; the current session excludes the step performing this call.',
     parameters: toolInput.eventSearchParameters,
     output: TEXT_OUTPUT,
     timeoutMs: resolved.searchTimeoutMs,

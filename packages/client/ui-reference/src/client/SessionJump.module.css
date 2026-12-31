@@ -1,0 +1,159 @@
+.chip {
+  display: inline;
+}
+
+:global([data-composer-card] [data-composer-chip='reference']) {
+  cursor: pointer;
+}
+
+.inlinePill {
+  display: inline;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 1px 5px;
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  background-color: var(--dsw-alias-markdown-inline-code);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 0.875em;
+  font-weight: 500;
+  line-height: inherit;
+  text-decoration: none;
+  cursor: pointer;
+  vertical-align: baseline;
+  transition: background-color 120ms, border-color 120ms;
+}
+
+.inlinePill:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+}
+
+.inlineDot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  corner-shape: round;
+  vertical-align: 0.08em;
+  margin-right: 4px;
+  background: var(--dsw-alias-label-tertiary);
+}
+
+.inlineDot[data-state='done'] {
+  background: var(--dsw-alias-state-success-primary);
+}
+
+.inlineDot[data-state='warning'] {
+  background: var(--dsw-alias-state-warn-primary);
+}
+
+.inlineDot[data-state='error'] {
+  background: var(--dsw-alias-state-error-primary);
+}
+
+.inlineDot[data-state='ongoing'] {
+  background: var(--dsw-alias-state-business-primary);
+}
+
+.inlineDotSpinner {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: -0.05em;
+  margin-right: 4px;
+}
+
+.hoverCard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 264px;
+  max-width: 100%;
+  padding: 2px;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.hoverHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hoverTitle {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+  color: var(--dsw-alias-label-primary);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+}
+
+.hoverStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary);
+  white-space: nowrap;
+}
+
+.hoverMeta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.hoverId {
+  flex: 0 0 auto;
+  font-family: var(--ds-font-family-code);
+  white-space: nowrap;
+}
+
+.hoverSep {
+  flex: 0 0 auto;
+}
+
+.hoverCwd {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.hoverActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+@media (hover: hover) {
+  .inlinePill:hover {
+    background-color: var(--dsw-alias-interactive-bg-hover);
+    border-color: var(--dsw-alias-border-l2);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .inlinePill {
+    transition: none;
+  }
+}

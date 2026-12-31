@@ -1,0 +1,76 @@
+.button {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 360px;
+  height: 28px;
+  padding: 0 4px 0 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+@media (hover: hover) {
+  .button:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.button:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+.name,
+.effort {
+  display: var(--dsh-composer-model-text-display, block);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.effort {
+  flex-shrink: 1000;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.icon {
+  display: var(--dsh-composer-model-icon-display, none);
+  flex: none;
+}
+
+:global([data-model-compact]) .button {
+  width: 28px;
+  padding: 0;
+  justify-content: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .button {
+    transition: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .button {
+    min-width: 32px;
+    min-height: 32px;
+    padding: 0 6px;
+    justify-content: center;
+  }
+
+  :global([data-model-compact]) .button {
+    width: 32px;
+    padding: 0;
+  }
+}

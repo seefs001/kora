@@ -368,6 +368,7 @@ function SidebarPanel(panel: PanelProps & { width: number; panelRef: RefObject<H
   const canDockCloseTab = useCallback((tabId: TabId): boolean => canCloseTab(surface, tabId), [surface])
   const keepTabMounted = useCallback((tab: TabRecord): boolean =>
     retainsBody(tab, types.find(type => type.kind === tab.kind)), [types])
+  const split = dockPaneIds(surface.layout).length > 1
   return (
     <div
       ref={panelRef}
@@ -379,6 +380,7 @@ function SidebarPanel(panel: PanelProps & { width: number; panelRef: RefObject<H
       data-sidebar-right-session={sessionId}
       data-sidebar-right-panel={fullscreen ? 'fullscreen' : 'push'}
       data-sidebar-right-auto-fullscreen={autoFullscreen || undefined}
+      data-sidebar-right-split={split || undefined}
       data-sidebar-right-open={expanded || undefined}
       data-sidebar-right-opening={opening || undefined}
       onTransitionEnd={opening ? () => { setOpening(false) } : undefined}
@@ -388,7 +390,7 @@ function SidebarPanel(panel: PanelProps & { width: number; panelRef: RefObject<H
       <div className={css.panelBody}>
         <DockLayout
           state={surface.layout}
-          canSplit={canSplit(surface.layout) && dockPaneIds(surface.layout).length < 2}
+          canSplit={canSplit(surface.layout) && !split}
           dropZones="horizontal"
           minPaneFraction={0.2}
           canAddTab={canAddTab}

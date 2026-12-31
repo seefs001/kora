@@ -188,6 +188,136 @@ Types: [AuthenticationProvider](../../packages/client/connection/README.md#brows
 
 Source: [`packages/client/connection/src/authentication.ts`](../../packages/client/connection/src/authentication.ts)
 
+<a id="ctxdaemonregistry--cordisdaemonregistryservice"></a>
+
+### `ctx.daemonRegistry` — `CordisDaemonRegistryService`
+
+Cordis service wrapper installing DaemonBroker as `ctx.daemonRegistry`.
+
+```ts cordis-catalog
+/**
+ * Return the public-only Hub identity projection.
+ * @returns Public Hub identity keys.
+ */
+getPublicIdentity(): PublicHubIdentity
+
+/**
+ * Issue a Hub-signed pairing token (`dsh_pair_v1_`, `dsh_ak_v1_`, or ephemeral 5m join token).
+ * @param input - Token issuance parameters.
+ * @returns Signed token string (returned once) and verifier-only metadata record.
+ */
+issuePairingToken( input: Omit<Extract<IssueStorePairingTokenInput, { readonly kind: 'persistent' }>, 'hubUrl'> & { readonly hubUrl?: string } | Omit<Extract<IssueStorePairingTokenInput, { readonly kind: 'ephemeral' }>, 'hubUrl'> & { readonly hubUrl?: string } | Omit<Extract<IssueStorePairingTokenInput, { readonly kind: 'headless_ci' }>, 'hubUrl'> & { readonly hubUrl?: string }, ): StoreIssuedPairingToken
+
+/**
+ * Confirm a machine's pending terminal + Web UI SAS code.
+ * @param machineId - Target machine identifier.
+ * @param expectedShortCode - Optional 64-bit 4x4 uppercase hex SAS short code to verify.
+ * @returns Updated machine record.
+ */
+confirmMachineSas(machineId: MachineId, expectedShortCode?: string): StoredMachineRecord
+
+/**
+ * Invoke an Execution World RPC over the active encrypted Noise_NK carrier.
+ * @param machineId - Target paired machine identifier.
+ * @param method - Execution World RPC method name.
+ * @param params - Structured RPC parameters.
+ * @param opts - Optional policy constraints, step lease, stream callback, timeout, and abort signal.
+ * @returns Decoded RPC result payload.
+ */
+invoke( machineId: MachineId, method: string, params: Readonly<Record<string, unknown>>, opts?: InvokeRpcOptions, ): Promise<unknown>
+
+/**
+ * List registered daemon machines optionally filtered by status or tag.
+ * @param filter - Optional status/tag filter.
+ * @returns Matching machine nodes.
+ */
+listMachines(filter?: { readonly status?: MachineOnlineStatus readonly tag?: string }): readonly MachineNode[]
+
+/**
+ * Look up one paired machine node by identifier.
+ * @param machineId - Target machine identifier.
+ * @returns Matching machine node, or `undefined`.
+ */
+getMachine(machineId: MachineId): MachineNode | undefined
+
+/**
+ * Register a sandbox provider implementation with the broker.
+ * @param provider - Sandbox provider contract instance.
+ * @returns Disposer unregistering the provider.
+ */
+registerSandboxProvider(provider: SandboxProviderContract): CoreDisposer
+
+/**
+ * Retrieve a registered sandbox provider by id.
+ * @param providerId - Provider identifier.
+ * @returns Matching provider, or `undefined`.
+ */
+getSandboxProvider(providerId: string): SandboxProviderContract | undefined
+
+/**
+ * Dispatch a signed Execution World RPC request to a paired daemon.
+ * @param machineId - Target machine identifier.
+ * @param request - Signed execution-world RPC payload.
+ * @param signal - Optional cancellation signal.
+ * @returns Discriminated RPC response.
+ */
+dispatchRpc( machineId: MachineId, request: ExecutionWorldRpcRequest, signal?: AbortSignal, ): Promise<ExecutionWorldRpcResponse>
+
+/**
+ * Open a streaming Execution World RPC call against a paired daemon.
+ * @param machineId - Target machine identifier.
+ * @param request - Signed execution-world RPC payload.
+ * @param onEvent - Stream event callback.
+ * @param signal - Optional cancellation signal.
+ * @returns Final RPC response.
+ */
+openRpcStream( machineId: MachineId, request: ExecutionWorldRpcRequest, onEvent: (event: ExecutionWorldRpcStreamEvent) => void, signal?: AbortSignal, ): Promise<ExecutionWorldRpcResponse>
+
+/**
+ * Sign and issue a scoped {@link ExecutionPolicyEnvelope} for a daemon RPC.
+ * @param input - Policy scope, grant tier, and TTL inputs.
+ * @returns Signed policy envelope.
+ */
+issuePolicyEnvelope(input: IssuePolicyEnvelopeInput): Promise<ExecutionPolicyEnvelope>
+
+/**
+ * Mint a short-lived signed {@link DirectAttachTicket} for direct client-to-daemon transport.
+ * @param input - Ticket target, scope, and auth epoch inputs.
+ * @returns Signed direct-attach ticket.
+ */
+mintDirectAttachTicket(input: MintDirectAttachTicketInput): Promise<DirectAttachTicket>
+
+/**
+ * Revoke a paired machine and close active connections.
+ * @param machineId - Machine identifier to revoke.
+ * @param reason - Optional human-readable revocation reason.
+ * @returns Resolves once revocation is persisted and active sessions are closed.
+ */
+revokeMachine(machineId: MachineId, reason?: string): Promise<void>
+
+/**
+ * Subscribe to paired machine registration and online-state changes.
+ * @param listener - Change callback.
+ * @returns Disposer removing the listener.
+ */
+onMachineChange(listener: (event: MachineNodeChangeEvent) => void): CoreDisposer
+
+/**
+ * Read the broker's current minimum accepted authentication epoch floor.
+ * @returns Non-negative integer `minAuthEpoch`.
+ */
+getMinAuthEpoch(): number
+
+/**
+ * Monotonically raise the broker's minimum authentication epoch floor and broadcast
+ * an `auth_epoch_sync` frame to every active authenticated daemon carrier.
+ * @param epoch - New non-negative integer authentication epoch floor.
+ */
+setMinAuthEpoch(epoch: number): void
+```
+
+Source: [`packages/host/daemon-registry/src/index.ts`](../../packages/host/daemon-registry/src/index.ts)
+
 <a id="ctxdevicehub--devicehub"></a>
 
 ### `ctx.deviceHub` — `DeviceHub`
@@ -358,6 +488,12 @@ The Web GUI this process serves, provided by the `web-runtime` row.
  * @returns the configured `publicUrl`, otherwise the listener origin.
  */
 getAdvertisedUrl(): string
+
+/**
+ * Report whether macOS idle-sleep prevention (`caffeinate -i -w`) is currently active.
+ * @returns true when the idle-sleep guard process is alive.
+ */
+isKeepAwakeActive(): boolean
 ```
 
 Source: [`packages/bundle/web-app/src/index.ts`](../../packages/bundle/web-app/src/index.ts)
@@ -460,6 +596,48 @@ renderIndex(html: string, peer: PeerScope): string
 ```
 
 Source: [`packages/host/webserver/src/index.ts`](../../packages/host/webserver/src/index.ts)
+
+<a id="auth-session-events"></a>
+
+### `auth-session/*` events
+
+<a id="auth-sessionepoch-changed--emit"></a>
+
+#### `auth-session/epoch-changed` — emit
+
+Fired synchronously whenever an account's monotonic `authEpoch` advances.
+
+```ts cordis-catalog
+/**
+ * Fired synchronously whenever an account's monotonic `authEpoch` advances.
+ * @mode emit
+ * @param event - Epoch change payload containing the new monotonic `authEpoch`.
+ */
+'auth-session/epoch-changed'(event: AuthEpochChangeEvent): void
+```
+
+Source: [`packages/host/authentication-session/src/index.ts`](../../packages/host/authentication-session/src/index.ts)
+
+<a id="client-preferences-events"></a>
+
+### `client-preferences/*` events
+
+<a id="client-preferenceschanged--emit"></a>
+
+#### `client-preferences/changed` — emit
+
+Emitted after every accepted preference mutation advancing the Hub monotonic `serverRev`.
+
+```ts cordis-catalog
+/**
+ * Emitted after every accepted preference mutation advancing the Hub monotonic `serverRev`.
+ * @mode emit
+ * @param event - Preference mutation payload carrying updated key and `serverRev`.
+ */
+'client-preferences/changed'(event: ClientPreferencesChangedEvent): void
+```
+
+Source: [`packages/host/client-preferences/src/index.ts`](../../packages/host/client-preferences/src/index.ts)
 
 <a id="connection-events"></a>
 

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "分支切换",
+    "description": "新会话发送首条消息前，直接在页面顶部分支标签切换已有本地分支（需启用 Change requests & worktrees）。"
+  }
+}

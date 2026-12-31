@@ -32,10 +32,11 @@ export interface ToolRegistry {
    * Resolve one entry as a scope sees it.
    * @param name - entry name.
    * @param scope - viewing Agent or preset; omission selects the unscoped view.
+   * @param toolStep - optional model step whose declared entry is being resolved.
    * @returns the entry, or undefined when the scope has none with that name.
    * @throws ToolCompositionError when the deciding scope has several candidates for the name or an inclusion cycles.
    */
-  get(name: string, scope?: ScopeKey): ToolDefinition | undefined
+  get(name: string, scope?: ScopeKey, toolStep?: ToolStep): ToolDefinition | undefined
   /**
    * List the entries a scope sees. A registry lists every definition of a name
    * that has several, so a registry that includes it decides that name in its

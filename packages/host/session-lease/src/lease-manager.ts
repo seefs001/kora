@@ -151,6 +151,7 @@ export class SessionLeaseManager {
   readonly #defaultHandoffTimeoutMs: number
   readonly #now: () => number
   readonly #states = new Map<string, SessionLeaseState>()
+  readonly #pendingFences = new Map<string, Promise<FenceLeaseResult>>()
   readonly #listeners = new Set<(event: SessionLeaseTransitionEvent) => void>()
 
   /**
@@ -371,6 +372,26 @@ export class SessionLeaseManager {
     sessionId: string,
     reason: SessionLeaseFenceReason,
   ): Promise<FenceLeaseResult> {
+    const existingFence = this.#pendingFences.get(sessionId)
+    if (existingFence !== undefined) {
+      return existingFence
+    }
+
+    const fencePromise = this.#executeFenceLease(sessionId, reason)
+    this.#pendingFences.set(sessionId, fencePromise)
+    try {
+      return await fencePromise
+    } finally {
+      if (this.#pendingFences.get(sessionId) === fencePromise) {
+        this.#pendingFences.delete(sessionId)
+      }
+    }
+  }
+
+  async #executeFenceLease(
+    sessionId: string,
+    reason: SessionLeaseFenceReason,
+  ): Promise<FenceLeaseResult> {
     const current = this.getLeaseState(sessionId)
     if (current.state === 'master_owned') {
       throw new SessionLeaseError(
@@ -381,11 +402,14 @@ export class SessionLeaseManager {
 
     const nowMs = this.#now()
     const fencedEpoch = getStateEpoch(current)
-    const fencedMachineId: MachineId = current.state === 'worker_leased'
-      ? current.ownerMachineId
-      : current.state === 'handoff_pending'
-        ? current.targetMachineId
-        : current.fencedMachineId
+    let fencedMachineId: MachineId
+    if (current.state === 'worker_leased') {
+      fencedMachineId = current.ownerMachineId
+    } else if (current.state === 'handoff_pending') {
+      fencedMachineId = current.targetMachineId
+    } else {
+      fencedMachineId = current.fencedMachineId
+    }
 
     // Step 1 (SYNCHRONOUS): revoke all LLM proxy tokens (<1ms) and fence Turn WAL BEFORE any await.
     const llmRevoke = this.#llmProxy.revokeSessionLeases(sessionId, {
@@ -411,7 +435,26 @@ export class SessionLeaseManager {
       reason: `lease_fenced:${reason}`,
     })
 
-    // Step 3: bump leaseEpoch strictly and reclaim master_owned ("worker" mode).
+    // Step 3: guard against concurrent epoch advancement before committing reclaimed master_owned state.
+    const latestState = this.#states.get(sessionId)
+    if (latestState !== fencingState || getStateEpoch(latestState) !== fencedEpoch) {
+      if (latestState !== undefined && latestState.state === 'master_owned' && latestState.leaseEpoch > fencedEpoch) {
+        return {
+          state: latestState,
+          fencedEpoch,
+          nextEpoch: latestState.leaseEpoch,
+          reason,
+          llmRevoke,
+          stepCredRevoke,
+        }
+      }
+      throw new SessionLeaseError(
+        'LEASE_EPOCH_STALE',
+        `Session ${sessionId} lease state advanced past fenced epoch ${fencedEpoch} while fencing.`,
+      )
+    }
+
+    // Bump leaseEpoch strictly and reclaim master_owned ("worker" mode).
     const nextEpoch = requireValidLeaseEpoch(fencedEpoch + 1)
     const reclaimAtMs = this.#now()
     const reclaimedState: Extract<SessionLeaseState, { readonly state: 'master_owned' }> = {

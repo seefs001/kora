@@ -2312,35 +2312,40 @@ async function runE2e4a(ctx: ScenarioContext): Promise<Readonly<Record<string, u
       tamperedLocalChannel.port2.close()
     }
 
-    // Bypass local pubkey verification so tampered ticket actually hits live dshd-core over dshd.sock.
-    const tamperedServerChannel = new MessageChannel()
-    let tamperedServerBridge: DirectAttachBridge | undefined
-    let serverTamperError = ''
+    // Verify DirectAttachBridge fails closed when hubEd25519PubHex is omitted,
+    // and send the tampered ticket directly over dshd.sock to verify server-side rejection.
+    const missingKeyChannel = new MessageChannel()
+    let missingKeyRejected = false
     try {
-      const serverReplyPromise = waitForPortMessage(
-        tamperedServerChannel.port1,
-        msg => msg['type'] === 'control' && isPlainRecord(msg['payload']),
-        'server-side tampered ticket rejection',
-      )
-      tamperedServerBridge = await createDirectAttachBridge(tamperedServerChannel.port2, {
+      await createDirectAttachBridge(missingKeyChannel.port2, {
         ticket: tamperedSigTicket,
         socketPath: profilePaths.controlSocketPath,
       })
-      const serverReply = await serverReplyPromise
-      const payload = isPlainRecord(serverReply['payload']) ? serverReply['payload'] : null
-      if (payload?.['ok'] === false && typeof payload['error'] === 'string') {
-        serverTamperError = payload['error']
-      }
+    } catch (error: unknown) {
+      missingKeyRejected = error instanceof Error && error.message.toLowerCase().includes('public')
     } finally {
-      tamperedServerBridge?.close('tamper_probe_done')
-      tamperedServerChannel.port1.close()
-      tamperedServerChannel.port2.close()
+      missingKeyChannel.port1.close()
+      missingKeyChannel.port2.close()
+    }
+
+    let serverTamperError = ''
+    try {
+      const rawTamperReply = await queryLocalDaemonIpc(daemonDir, {
+        id: 'e2e4a_server_tamper_probe',
+        op: 'direct_attach',
+        ticket: tamperedSigTicket,
+      })
+      if (rawTamperReply?.['ok'] === false && typeof rawTamperReply['error'] === 'string') {
+        serverTamperError = rawTamperReply['error']
+      }
+    } catch (error: unknown) {
+      serverTamperError = error instanceof Error ? error.message : String(error)
     }
 
     ctx.assert(
-      localTamperRejected && serverTamperError.includes('invalid_signature'),
+      localTamperRejected && missingKeyRejected && serverTamperError.includes('invalid_signature'),
       'tampered_direct_attach_ticket_rejected_client_and_daemon',
-      { localTamperRejected, serverTamperError },
+      { localTamperRejected, missingKeyRejected, serverTamperError },
     )
 
     // Security check 2b: Wrong-scope tickets MUST be rejected by live dshd-core.
@@ -3171,6 +3176,7 @@ async function attemptStaleDestroyEpochJoin(options: {
           machineId: options.machineId,
           daemonPubHex: daemonEd.publicKeyHex,
           nonce: claimNonce,
+          handshakeHashHex: done.handshakeHashHex,
         })
         const proofSig = signAuthHelloProof(daemonEd.privateKeyPem, {
           handshakeHashHex: done.handshakeHashHex,

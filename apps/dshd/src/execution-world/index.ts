@@ -6,14 +6,21 @@
  * @module @deepseek-ai/dsh-dshd/execution-world
  */
 
-import type {
-  ExecutionPolicyEnvelope,
-  GitLanePriority,
-  MachineId,
-  StepCredentialLease,
-  WireRpcError,
+import {
+  requiredPermissionForRpcMethod,
+  type DaemonPermission,
+  type ExecutionPolicyEnvelope,
+  type ExecutionPolicyPayload,
+  type GitLanePriority,
+  type HubId,
+  type MachineId,
+  type SafeHubOriginOptions,
+  type StepCredentialLease,
+  type WireRpcError,
 } from '@deepseek-ai/dsh-daemon-protocol'
 import {
+  assertPathAccess,
+  buildSanitizedEnv,
   verifyRpcPolicyEnvelope,
   type PolicyGuardContext,
 } from '../policy.ts'
@@ -93,8 +100,20 @@ export interface ExecutionWorldRouterOptions {
   readonly profileDir: string
   /** Hosting daemon machine identifier. */
   readonly machineId: MachineId
+  /** Optional pinned Cloud Hub identifier bound into verified policy envelopes. */
+  readonly hubId?: HubId
+  /** Optional pinned Cloud Hub origin URL used to constrain `acp.spawn` `llmProxyUrl`. */
+  readonly hubUrl?: string
   /** Optional pinned Hub Ed25519 public key (64 hex chars) for policy verification. */
   readonly hubEd25519PubHex?: string
+  /** Optional origin validation overrides passed to the ACP runner. */
+  readonly originOptions?: SafeHubOriginOptions
+  /** Optional explicit allowlist of extra LLM proxy origins for local test harnesses. */
+  readonly allowedLlmProxyOrigins?: readonly string[]
+  /** Optional static daemon permission ceiling enforced on every RPC dispatch. */
+  readonly permissionCeiling?: readonly DaemonPermission[]
+  /** Optional dynamic getter returning the active daemon permission ceiling. */
+  readonly getPermissionCeiling?: () => readonly DaemonPermission[] | undefined
   /** Whether every incoming RPC must carry a valid Hub-signed `ExecutionPolicyEnvelope`. */
   readonly enforcePolicyEnvelope?: boolean
   /** Optional fallback workspace root when running locally without an envelope. */
@@ -185,6 +204,8 @@ function optionalPriority(params: Readonly<Record<string, unknown>>): GitLanePri
 export class ExecutionWorldRouter {
   readonly #policyCtx: PolicyGuardContext
   readonly #profile: DaemonRuntimeProfile
+  readonly #permissionCeiling: readonly DaemonPermission[] | undefined
+  readonly #getPermissionCeiling: (() => readonly DaemonPermission[] | undefined) | undefined
   readonly #gitScheduler = new GitLaneScheduler()
   readonly #jobManager = new DaemonJobManager()
   readonly #spillStore: SpillStore
@@ -195,14 +216,17 @@ export class ExecutionWorldRouter {
 
   /**
    * Create a new {@link ExecutionWorldRouter}.
-   * @param options - Profile, policy verification, and PTY client configuration.
+   * @param options - Profile, policy verification, permission ceiling, and PTY client configuration.
    */
   constructor(options: ExecutionWorldRouterOptions) {
     const paths = resolveProfilePaths(options.profileDir)
     this.#profile = options.profile ?? 'worker'
+    this.#permissionCeiling = options.permissionCeiling
+    this.#getPermissionCeiling = options.getPermissionCeiling
     this.#policyCtx = {
       profileDir: paths.profileDir,
       machineId: options.machineId,
+      ...(options.hubId !== undefined ? { hubId: options.hubId } : {}),
       ...(options.hubEd25519PubHex !== undefined ? { hubEd25519PubHex: options.hubEd25519PubHex } : {}),
       ...(options.enforcePolicyEnvelope !== undefined ? { enforcePolicyEnvelope: options.enforcePolicyEnvelope } : {}),
       ...(options.defaultWorkspaceRoot !== undefined ? { defaultWorkspaceRoot: options.defaultWorkspaceRoot } : {}),
@@ -210,6 +234,9 @@ export class ExecutionWorldRouter {
     this.#spillStore = new SpillStore(paths.spillDir, options.machineId)
     this.#acpRunner = options.acpRunner ?? new AcpRunnerManager({
       profile: this.#profile,
+      ...(options.hubUrl !== undefined ? { pinnedHubUrl: options.hubUrl } : {}),
+      ...(options.originOptions !== undefined ? { originOptions: options.originOptions } : {}),
+      ...(options.allowedLlmProxyOrigins !== undefined ? { allowedLlmProxyOrigins: options.allowedLlmProxyOrigins } : {}),
       ...(options.onWalEntry !== undefined ? { onWalEntry: options.onWalEntry } : {}),
       ...(options.onReverseMcpCall !== undefined ? { onReverseMcpCall: options.onReverseMcpCall } : {}),
     })
@@ -274,6 +301,7 @@ export class ExecutionWorldRouter {
   async dispatchRpc(req: RpcDispatchEnvelope): Promise<RpcDispatchOutcome> {
     this.#inFlightRpcs += 1
     try {
+      this.#assertPermissionCeiling(req.method)
       const verifiedPolicy = verifyRpcPolicyEnvelope(req.policyEnvelope, this.#policyCtx)
       const callCtx: ExecutionCallContext = {
         profileDir: this.#policyCtx.profileDir,
@@ -288,6 +316,46 @@ export class ExecutionWorldRouter {
       return { ok: false, error: toWireRpcError(error) }
     } finally {
       this.#inFlightRpcs = Math.max(0, this.#inFlightRpcs - 1)
+    }
+  }
+
+  /**
+   * Dispatch an Execution World RPC authorized by a Hub-verified local `DirectAttachTicket`
+   * under an explicitly derived scoped {@link ExecutionPolicyPayload}.
+   * Still enforces the daemon's persisted `permissionCeiling` and all path/policy guards.
+   * @param req - Method, params, and ticket-derived scoped policy payload.
+   * @returns Structured {@link RpcDispatchOutcome}.
+   */
+  async dispatchScopedRpc(req: {
+    readonly method: string
+    readonly params: Readonly<Record<string, unknown>>
+    readonly verifiedPolicy: ExecutionPolicyPayload
+  }): Promise<RpcDispatchOutcome> {
+    this.#inFlightRpcs += 1
+    try {
+      this.#assertPermissionCeiling(req.method)
+      const callCtx: ExecutionCallContext = {
+        profileDir: this.#policyCtx.profileDir,
+        policy: req.verifiedPolicy,
+        fallbackRoot: req.verifiedPolicy.workspaceRoot,
+      }
+      const result = await this.#dispatchVerified(req.method, req.params, callCtx)
+      return { ok: true, result }
+    } catch (error: unknown) {
+      return { ok: false, error: toWireRpcError(error) }
+    } finally {
+      this.#inFlightRpcs = Math.max(0, this.#inFlightRpcs - 1)
+    }
+  }
+
+  #assertPermissionCeiling(method: string): void {
+    const ceiling = this.#getPermissionCeiling?.() ?? this.#permissionCeiling
+    const reqPerm = requiredPermissionForRpcMethod(method)
+    if (ceiling !== undefined && reqPerm !== undefined && !ceiling.includes(reqPerm)) {
+      throw new ExecutionWorldError(
+        'POLICY_DENIED',
+        `RPC method "${method}" requires permission "${reqPerm}" which is excluded by the daemon permission ceiling.`,
+      )
     }
   }
 
@@ -565,19 +633,48 @@ export class ExecutionWorldRouter {
       case 'pty.create':
       case 'pty.spawn': {
         const pty = this.#requirePtyClient()
-        const cwd = optionalString(params, 'cwd')
+        const requestedCwd = optionalString(params, 'cwd')
         const shell = optionalString(params, 'shell')
         const args = optionalStringArray(params, 'args')
         const cols = optionalNumber(params, 'cols')
         const rows = optionalNumber(params, 'rows')
-        const env = optionalStringRecord(params, 'env')
+        const requestedEnv = optionalStringRecord(params, 'env')
+
+        let resolvedCwd: string | undefined
+        if (ctx.policy !== undefined) {
+          if (ctx.policy.grantTier === 'read_only') {
+            throw new ExecutionWorldError('POLICY_DENIED', 'pty.create is forbidden under read_only execution grant.')
+          }
+          const targetCwd = requestedCwd ?? ctx.policy.workspaceRoot
+          const cwdAccess = await assertPathAccess(targetCwd, 'write', {
+            policy: ctx.policy,
+            profileDir: ctx.profileDir,
+            fallbackRoot: ctx.fallbackRoot,
+          })
+          resolvedCwd = cwdAccess.realPath
+        } else if (requestedCwd !== undefined) {
+          const cwdAccess = await assertPathAccess(requestedCwd, 'write', {
+            profileDir: ctx.profileDir,
+            fallbackRoot: ctx.fallbackRoot,
+          })
+          resolvedCwd = cwdAccess.realPath
+        }
+
+        const sanitizedEnv = buildSanitizedEnv(process.env, {
+          policy: ctx.policy,
+          extraEnv: requestedEnv,
+          stepLease: ctx.stepLease,
+          stepSecretValue: ctx.stepSecretValue,
+        })
+
         return pty.create({
-          ...(cwd !== undefined ? { cwd } : {}),
+          ...(resolvedCwd !== undefined ? { cwd: resolvedCwd } : {}),
           ...(shell !== undefined ? { shell } : {}),
           ...(args !== undefined ? { args } : {}),
           ...(cols !== undefined ? { cols } : {}),
           ...(rows !== undefined ? { rows } : {}),
-          ...(env !== undefined ? { env } : {}),
+          env: sanitizedEnv,
+          replaceEnv: true,
         })
       }
       case 'pty.ping':
@@ -672,7 +769,10 @@ export class ExecutionWorldRouter {
         return handlePtcBatch(
           params as unknown as PtcBatchParams,
           ctx,
-          (subMethod, subParams, subCtx) => this.#dispatchVerified(subMethod, subParams, subCtx),
+          (subMethod, subParams, subCtx) => {
+            this.#assertPermissionCeiling(subMethod)
+            return this.#dispatchVerified(subMethod, subParams, subCtx)
+          },
         )
 
       // 9. LSP bridge
@@ -772,15 +872,18 @@ export class ExecutionWorldRouter {
             }
           }
         }
-        return this.#acpRunner.prompt({
-          agentInstanceId: requireString(params, 'agentInstanceId'),
-          prompt: promptText,
-          ...(leaseEpoch !== undefined ? { leaseEpoch } : {}),
-          ...(execCommand !== undefined ? { execCommand } : {}),
-          ...(execArgs !== undefined ? { execArgs } : {}),
-          ...(reverseMcpCall !== undefined ? { reverseMcpCall } : {}),
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        })
+        return this.#acpRunner.prompt(
+          {
+            agentInstanceId: requireString(params, 'agentInstanceId'),
+            prompt: promptText,
+            ...(leaseEpoch !== undefined ? { leaseEpoch } : {}),
+            ...(execCommand !== undefined ? { execCommand } : {}),
+            ...(execArgs !== undefined ? { execArgs } : {}),
+            ...(reverseMcpCall !== undefined ? { reverseMcpCall } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          },
+          ctx,
+        )
       }
       case 'acp.cancel':
       case 'acp.interrupt':
@@ -806,12 +909,16 @@ export class ExecutionWorldRouter {
     const timeoutMs = optionalNumber(params, 'timeoutMs')
     const maxOutputBytes = optionalNumber(params, 'maxOutputBytes')
     const rawBackend = params['backend']
-    const backend = rawBackend === 'seatbelt'
-      || rawBackend === 'bwrap_landlock'
-      || rawBackend === 'windows_acl'
-      || rawBackend === 'none'
-      ? rawBackend
-      : undefined
+    if (rawBackend === 'none') {
+      throw new ExecutionWorldError('POLICY_DENIED', 'backend="none" is forbidden for sandbox execution.')
+    }
+    let backend: SubprocessExecParams['backend']
+    if (rawBackend === 'seatbelt' || rawBackend === 'bwrap_landlock' || rawBackend === 'windows_acl') {
+      backend = rawBackend
+    } else if (rawBackend !== undefined) {
+      const rendered = typeof rawBackend === 'string' ? rawBackend : JSON.stringify(rawBackend)
+      throw new ExecutionWorldError('POLICY_DENIED', `Unsupported sandbox backend "${rendered}".`)
+    }
     return {
       command: requireString(params, 'command'),
       ...(args !== undefined ? { args } : {}),

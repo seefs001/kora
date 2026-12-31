@@ -21,6 +21,8 @@ import { modelSelectable, type ModelDirectoryState } from './directory.ts'
 import { ModelDirectoryResolver } from './service.ts'
 import type { ModelSelectInjected } from './slots.ts'
 import { ModelSelect } from './ModelSelect.tsx'
+import { ServiceTierControl, type ServiceTierControlInjected } from './ServiceTierPicker.tsx'
+import { SubagentRecordedModel, type SubagentRecordedModelInjected } from './SubagentRecordedModel.tsx'
 import { en, ja, es, fr, de, ru, pt, zh, type ModelKey } from './locales.ts'
 import { pickerGroups } from './provider-order.ts'
 
@@ -116,7 +118,7 @@ export function apply(ctx: ClientContext): void {
   // through the bound translate; the seat component reads the standard seat.
   const t = ctx.locale.bind(NS)
 
-  ctx.plugin(ModelDirectoryResolver)
+  ctx.use(ModelDirectoryResolver)
 
   // Entry 1: the /model popupSelect over the shared directory.
   ctx.inject(['commandUi', 'modelDirectories'], (scope: ClientContext) => {
@@ -191,5 +193,27 @@ export function apply(ctx: ClientContext): void {
         }
       },
     }, ModelSelect))
+
+    scope.slots.inject('conversation.input.right', () => scope.slots.register({
+      name: 'conversation.input.right',
+      id: 'service-tier',
+      order: 1000,
+      locale: NS,
+      label: () => t('serviceTier.fast'),
+      inject: (sessionId): ServiceTierControlInjected => ({
+        directory: models.directoryFor(sessionId).store,
+      }),
+    }, ServiceTierControl))
+
+    scope.slots.inject('conversation.input.right', () => scope.slots.register({
+      name: 'conversation.input.right',
+      id: 'subagent-model',
+      order: 2000,
+      locale: NS,
+      label: () => t('subagent.label'),
+      inject: (sessionId): SubagentRecordedModelInjected => ({
+        directory: models.directoryFor(sessionId).store,
+      }),
+    }, SubagentRecordedModel))
   })
 }

@@ -58,6 +58,8 @@ export interface EvictionCandidate {
   readonly bufferedBytes: number
   /** Unix ms timestamp of the last forwarded frame or connection event on this route. */
   readonly lastActivityAtMs: number
+  /** Whether both peers (`hub` and `daemon`) are currently connected (defaults to `true` when omitted). */
+  readonly paired?: boolean
 }
 
 /** Configuration options for {@link RelayMemoryGuard}. */
@@ -92,9 +94,10 @@ function readPositiveIntFile(filePath: string): number | null {
 
 /**
  * Deterministically select the highest-priority route to evict under memory pressure:
- * 1. Highest `bufferedBytes` first (reclaims the largest queued backpressure buffers first).
- * 2. Tie-broken by oldest `lastActivityAtMs` (evicts oldest idle routes first).
- * 3. Deterministic lexical tie-break on `routeId`.
+ * 1. Unpaired routes (`paired === false`, only one peer connected) are evicted BEFORE active paired routes.
+ * 2. Within each tier, highest `bufferedBytes` first (reclaims the largest queued backpressure buffers first).
+ * 3. Tie-broken by oldest `lastActivityAtMs` (evicts oldest idle routes first).
+ * 4. Deterministic lexical tie-break on `routeId`.
  *
  * @param candidates - Active route summaries.
  * @returns Selected victim candidate, or `null` when no routes exist.
@@ -107,6 +110,14 @@ export function selectEvictionCandidate(
   for (const candidate of candidates) {
     if (victim === null) {
       victim = candidate
+      continue
+    }
+    const candidateUnpaired = candidate.paired === false
+    const victimUnpaired = victim.paired === false
+    if (candidateUnpaired !== victimUnpaired) {
+      if (candidateUnpaired) {
+        victim = candidate
+      }
       continue
     }
     if (candidate.bufferedBytes > victim.bufferedBytes) {

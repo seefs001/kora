@@ -2,6 +2,7 @@
 import type { ScopeKey } from '@deepseek-ai/dsh-scope'
 import type { ToolDefinition } from './contracts.ts'
 import type { ToolRegistry } from './registry.ts'
+import type { ToolStep } from './step.ts'
 import { ToolEntries } from './entries.ts'
 
 /**
@@ -25,8 +26,8 @@ export class NativeToolRegistry implements ToolRegistry {
     return this.entries.include(registry)
   }
 
-  get(name: string, scope?: ScopeKey): ToolDefinition | undefined {
-    return this.entries.get(name, scope)
+  get(name: string, scope?: ScopeKey, toolStep?: ToolStep): ToolDefinition | undefined {
+    return this.entries.get(name, scope, toolStep)
   }
 
   getAll(scope?: ScopeKey): readonly ToolDefinition[] {

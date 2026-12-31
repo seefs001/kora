@@ -147,8 +147,8 @@ export interface DirectAttachBridgeOptions {
   readonly ticket: DirectAttachTicket
   /** Target local `dshd` Unix `0600` socket path (defaults to `~/.dsh/daemon/dshd.sock`). */
   readonly socketPath?: string
-  /** Optional pinned Hub Ed25519 public key (64 hex chars) for local signature verification. */
-  readonly hubEd25519PubHex?: string
+  /** Required pinned Hub Ed25519 public key (64 hex chars) for fail-closed signature verification. */
+  readonly hubEd25519PubHex: string
   /** Optional minimum non-revoked `authEpoch` enforced locally. */
   readonly minAuthEpoch?: number
   /** Optional clock override in Unix milliseconds (defaults to `Date.now`). */
@@ -243,7 +243,7 @@ function verifyEd25519Hex(publicKeyHex: string, payload: string, sigB64Url: stri
 
 /**
  * Validate a {@link DirectAttachTicket} locally for expiry, `local_ipc` permission,
- * optional `authEpoch` floor, and optional Hub Ed25519 signature verification.
+ * optional `authEpoch` floor, and mandatory Hub Ed25519 signature verification (fails closed if pubkey is omitted).
  * @param ticket - Candidate Hub-signed direct-attach ticket.
  * @param options - Verification constraints (`hubEd25519PubHex`, `minAuthEpoch`, `nowMs`).
  * @returns Discriminated {@link LocalTicketCheckResult}.
@@ -297,11 +297,17 @@ export function verifyDirectAttachTicketLocal(
     }
   }
 
-  if (options.hubEd25519PubHex !== undefined) {
-    const signingMessage = `${DIRECT_ATTACH_TICKET_SIGN_DOMAIN}${canonicalJson(ticket.payload)}`
-    if (!verifyEd25519Hex(options.hubEd25519PubHex, signingMessage, ticket.signatureB64Url)) {
-      return { ok: false, reason: 'invalid_signature', message: 'DirectAttachTicket Ed25519 signature verification failed.' }
+  if (options.hubEd25519PubHex === undefined || options.hubEd25519PubHex.trim().length === 0) {
+    return {
+      ok: false,
+      reason: 'missing_hub_public_key',
+      message: 'Pinned Hub Ed25519 public key is required to verify DirectAttachTicket.',
     }
+  }
+
+  const signingMessage = `${DIRECT_ATTACH_TICKET_SIGN_DOMAIN}${canonicalJson(ticket.payload)}`
+  if (!verifyEd25519Hex(options.hubEd25519PubHex.trim(), signingMessage, ticket.signatureB64Url)) {
+    return { ok: false, reason: 'invalid_signature', message: 'DirectAttachTicket Ed25519 signature verification failed.' }
   }
 
   return { ok: true, payload: ticket.payload }
@@ -610,8 +616,17 @@ export class DirectAttachBridge {
    */
   async start(): Promise<void> {
     const nowFn = this.#options.now ?? Date.now
+    const pinnedPubHex = typeof this.#options.hubEd25519PubHex === 'string'
+      ? this.#options.hubEd25519PubHex.trim()
+      : ''
+    if (pinnedPubHex.length === 0) {
+      const message = 'Pinned Hub Ed25519 public key is required to open a DirectAttachBridge.'
+      this.#port.postMessage({ type: 'error', code: 'missing_hub_public_key', message })
+      this.close('ticket_rejected:missing_hub_public_key')
+      throw new Error(message)
+    }
     const ticketCheck = verifyDirectAttachTicketLocal(this.#options.ticket, {
-      ...(this.#options.hubEd25519PubHex === undefined ? {} : { hubEd25519PubHex: this.#options.hubEd25519PubHex }),
+      hubEd25519PubHex: pinnedPubHex,
       ...(this.#options.minAuthEpoch === undefined ? {} : { minAuthEpoch: this.#options.minAuthEpoch }),
       nowMs: nowFn(),
       requireLocalIpc: true,
@@ -937,11 +952,21 @@ export function attachUtilityProcessParentPort(parentPort: ElectronParentPortLik
         existing.close('replaced')
         bridges.delete(sessionId)
       }
+      const pinnedPubHex = typeof cmd.hubEd25519PubHex === 'string' ? cmd.hubEd25519PubHex.trim() : ''
+      if (pinnedPubHex.length === 0) {
+        port.close()
+        parentPort.postMessage({
+          type: 'attach_error',
+          sessionId,
+          message: 'Missing required pinned Hub Ed25519 public key for direct-attach.',
+        })
+        return
+      }
       const effectiveMinEpoch = Math.max(minAuthEpoch, cmd.minAuthEpoch ?? 0)
       const bridge = new DirectAttachBridge(port, {
         ticket: cmd.ticket,
         ...(cmd.socketPath === undefined ? {} : { socketPath: cmd.socketPath }),
-        ...(cmd.hubEd25519PubHex === undefined ? {} : { hubEd25519PubHex: cmd.hubEd25519PubHex }),
+        hubEd25519PubHex: pinnedPubHex,
         minAuthEpoch: effectiveMinEpoch,
         onClosed: (reason) => {
           if (bridges.get(sessionId) === bridge) bridges.delete(sessionId)

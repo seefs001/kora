@@ -58,7 +58,10 @@ export interface ReverseMcpProxyOptions {
   readonly leaseEpoch: number
   /** Authenticated Hub bridge handler forwarding calls over the Noise_NK carrier. */
   readonly onHubCall: ReverseMcpHubHandler
-  /** Optional allowlist of MCP tool names permitted for `tools/call`. Empty/omitted permits all Hub-authorized tools. */
+  /**
+   * Optional allowlist of MCP tool names permitted for `tools/call`.
+   * Omit to permit all Hub-authorized tools; pass `[]` to deny all tools.
+   */
   readonly allowedTools?: readonly string[]
   /** Optional explicit hex bearer token (defaults to 32 random CSPRNG bytes as 64 hex chars). */
   readonly bearerToken?: string
@@ -173,7 +176,7 @@ export class ReverseMcpProxy {
     this.#sessionId = options.sessionId
     this.#leaseEpoch = options.leaseEpoch
     this.#onHubCall = options.onHubCall
-    this.#allowedTools = options.allowedTools !== undefined && options.allowedTools.length > 0
+    this.#allowedTools = options.allowedTools !== undefined
       ? new Set(options.allowedTools)
       : null
     this.#maxDepth = Math.min(options.maxDepth ?? REVERSE_MCP_MAX_DEPTH, REVERSE_MCP_MAX_DEPTH)

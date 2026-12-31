@@ -44,11 +44,31 @@ export const DEFAULT_HIGH_WATER_MARK_BYTES = 256 * 1024
 /** Default low-water mark resuming paused source reads (`64 KiB`). */
 export const DEFAULT_LOW_WATER_MARK_BYTES = 64 * 1024
 
+/** Default hard cap on per-direction pending queue bytes for unpaired or backed-up routes (`256 KiB`). */
+export const DEFAULT_MAX_PENDING_BYTES = DEFAULT_HIGH_WATER_MARK_BYTES
+
+/** Default bounded batch size of routes evicted per memory-guard sweep tick (`4`). */
+export const DEFAULT_MAX_EVICTIONS_PER_SWEEP = 4
+
+/** Default hard cap on concurrent active routes tracked by the relay (`1_024`). */
+export const DEFAULT_MAX_ROUTES = 1_024
+
+/** Default hard cap on concurrent WebSocket connections per client IP (`64`). */
+export const DEFAULT_MAX_CONNECTIONS_PER_IP = 64
+
+/** Default per-IP WebSocket upgrade rate limit per 60-second window (`120`). */
+export const DEFAULT_MAX_UPGRADES_PER_MINUTE_PER_IP = 120
+
+/** Default idle timeout in milliseconds before reaping unpaired single-peer routes (`60_000`). */
+export const DEFAULT_UNPAIRED_IDLE_TIMEOUT_MS = 60_000
+
 /** Default WebSocket close code sent when evicting a route under OOM memory pressure (`1013` Try Again Later). */
 export const DEFAULT_OOM_EVICTION_CLOSE_CODE = 1013 as const
 
 /** Alternative custom WebSocket close code for rate/memory-pressure eviction (`4029`). */
 export const OVERLOAD_EVICTION_CLOSE_CODE = 4029 as const
+
+const UPGRADE_RATE_WINDOW_MS = 60_000
 
 /** Configuration options for {@link DshRelayServer} and {@link startRelayServer}. */
 export interface RelayServerOptions {
@@ -62,13 +82,23 @@ export interface RelayServerOptions {
   readonly highWaterMarkBytes?: number
   /** Destination buffer floor in bytes that resumes paused source socket reads (default `64 KiB`). */
   readonly lowWaterMarkBytes?: number
+  /** Hard ceiling in bytes for queued pending frames while a peer is unpaired or backed up (default `max(256 KiB, highWaterMarkBytes)`). */
+  readonly maxPendingBytes?: number
+  /** Maximum number of concurrent active routes allowed on the relay (default `1_024`). */
+  readonly maxRoutes?: number
+  /** Maximum number of concurrent WebSocket peer connections allowed per client IP (default `64`). */
+  readonly maxConnectionsPerIp?: number
+  /** Maximum WebSocket upgrade attempts allowed per client IP per minute (`0` disables; default `120`). */
+  readonly maxUpgradesPerMinutePerIp?: number
+  /** Idle timeout in milliseconds before unpaired single-peer routes are reaped (`0` disables; default `60_000`). */
+  readonly unpairedIdleTimeoutMs?: number
   /** Periodic backpressure resume poll interval in milliseconds while paused (default `25`). */
   readonly backpressurePollIntervalMs?: number
   /** Periodic memory guard sampling interval in milliseconds (`0` disables background timer; default `1_000`). */
   readonly memoryCheckIntervalMs?: number
   /** Close code sent to evicted routes under OOM pressure (`1013` or `4029`; default `1013`). */
   readonly evictionCloseCode?: 1013 | 4029
-  /** Maximum routes evicted per memory-guard sweep pass (default `32`). */
+  /** Maximum routes evicted per memory-guard sweep pass (default `4`). */
   readonly maxEvictionsPerSweep?: number
   /** Memory limit override in bytes for cgroup/RSS OOM guard. */
   readonly memoryLimitBytes?: number
@@ -117,6 +147,7 @@ interface RelayPeer {
   readonly epoch: number
   readonly ws: WebSocket
   readonly socket: Duplex
+  readonly releaseIpSlot: () => void
   readPaused: boolean
   resumeTimer: ReturnType<typeof setInterval> | null
   drainHandler: (() => void) | null
@@ -128,13 +159,27 @@ interface RelayRouteSlot {
   readonly routeId: RouteId
   hub: RelayPeer | null
   daemon: RelayPeer | null
-  /** Bounded pending frames sent by `hub` while waiting for `daemon` to attach. */
+  /** Highest observed hub epoch while this route slot remains active (cleared when both peers disconnect). */
+  highestHubEpoch: number
+  /** Highest observed daemon epoch while this route slot remains active (cleared when both peers disconnect). */
+  highestDaemonEpoch: number
+  /** Bounded pending frames sent by `hub` while waiting for `daemon` to attach or drain. */
   pendingForDaemon: PendingFrame[]
   pendingForDaemonBytes: number
-  /** Bounded pending frames sent by `daemon` while waiting for `hub` to attach. */
+  /** Bounded pending frames sent by `daemon` while waiting for `hub` to attach or drain. */
   pendingForHub: PendingFrame[]
   pendingForHubBytes: number
   lastActivityAtMs: number
+}
+
+function normalizeClientIp(req: IncomingMessage): string {
+  const raw = req.socket.remoteAddress ?? 'unknown'
+  if (raw.startsWith('::ffff:')) return raw.slice('::ffff:'.length)
+  return raw
+}
+
+function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
+  return remoteAddress === '127.0.0.1' || remoteAddress === '::1' || remoteAddress === '::ffff:127.0.0.1'
 }
 
 function rawDataToBuffer(data: RawData): Buffer {
@@ -180,6 +225,11 @@ export class DshRelayServer {
   readonly #maxMessageBytes: number
   readonly #highWaterMarkBytes: number
   readonly #lowWaterMarkBytes: number
+  readonly #maxPendingBytes: number
+  readonly #maxRoutes: number
+  readonly #maxConnectionsPerIp: number
+  readonly #maxUpgradesPerMinutePerIp: number
+  readonly #unpairedIdleTimeoutMs: number
   readonly #backpressurePollIntervalMs: number
   readonly #memoryCheckIntervalMs: number
   readonly #evictionCloseCode: 1013 | 4029
@@ -191,6 +241,8 @@ export class DshRelayServer {
   readonly #httpServer: Server
   readonly #wss: WebSocketServer
   readonly #routes = new Map<RouteId, RelayRouteSlot>()
+  readonly #connectionsByIp = new Map<string, number>()
+  readonly #upgradeTimestampsByIp = new Map<string, number[]>()
 
   #listening = false
   #closing = false
@@ -200,10 +252,11 @@ export class DshRelayServer {
   #evictions = 0
   #backpressurePauses = 0
   #memoryTimer: ReturnType<typeof setInterval> | null = null
+  #idleReapTimer: ReturnType<typeof setInterval> | null = null
 
   /**
    * Construct a {@link DshRelayServer} (call {@link start} to bind the listener).
-   * @param options - Bind address, backpressure watermarks, and OOM hysteresis tuning.
+   * @param options - Bind address, backpressure watermarks, resource limits, and OOM hysteresis tuning.
    */
   constructor(options: RelayServerOptions = {}) {
     this.#host = options.host ?? '127.0.0.1'
@@ -214,10 +267,21 @@ export class DshRelayServer {
       Math.max(256, options.lowWaterMarkBytes ?? DEFAULT_LOW_WATER_MARK_BYTES),
       this.#highWaterMarkBytes,
     )
+    this.#maxPendingBytes = options.maxPendingBytes !== undefined
+      ? Math.max(1_024, options.maxPendingBytes)
+      : Math.max(DEFAULT_MAX_PENDING_BYTES, this.#highWaterMarkBytes)
+    this.#maxRoutes = Math.max(1, options.maxRoutes ?? DEFAULT_MAX_ROUTES)
+    this.#maxConnectionsPerIp = Math.max(1, options.maxConnectionsPerIp ?? DEFAULT_MAX_CONNECTIONS_PER_IP)
+    this.#maxUpgradesPerMinutePerIp = options.maxUpgradesPerMinutePerIp !== undefined
+      ? Math.max(0, options.maxUpgradesPerMinutePerIp)
+      : DEFAULT_MAX_UPGRADES_PER_MINUTE_PER_IP
+    this.#unpairedIdleTimeoutMs = options.unpairedIdleTimeoutMs !== undefined
+      ? Math.max(0, options.unpairedIdleTimeoutMs)
+      : DEFAULT_UNPAIRED_IDLE_TIMEOUT_MS
     this.#backpressurePollIntervalMs = Math.max(5, options.backpressurePollIntervalMs ?? 25)
     this.#memoryCheckIntervalMs = options.memoryCheckIntervalMs ?? 1_000
     this.#evictionCloseCode = options.evictionCloseCode ?? DEFAULT_OOM_EVICTION_CLOSE_CODE
-    this.#maxEvictionsPerSweep = Math.max(1, options.maxEvictionsPerSweep ?? 32)
+    this.#maxEvictionsPerSweep = Math.max(1, options.maxEvictionsPerSweep ?? DEFAULT_MAX_EVICTIONS_PER_SWEEP)
     this.#authOptions = options.auth ?? {}
     this.#now = options.now ?? Date.now
     this.#boundHost = this.#host
@@ -299,6 +363,14 @@ export class DshRelayServer {
       }, this.#memoryCheckIntervalMs)
       this.#memoryTimer.unref()
     }
+
+    if (this.#unpairedIdleTimeoutMs > 0) {
+      const reapIntervalMs = Math.max(100, Math.min(5_000, Math.floor(this.#unpairedIdleTimeoutMs / 2)))
+      this.#idleReapTimer = setInterval(() => {
+        this.reapIdleUnpairedRoutes()
+      }, reapIntervalMs)
+      this.#idleReapTimer.unref()
+    }
   }
 
   /**
@@ -313,11 +385,17 @@ export class DshRelayServer {
       clearInterval(this.#memoryTimer)
       this.#memoryTimer = null
     }
+    if (this.#idleReapTimer !== null) {
+      clearInterval(this.#idleReapTimer)
+      this.#idleReapTimer = null
+    }
 
     for (const route of [...this.#routes.values()]) {
       this.#teardownRoute(route, 1001, 'Relay shutting down')
     }
     this.#routes.clear()
+    this.#connectionsByIp.clear()
+    this.#upgradeTimestampsByIp.clear()
 
     await new Promise<void>((resolveWss) => {
       this.#wss.close(() => { resolveWss() })
@@ -332,44 +410,48 @@ export class DshRelayServer {
   }
 
   /**
-   * Inspect live relay metrics (matching the JSON payload served by `GET /healthz`).
+   * Inspect live relay metrics (programmatically samples fresh memory telemetry).
    * @returns Fresh {@link RelayHealthMetrics} snapshot.
    */
   getMetrics(): RelayHealthMetrics {
-    let activeConnections = 0
-    let bufferedBytes = 0
-    let pausedPeers = 0
-
-    for (const route of this.#routes.values()) {
-      bufferedBytes += route.pendingForDaemonBytes + route.pendingForHubBytes
-      if (route.hub !== null) {
-        activeConnections += 1
-        bufferedBytes += peerBufferedBytes(route.hub)
-        if (route.hub.readPaused) pausedPeers += 1
-      }
-      if (route.daemon !== null) {
-        activeConnections += 1
-        bufferedBytes += peerBufferedBytes(route.daemon)
-        if (route.daemon.readPaused) pausedPeers += 1
-      }
-    }
-
-    return {
-      ok: this.#listening && !this.#closing,
-      activeRoutes: this.#routes.size,
-      activeConnections,
-      bytesForwarded: this.#bytesForwarded,
-      bufferedBytes,
-      evictions: this.#evictions,
-      backpressurePauses: this.#backpressurePauses,
-      pausedPeers,
-      memoryPressure: this.#memoryGuard.sample(),
-    }
+    return this.#buildHealthMetrics(false)
   }
 
   /**
-   * Sample cgroup v2 / RSS memory pressure and deterministically evict routes while the
-   * hysteresis latch is active (`ratio >= evictHighRatio` until `ratio <= recoverLowRatio`).
+   * Reap unpaired routes that have remained idle for at least `unpairedIdleTimeoutMs`
+   * and prune expired per-IP upgrade rate-limit windows.
+   * @returns Route identifiers reaped during this sweep.
+   */
+  reapIdleUnpairedRoutes(): readonly RouteId[] {
+    const nowMs = this.#now()
+    const cutoffMs = nowMs - UPGRADE_RATE_WINDOW_MS
+    for (const [ip, timestamps] of this.#upgradeTimestampsByIp) {
+      const remaining = timestamps.filter(ts => ts > cutoffMs)
+      if (remaining.length === 0) {
+        this.#upgradeTimestampsByIp.delete(ip)
+      } else {
+        this.#upgradeTimestampsByIp.set(ip, remaining)
+      }
+    }
+
+    if (this.#unpairedIdleTimeoutMs <= 0) return []
+    const reaped: RouteId[] = []
+    for (const route of [...this.#routes.values()]) {
+      const isPaired = route.hub !== null && route.daemon !== null
+      if (isPaired) continue
+      if (nowMs - route.lastActivityAtMs >= this.#unpairedIdleTimeoutMs) {
+        this.#teardownRoute(route, 1000, 'Unpaired route idle timeout')
+        this.#routes.delete(route.routeId)
+        reaped.push(route.routeId)
+      }
+    }
+    return reaped
+  }
+
+  /**
+   * Sample cgroup v2 / RSS memory pressure and deterministically evict a bounded batch of routes
+   * while the hysteresis latch is active (`ratio >= evictHighRatio` until `ratio <= recoverLowRatio`),
+   * prioritizing unpaired routes before active paired routes.
    * @returns Evicted route IDs and the post-sweep {@link MemoryPressureSnapshot}.
    */
   evaluateMemoryPressure(): {
@@ -378,8 +460,13 @@ export class DshRelayServer {
   } {
     const evictedRouteIds: RouteId[] = []
     let snapshot = this.#memoryGuard.sample()
+    const targetFreeBytes = Math.max(
+      0,
+      snapshot.usedBytes - Math.floor(snapshot.limitBytes * snapshot.recoverLowRatio),
+    )
 
     let sweeps = 0
+    let freedBytes = 0
     while (snapshot.evicting && this.#routes.size > 0 && sweeps < this.#maxEvictionsPerSweep) {
       const candidates: EvictionCandidate[] = []
       for (const route of this.#routes.values()) {
@@ -391,6 +478,7 @@ export class DshRelayServer {
             + peerBufferedBytes(route.hub)
             + peerBufferedBytes(route.daemon),
           lastActivityAtMs: route.lastActivityAtMs,
+          paired: route.hub !== null && route.daemon !== null,
         })
       }
       const victim = selectEvictionCandidate(candidates)
@@ -402,9 +490,13 @@ export class DshRelayServer {
       this.#routes.delete(slot.routeId)
       this.#evictions += 1
       evictedRouteIds.push(slot.routeId)
+      freedBytes += victim.bufferedBytes
       sweeps += 1
 
       snapshot = this.#memoryGuard.sample()
+      if (targetFreeBytes > 0 && freedBytes >= targetFreeBytes) {
+        break
+      }
     }
 
     return { evictedRouteIds, snapshot }
@@ -425,6 +517,56 @@ export class DshRelayServer {
     }
   }
 
+  #buildHealthMetrics(useCachedMemory: boolean): RelayHealthMetrics {
+    let activeConnections = 0
+    let bufferedBytes = 0
+    let pausedPeers = 0
+
+    for (const route of this.#routes.values()) {
+      bufferedBytes += route.pendingForDaemonBytes + route.pendingForHubBytes
+      if (route.hub !== null) {
+        activeConnections += 1
+        bufferedBytes += peerBufferedBytes(route.hub)
+        if (route.hub.readPaused) pausedPeers += 1
+      }
+      if (route.daemon !== null) {
+        activeConnections += 1
+        bufferedBytes += peerBufferedBytes(route.daemon)
+        if (route.daemon.readPaused) pausedPeers += 1
+      }
+    }
+
+    const memoryPressure = useCachedMemory
+      ? this.#memoryGuard.lastSnapshot
+      : this.#memoryGuard.sample()
+
+    return {
+      ok: this.#listening && !this.#closing,
+      activeRoutes: this.#routes.size,
+      activeConnections,
+      bytesForwarded: this.#bytesForwarded,
+      bufferedBytes,
+      evictions: this.#evictions,
+      backpressurePauses: this.#backpressurePauses,
+      pausedPeers,
+      memoryPressure,
+    }
+  }
+
+  #consumeUpgradeRateQuota(clientIp: string, nowMs: number): boolean {
+    if (this.#maxUpgradesPerMinutePerIp <= 0) return true
+    const cutoffMs = nowMs - UPGRADE_RATE_WINDOW_MS
+    const prev = this.#upgradeTimestampsByIp.get(clientIp)
+    const active = prev !== undefined ? prev.filter(ts => ts > cutoffMs) : []
+    if (active.length >= this.#maxUpgradesPerMinutePerIp) {
+      this.#upgradeTimestampsByIp.set(clientIp, active)
+      return false
+    }
+    active.push(nowMs)
+    this.#upgradeTimestampsByIp.set(clientIp, active)
+    return true
+  }
+
   #handleHttpRequest(req: IncomingMessage, res: ServerResponse): void {
     const rawUrl = req.url ?? '/'
     let pathname = '/'
@@ -437,12 +579,16 @@ export class DshRelayServer {
     }
 
     if (req.method === 'GET' && pathname === '/healthz') {
-      const metrics = this.getMetrics()
-      res.writeHead(metrics.ok ? 200 : 503, {
+      const healthy = this.#listening && !this.#closing
+      res.writeHead(healthy ? 200 : 503, {
         'content-type': 'application/json; charset=utf-8',
         'cache-control': 'no-store',
       })
-      res.end(JSON.stringify(metrics))
+      if (isLoopbackRemoteAddress(req.socket.remoteAddress)) {
+        res.end(JSON.stringify(this.#buildHealthMetrics(true)))
+      } else {
+        res.end(JSON.stringify({ ok: healthy }))
+      }
       return
     }
 
@@ -453,6 +599,19 @@ export class DshRelayServer {
   #handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     if (this.#closing) {
       writeHttpRejection(socket, 503, 'Service Unavailable')
+      return
+    }
+
+    const clientIp = normalizeClientIp(req)
+    const nowMs = this.#now()
+    if (!this.#consumeUpgradeRateQuota(clientIp, nowMs)) {
+      writeHttpRejection(socket, 429, 'Too Many Requests', { 'Retry-After': '60' })
+      return
+    }
+
+    const currentIpConnections = this.#connectionsByIp.get(clientIp) ?? 0
+    if (currentIpConnections >= this.#maxConnectionsPerIp) {
+      writeHttpRejection(socket, 429, 'Too Many Connections')
       return
     }
 
@@ -469,18 +628,39 @@ export class DshRelayServer {
       return
     }
 
-    // Check epoch replacement guard BEFORE completing WebSocket upgrade so stale epochs cannot evict active peers.
     const existingRoute = this.#routes.get(auth.routeId)
-    const existingPeer = existingRoute !== undefined
-      ? (auth.role === 'hub' ? existingRoute.hub : existingRoute.daemon)
-      : null
-    if (existingPeer !== null && auth.epoch <= existingPeer.epoch) {
-      writeHttpRejection(socket, 409, 'STALE_EPOCH')
+    if (existingRoute === undefined && this.#routes.size >= this.#maxRoutes) {
+      writeHttpRejection(socket, 503, 'Max Routes Reached')
       return
     }
 
+    // Check epoch replacement guard BEFORE completing WebSocket upgrade so stale epochs cannot evict active peers.
+    if (existingRoute !== undefined) {
+      const highestRoleEpoch = auth.role === 'hub'
+        ? existingRoute.highestHubEpoch
+        : existingRoute.highestDaemonEpoch
+      if (auth.epoch <= highestRoleEpoch) {
+        writeHttpRejection(socket, 409, 'STALE_EPOCH')
+        return
+      }
+    }
+
+    let ipSlotReleased = false
+    const releaseIpSlot = (): void => {
+      if (ipSlotReleased) return
+      ipSlotReleased = true
+      const next = (this.#connectionsByIp.get(clientIp) ?? 1) - 1
+      if (next <= 0) {
+        this.#connectionsByIp.delete(clientIp)
+      } else {
+        this.#connectionsByIp.set(clientIp, next)
+      }
+    }
+    this.#connectionsByIp.set(clientIp, currentIpConnections + 1)
+    socket.once('close', releaseIpSlot)
+
     this.#wss.handleUpgrade(req, socket, head, (ws) => {
-      this.#attachPeer(auth.routeId, auth.role, auth.epoch, ws, socket)
+      this.#attachPeer(auth.routeId, auth.role, auth.epoch, ws, socket, releaseIpSlot)
     })
   }
 
@@ -490,14 +670,22 @@ export class DshRelayServer {
     epoch: number,
     ws: WebSocket,
     socket: Duplex,
+    releaseIpSlot: () => void,
   ): void {
     const nowMs = this.#now()
     let route = this.#routes.get(routeId)
     if (route === undefined) {
+      if (this.#routes.size >= this.#maxRoutes) {
+        releaseIpSlot()
+        ws.close(1013, 'Max routes reached')
+        return
+      }
       route = {
         routeId,
         hub: null,
         daemon: null,
+        highestHubEpoch: 0,
+        highestDaemonEpoch: 0,
         pendingForDaemon: [],
         pendingForDaemonBytes: 0,
         pendingForHub: [],
@@ -507,14 +695,18 @@ export class DshRelayServer {
       this.#routes.set(routeId, route)
     }
 
+    const highestRoleEpoch = role === 'hub' ? route.highestHubEpoch : route.highestDaemonEpoch
+    if (epoch <= highestRoleEpoch) {
+      releaseIpSlot()
+      ws.close(DAEMON_WS_CLOSE_CODES.REPLACED, 'Stale epoch')
+      return
+    }
+
     // Evict stale peer occupying the same (routeId, role) slot with strictly lower epoch.
     const prevPeer = role === 'hub' ? route.hub : route.daemon
     if (prevPeer !== null) {
-      if (epoch <= prevPeer.epoch) {
-        ws.close(DAEMON_WS_CLOSE_CODES.REPLACED, 'Stale epoch')
-        return
-      }
       this.#detachPeerCleanup(prevPeer)
+      prevPeer.releaseIpSlot()
       if (prevPeer.ws.readyState === WebSocket.OPEN || prevPeer.ws.readyState === WebSocket.CONNECTING) {
         prevPeer.ws.close(DAEMON_WS_CLOSE_CODES.REPLACED, 'Replaced by newer epoch')
       }
@@ -526,6 +718,7 @@ export class DshRelayServer {
       epoch,
       ws,
       socket,
+      releaseIpSlot,
       readPaused: false,
       resumeTimer: null,
       drainHandler: null,
@@ -535,8 +728,10 @@ export class DshRelayServer {
 
     if (role === 'hub') {
       route.hub = peer
+      route.highestHubEpoch = epoch
     } else {
       route.daemon = peer
+      route.highestDaemonEpoch = epoch
     }
     route.lastActivityAtMs = nowMs
 
@@ -565,6 +760,7 @@ export class DshRelayServer {
   ): void {
     const payload = rawDataToBuffer(data)
     if (payload.byteLength > this.#maxMessageBytes) {
+      this.#detachPeerCleanup(source)
       source.ws.close(1009, 'Message Too Big')
       return
     }
@@ -574,7 +770,13 @@ export class DshRelayServer {
     route.lastActivityAtMs = nowMs
 
     const dest = source.role === 'hub' ? route.daemon : route.hub
-    if (dest !== null && dest.ws.readyState === WebSocket.OPEN) {
+    const destOpen = dest !== null && dest.ws.readyState === WebSocket.OPEN
+    const pendingQueue = source.role === 'hub' ? route.pendingForDaemon : route.pendingForHub
+    const pendingBytes = source.role === 'hub' ? route.pendingForDaemonBytes : route.pendingForHubBytes
+
+    // Paired pass-through frames up to maxMessageBytes when peer is connected,
+    // no FIFO backlog exists, and destination socket is below high-water mark.
+    if (destOpen && pendingQueue.length === 0 && peerBufferedBytes(dest) < this.#highWaterMarkBytes) {
       dest.ws.send(payload, { binary: isBinary })
       this.#bytesForwarded += payload.byteLength
       dest.lastActivityAtMs = nowMs
@@ -582,40 +784,57 @@ export class DshRelayServer {
       return
     }
 
-    // Opposite peer not connected yet: keep a strictly bounded pending queue capped at highWaterMarkBytes.
-    if (source.role === 'hub') {
-      route.pendingForDaemon.push({ payload, isBinary })
-      route.pendingForDaemonBytes += payload.byteLength
-      this.#syncBackpressureState(source, null, route.pendingForDaemonBytes)
-    } else {
-      route.pendingForHub.push({ payload, isBinary })
-      route.pendingForHubBytes += payload.byteLength
-      this.#syncBackpressureState(source, null, route.pendingForHubBytes)
+    // Target peer is unpaired or backed up above high-water: enforce hard cap BEFORE pushing.
+    if (pendingBytes + payload.byteLength > this.#maxPendingBytes) {
+      if (source.role === 'hub') {
+        route.pendingForDaemon = []
+        route.pendingForDaemonBytes = 0
+      } else {
+        route.pendingForHub = []
+        route.pendingForHubBytes = 0
+      }
+      this.#detachPeerCleanup(source)
+      source.ws.close(1009, 'Pending buffer limit exceeded')
+      return
     }
+
+    pendingQueue.push({ payload, isBinary })
+    const nextPendingBytes = pendingBytes + payload.byteLength
+    if (source.role === 'hub') {
+      route.pendingForDaemonBytes = nextPendingBytes
+    } else {
+      route.pendingForHubBytes = nextPendingBytes
+    }
+    this.#syncBackpressureState(source, destOpen ? dest : null, nextPendingBytes)
   }
 
-  #flushPendingFor(route: RelayRouteSlot, newlyAttached: RelayPeer): void {
-    const queue = newlyAttached.role === 'daemon' ? route.pendingForDaemon : route.pendingForHub
-    const sender = newlyAttached.role === 'daemon' ? route.hub : route.daemon
+  #flushPendingFor(route: RelayRouteSlot, target: RelayPeer): void {
+    const queue = target.role === 'daemon' ? route.pendingForDaemon : route.pendingForHub
+    const sender = target.role === 'daemon' ? route.hub : route.daemon
     if (queue.length === 0) return
 
-    while (queue.length > 0 && newlyAttached.ws.readyState === WebSocket.OPEN) {
+    while (
+      queue.length > 0
+      && target.ws.readyState === WebSocket.OPEN
+      && peerBufferedBytes(target) < this.#highWaterMarkBytes
+    ) {
       const frame = queue.shift()
       if (frame === undefined) break
-      if (newlyAttached.role === 'daemon') {
+      if (target.role === 'daemon') {
         route.pendingForDaemonBytes = Math.max(0, route.pendingForDaemonBytes - frame.payload.byteLength)
       } else {
         route.pendingForHubBytes = Math.max(0, route.pendingForHubBytes - frame.payload.byteLength)
       }
-      newlyAttached.ws.send(frame.payload, { binary: frame.isBinary })
+      target.ws.send(frame.payload, { binary: frame.isBinary })
       this.#bytesForwarded += frame.payload.byteLength
+      target.lastActivityAtMs = this.#now()
     }
 
     if (sender !== null) {
-      const remainingPending = newlyAttached.role === 'daemon'
+      const remainingPending = target.role === 'daemon'
         ? route.pendingForDaemonBytes
         : route.pendingForHubBytes
-      this.#syncBackpressureState(sender, newlyAttached, remainingPending)
+      this.#syncBackpressureState(sender, target, remainingPending)
     }
   }
 
@@ -650,6 +869,12 @@ export class DshRelayServer {
         return
       }
       const currentDest = source.role === 'hub' ? route.daemon : route.hub
+      if (currentDest !== null && currentDest.ws.readyState === WebSocket.OPEN) {
+        const pendingQueue = source.role === 'hub' ? route.pendingForDaemon : route.pendingForHub
+        if (pendingQueue.length > 0 && peerBufferedBytes(currentDest) < this.#highWaterMarkBytes) {
+          this.#flushPendingFor(route, currentDest)
+        }
+      }
       const pendingBytes = source.role === 'hub' ? route.pendingForDaemonBytes : route.pendingForHubBytes
       const queued = peerBufferedBytes(currentDest) + pendingBytes
       if (queued <= this.#lowWaterMarkBytes) {
@@ -673,7 +898,10 @@ export class DshRelayServer {
     }
     if (source.drainHandler !== null) {
       const route = this.#routes.get(source.routeId)
-      const dest = route !== undefined ? (source.role === 'hub' ? route.daemon : route.hub) : null
+      let dest: RelayPeer | null = null
+      if (route !== undefined) {
+        dest = source.role === 'hub' ? route.daemon : route.hub
+      }
       if (dest !== null) {
         dest.socket.off('drain', source.drainHandler)
       }
@@ -701,6 +929,7 @@ export class DshRelayServer {
 
   #handlePeerClosed(route: RelayRouteSlot, peer: RelayPeer): void {
     this.#detachPeerCleanup(peer)
+    peer.releaseIpSlot()
     if (peer.role === 'hub' && route.hub === peer) {
       route.hub = null
       route.pendingForHub = []
@@ -731,6 +960,7 @@ export class DshRelayServer {
     for (const peer of [route.hub, route.daemon]) {
       if (peer === null) continue
       this.#detachPeerCleanup(peer)
+      peer.releaseIpSlot()
       if (peer.ws.readyState === WebSocket.OPEN || peer.ws.readyState === WebSocket.CONNECTING) {
         peer.ws.close(closeCode, reason)
       }

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Paseo Hub",
+    "description": "Connect this DSH Host to Paseo Hub as a daemon to run triggers locally as DSH sessions, or manage triggers via the organization API."
+  }
+}

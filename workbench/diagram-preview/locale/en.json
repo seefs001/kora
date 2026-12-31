@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Diagram preview",
+    "description": "Preview Mermaid, Graphviz/DOT, ECharts (JSON), and SVG fences in chat, with zoom and a Code toggle."
+  }
+}

@@ -18,6 +18,7 @@ export const DAEMON_REGISTRY_ERROR_CODES = [
   'CLAIM_MAC_INVALID',
   'DESTROY_EPOCH_STALE',
   'POLICY_INVALID',
+  'POLICY_DENIED',
 ] as const
 
 /** Union of all typed error codes raised by {@link DaemonRegistryError}. */

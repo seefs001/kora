@@ -6,6 +6,7 @@
  * @module @deepseek-ai/dsh-dshd/cli
  */
 
+import { closeSync, createReadStream, createWriteStream, openSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline/promises'
 import { stderr, stdin, stdout } from 'node:process'
@@ -88,6 +89,45 @@ async function readTokenFromStdin(): Promise<string> {
     else if (Buffer.isBuffer(chunk)) chunks.push(chunk)
   }
   return Buffer.concat(chunks).toString('utf8').trim()
+}
+
+async function promptInteractiveSasConfirmation(questionText: string): Promise<boolean> {
+  if (stdin.isTTY) {
+    const rl = createInterface({ input: stdin, output: stdout })
+    try {
+      const answer = await rl.question(questionText)
+      const normalized = answer.trim().toLowerCase()
+      return normalized === 'y' || normalized === 'yes'
+    } finally {
+      rl.close()
+    }
+  }
+
+  let ttyReadFd: number | undefined
+  let ttyWriteFd: number | undefined
+  try {
+    ttyReadFd = openSync('/dev/tty', 'r')
+    ttyWriteFd = openSync('/dev/tty', 'w')
+  } catch (_err) {
+    if (ttyReadFd !== undefined) closeSync(ttyReadFd)
+    if (ttyWriteFd !== undefined) closeSync(ttyWriteFd)
+    throw new Error(
+      'Cannot interactively confirm pairing SAS without a TTY. Verify the SAS code against Cloud Hub Web UI and pass `--yes` explicitly for non-interactive pairing.',
+    )
+  }
+
+  const ttyIn = createReadStream('', { fd: ttyReadFd, autoClose: true })
+  const ttyOut = createWriteStream('', { fd: ttyWriteFd, autoClose: true })
+  const rl = createInterface({ input: ttyIn, output: ttyOut })
+  try {
+    const answer = await rl.question(questionText)
+    const normalized = answer.trim().toLowerCase()
+    return normalized === 'y' || normalized === 'yes'
+  } finally {
+    rl.close()
+    ttyIn.destroy()
+    ttyOut.end()
+  }
 }
 
 function getFlagValue(args: readonly string[], names: readonly string[]): string | undefined {
@@ -205,6 +245,7 @@ export async function runDshdCli(argv: readonly string[]): Promise<number> {
 
       case 'watchdog': {
         const self = resolveSelfExecSpec()
+        const signerPub = getFlagValue(rest, ['--signer-pub']) ?? process.env['DSH_RELEASE_SIGNER_PUB']
         const watchdog = new DaemonWatchdog({
           profileDir,
           initialVersion: DSHD_VERSION,
@@ -212,6 +253,9 @@ export async function runDshdCli(argv: readonly string[]): Promise<number> {
             command: self.executablePath,
             args: [...self.executableArgs, 'run', '--profile-dir', profileDir],
           },
+          ...(signerPub !== undefined && signerPub.trim().length > 0
+            ? { pinnedReleaseSignerPubHex: signerPub.trim() }
+            : {}),
           probeDrainStatus: async () => {
             const info = await queryLocalDaemonIpc(profileDir, { op: 'drain_info' }).catch(() => null)
             return {
@@ -268,6 +312,12 @@ export async function runDshdCli(argv: readonly string[]): Promise<number> {
           : undefined
         const autoYes = hasFlag(rest, ['--yes', '-y'])
         const expectedHubPub = getFlagValue(rest, ['--hub-pub'])
+        const allowPrivateLan = hasFlag(rest, ['--allow-private-lan'])
+        if (expectedHubPub === undefined) {
+          stderr.write(
+            'warning: --hub-pub was not provided; verify the SAS fingerprint carefully against Cloud Hub Web UI before trusting this pairing.\n',
+          )
+        }
 
         const result = await performDaemonJoin({
           profileDir,
@@ -275,20 +325,19 @@ export async function runDshdCli(argv: readonly string[]): Promise<number> {
           ...(label !== undefined ? { label } : {}),
           ...(tags !== undefined ? { tags } : {}),
           ...(expectedHubPub !== undefined ? { expectedHubEd25519PubHex: expectedHubPub } : {}),
-          originOptions: { allowLoopback, allowTailscale: true, allowPrivateLan: true },
+          originOptions: { allowLoopback, allowTailscale: true, allowPrivateLan },
           onSasPrompt: async (sas) => {
-            stdout.write(`Pairing SAS Code: ${sas.shortCode}\n`)
-            stdout.write(`Full SHA-256:     ${sas.fullSha256Hex}\n`)
-            if (autoYes || !stdin.isTTY) {
+            if (!jsonOutput) {
+              stdout.write(`Pairing SAS Code: ${sas.shortCode}\n`)
+              stdout.write(`Full SHA-256:     ${sas.fullSha256Hex}\n`)
+            } else {
+              stderr.write(`Pairing SAS Code: ${sas.shortCode}\n`)
+              stderr.write(`Full SHA-256:     ${sas.fullSha256Hex}\n`)
+            }
+            if (autoYes) {
               return true
             }
-            const rl = createInterface({ input: stdin, output: stdout })
-            try {
-              const answer = await rl.question('Confirm this SAS code matches Cloud Hub Web UI [y/N]: ')
-              return answer.trim().toLowerCase() === 'y' || answer.trim().toLowerCase() === 'yes'
-            } finally {
-              rl.close()
-            }
+            return promptInteractiveSasConfirmation('Confirm this SAS code matches Cloud Hub Web UI [y/N]: ')
           },
         })
 
@@ -393,13 +442,20 @@ export async function runDshdCli(argv: readonly string[]): Promise<number> {
       case 'upgrade': {
         const manifestPath = getFlagValue(rest, ['--manifest'])
         const capsulePath = getFlagValue(rest, ['--capsule'])
-        const signerPub = getFlagValue(rest, ['--signer-pub'])
-        if (manifestPath === undefined || capsulePath === undefined) {
-          stderr.write('Usage: dshd upgrade --manifest <manifest.json> --capsule <artifact> [--signer-pub <hex>]\n')
+        const signerPub = getFlagValue(rest, ['--signer-pub']) ?? process.env['DSH_RELEASE_SIGNER_PUB']
+        if (
+          manifestPath === undefined
+          || capsulePath === undefined
+          || signerPub === undefined
+          || signerPub.trim().length === 0
+        ) {
+          stderr.write(
+            'Usage: dshd upgrade --manifest <manifest.json> --capsule <artifact> --signer-pub <hex> (or set DSH_RELEASE_SIGNER_PUB)\n',
+          )
           return 2
         }
         const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as DaemonCapsuleManifest
-        const verify = await verifyCapsuleManifestAndArtifact(DSHD_VERSION, manifest, capsulePath, signerPub)
+        const verify = await verifyCapsuleManifestAndArtifact(DSHD_VERSION, manifest, capsulePath, signerPub.trim())
         if (!verify.ok) {
           stderr.write(`Upgrade verification rejected (${verify.reason}): ${verify.message}\n`)
           return 1

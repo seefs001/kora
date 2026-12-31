@@ -24,7 +24,9 @@ import { constants as fsConstants } from 'node:fs'
 import { access } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
 import {
+  assertSafeHubOrigin,
   DEFAULT_SCRUBBED_MEMORY_ENV_KEYS,
+  type SafeHubOriginOptions,
   type StepCredentialLease,
 } from '@deepseek-ai/dsh-daemon-protocol'
 import { ExecutionWorldError, type ExecutionCallContext } from '../execution-world/errors.ts'
@@ -222,6 +224,12 @@ export interface AcpRunnerManagerOptions {
   readonly onWalEntry?: (record: AcpTurnWalRecord) => Promise<void> | void
   /** Optional Hub bridge handler servicing authorized loopback Reverse MCP calls. */
   readonly onReverseMcpCall?: ReverseMcpHubHandler
+  /** Optional pinned Cloud Hub URL whose origin constrains `llmProxyUrl`. */
+  readonly pinnedHubUrl?: string
+  /** Optional origin validation options (e.g. `allowLoopback: true` in local dev/E2E). */
+  readonly originOptions?: SafeHubOriginOptions
+  /** Optional explicit allowlist of extra LLM proxy origins permitted for local test harnesses. */
+  readonly allowedLlmProxyOrigins?: readonly string[]
 }
 
 interface ManagedAcpInstance {
@@ -394,22 +402,43 @@ function runLocalProcess(
  * hygiene (`NMEM_AGENT_ID` scrubbing + `StepCredentialLease`), `LlmProxyLease` forwarding,
  * and per-lease loopback `ReverseMcpProxy` servers.
  */
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[(.*)\]$/u, '$1')
+  return normalized === '127.0.0.1' || normalized === '::1' || normalized === 'localhost'
+}
+
 export class AcpRunnerManager {
   readonly #profile: DaemonRuntimeProfile
   readonly #onWalEntry?: (record: AcpTurnWalRecord) => Promise<void> | void
   readonly #onReverseMcpCall?: ReverseMcpHubHandler
+  readonly #pinnedHubUrl?: string
+  readonly #originOptions?: SafeHubOriginOptions
+  readonly #allowedLlmProxyOrigins: ReadonlySet<string>
   readonly #instances = new Map<string, ManagedAcpInstance>()
   readonly #walBySession = new Map<string, AcpTurnWalRecord[]>()
   readonly #seqBySessionEpoch = new Map<string, number>()
 
   /**
    * Create a new {@link AcpRunnerManager}.
-   * @param options - Profile mode (`worker` vs `runner`) and WAL / Reverse MCP callbacks.
+   * @param options - Profile mode (`worker` vs `runner`), pinned Hub origin, and WAL / Reverse MCP callbacks.
    */
   constructor(options: AcpRunnerManagerOptions = {}) {
     this.#profile = options.profile ?? 'worker'
     if (options.onWalEntry !== undefined) this.#onWalEntry = options.onWalEntry
     if (options.onReverseMcpCall !== undefined) this.#onReverseMcpCall = options.onReverseMcpCall
+    if (options.pinnedHubUrl !== undefined) this.#pinnedHubUrl = options.pinnedHubUrl
+    if (options.originOptions !== undefined) this.#originOptions = options.originOptions
+    const normalizedAllowed = new Set<string>()
+    if (options.allowedLlmProxyOrigins !== undefined) {
+      for (const raw of options.allowedLlmProxyOrigins) {
+        try {
+          normalizedAllowed.add(new URL(raw).origin)
+        } catch (_err) {
+          // Ignore malformed allowlist entries.
+        }
+      }
+    }
+    this.#allowedLlmProxyOrigins = normalizedAllowed
   }
 
   /** Configured daemon runtime profile (`worker` or `runner`). */
@@ -487,6 +516,9 @@ export class AcpRunnerManager {
     readonly walRecord: AcpTurnWalRecord
   }> {
     this.#assertRunnerEnabled()
+    if (ctx.policy !== undefined && ctx.policy.grantTier === 'read_only') {
+      throw new ExecutionWorldError('POLICY_DENIED', 'acp.spawn is forbidden under read_only execution grant.')
+    }
 
     const agentInstanceId = params.agentInstanceId ?? `acp_${randomBytes(8).toString('hex')}`
     if (this.#instances.has(agentInstanceId)) {
@@ -551,8 +583,13 @@ export class AcpRunnerManager {
       sanitizedEnv['DSH_REVERSE_MCP_TOKEN'] = reverseMcp.bearerToken
     }
 
-    if (params.llmProxyUrl !== undefined && params.llmLeaseToken !== undefined) {
-      sanitizedEnv['DSH_LLM_PROXY_URL'] = params.llmProxyUrl
+    let validatedLlmProxyUrl: string | null = null
+    if (params.llmProxyUrl !== undefined) {
+      validatedLlmProxyUrl = this.#validateLlmProxyUrl(params.llmProxyUrl, ctx)
+    }
+
+    if (validatedLlmProxyUrl !== null && params.llmLeaseToken !== undefined) {
+      sanitizedEnv['DSH_LLM_PROXY_URL'] = validatedLlmProxyUrl
       sanitizedEnv['DSH_LLM_LEASE_TOKEN'] = params.llmLeaseToken
     }
 
@@ -573,7 +610,7 @@ export class AcpRunnerManager {
       ...(ctx.policy?.nmemEnvScrub.injectNmemAgentId !== undefined
         ? { injectedNmemAgentId: ctx.policy.nmemEnvScrub.injectNmemAgentId }
         : {}),
-      llmProxyUrl: params.llmProxyUrl ?? null,
+      llmProxyUrl: validatedLlmProxyUrl,
       llmLeaseToken: params.llmLeaseToken ?? null,
       stepLease: ctx.stepLease ?? null,
       stepSecretValue: ctx.stepSecretValue ?? null,
@@ -596,7 +633,7 @@ export class AcpRunnerManager {
 
     let initialPromptResult: AcpPromptResult | undefined
     if (params.prompt !== undefined && params.prompt.length > 0) {
-      initialPromptResult = await this.prompt({ agentInstanceId, prompt: params.prompt, leaseEpoch })
+      initialPromptResult = await this.prompt({ agentInstanceId, prompt: params.prompt, leaseEpoch }, ctx)
     }
 
     return {
@@ -611,10 +648,14 @@ export class AcpRunnerManager {
    * Honors `LlmProxyLease` verification when configured, executes built-in `dsh-echo` or local
    * CLI engine, and emits contiguous `(sessionId, leaseEpoch, seq)` Turn WAL records.
    * @param params - Prompt payload and optional execution options.
+   * @param ctx - Optional verified Execution World policy context.
    * @returns Prompt reply, emitted WAL records, and updated usage counters.
    */
-  async prompt(params: AcpPromptParams): Promise<AcpPromptResult> {
+  async prompt(params: AcpPromptParams, ctx?: ExecutionCallContext): Promise<AcpPromptResult> {
     this.#assertRunnerEnabled()
+    if (ctx?.policy !== undefined && ctx.policy.grantTier === 'read_only') {
+      throw new ExecutionWorldError('POLICY_DENIED', 'acp.prompt is forbidden under read_only execution grant.')
+    }
 
     const inst = this.#instances.get(params.agentInstanceId)
     if (inst === undefined) {
@@ -658,8 +699,10 @@ export class AcpRunnerManager {
       // Optional live verification against Hub LlmProxyLease server.
       let llmProxyStatus: number | undefined
       if (inst.llmProxyUrl !== null && inst.llmLeaseToken !== null) {
-        const resp = await fetch(`${inst.llmProxyUrl.replace(/\/+$/u, '')}/v1/chat/completions`, {
+        const safeProxyUrl = this.#validateLlmProxyUrl(inst.llmProxyUrl, ctx)
+        const resp = await fetch(`${safeProxyUrl.replace(/\/+$/u, '')}/v1/chat/completions`, {
           method: 'POST',
+          redirect: 'error',
           headers: {
             authorization: `Bearer ${inst.llmLeaseToken}`,
             'content-type': 'application/json',
@@ -968,6 +1011,61 @@ export class AcpRunnerManager {
       copy[k] = v
     }
     return copy
+  }
+
+  #validateLlmProxyUrl(rawUrl: string, ctx?: ExecutionCallContext): string {
+    let parsed: URL
+    try {
+      parsed = assertSafeHubOrigin(rawUrl, this.#originOptions)
+    } catch (error: unknown) {
+      throw new ExecutionWorldError(
+        'POLICY_DENIED',
+        `Unsafe llmProxyUrl rejected: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+
+    const proxyIsLoopback = isLoopbackHostname(parsed.hostname)
+    if (ctx?.policy !== undefined && !ctx.policy.allowNetwork && !proxyIsLoopback) {
+      throw new ExecutionWorldError(
+        'POLICY_DENIED',
+        'External llmProxyUrl is forbidden when execution policy disables network access.',
+      )
+    }
+
+    if (this.#allowedLlmProxyOrigins.has(parsed.origin)) {
+      return rawUrl.replace(/\/+$/u, '')
+    }
+
+    if (this.#pinnedHubUrl !== undefined) {
+      let pinned: URL
+      try {
+        pinned = new URL(this.#pinnedHubUrl)
+      } catch (_err) {
+        throw new ExecutionWorldError('POLICY_DENIED', 'Pinned Hub URL is malformed; cannot validate llmProxyUrl.')
+      }
+      if (parsed.origin === pinned.origin) {
+        return rawUrl.replace(/\/+$/u, '')
+      }
+      const sameLoopbackHarness = this.#originOptions?.allowLoopback === true
+        && isLoopbackHostname(pinned.hostname)
+        && parsed.hostname === pinned.hostname
+        && parsed.protocol === pinned.protocol
+      if (sameLoopbackHarness) {
+        return rawUrl.replace(/\/+$/u, '')
+      }
+      throw new ExecutionWorldError(
+        'POLICY_DENIED',
+        `llmProxyUrl origin ("${parsed.origin}") does not match pinned Hub origin ("${pinned.origin}").`,
+      )
+    }
+
+    if (this.#originOptions?.allowLoopback === true && proxyIsLoopback) {
+      return rawUrl.replace(/\/+$/u, '')
+    }
+    throw new ExecutionWorldError(
+      'POLICY_DENIED',
+      `llmProxyUrl origin ("${parsed.origin}") is not pinned to a paired Hub or explicitly allowlisted.`,
+    )
   }
 
   #assertRunnerEnabled(): void {

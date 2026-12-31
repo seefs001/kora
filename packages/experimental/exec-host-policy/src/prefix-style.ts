@@ -1,6 +1,6 @@
 /** Prefix style: each execution host receives a copy of every bound entry under a prefixed name. @module */
 import type { ScopeKey } from '@deepseek-ai/dsh-scope'
-import { RUN_CODE_NAME, ToolCompositionError, type ToolDefinition, type ToolHostId } from '@deepseek-ai/dsh-tools'
+import { RUN_CODE_NAME, ToolCompositionError, type ToolDefinition, type ToolHostId, type ToolStep } from '@deepseek-ai/dsh-tools'
 import type { ExecHostAliases } from './aliases.ts'
 import { holdsMachine, type AllowedHost } from './selection.ts'
 import { copyDefinition, EntryStyle, hostNotAllowed, type AllowedOf, type ExecHostStyle, type TargetIn, type ToolView } from './style.ts'
@@ -82,7 +82,7 @@ export class PrefixStyle implements ExecHostStyle {
 
   rewrite(root: ToolView): ToolView {
     return {
-      get: (name, scope) => this.get(root, name, scope),
+      get: (name, scope, toolStep) => this.get(root, name, scope, toolStep),
       getAll: scope => this.getAll(root, scope),
     }
   }
@@ -106,15 +106,15 @@ export class PrefixStyle implements ExecHostStyle {
     ]
   }
 
-  private get(root: ToolView, name: string, scope: ScopeKey | undefined): ToolDefinition | undefined {
+  private get(root: ToolView, name: string, scope: ScopeKey | undefined, toolStep?: ToolStep): ToolDefinition | undefined {
     // Every registered host contributes candidates, so a name that two of them would offer fails here too, also when
     // the viewing Session may use neither host.
     const matches = this.hosts().flatMap((target) => {
       if (!name.startsWith(target.prefix)) return []
-      const definition = root.get(name.slice(target.prefix.length), scope)
+      const definition = root.get(name.slice(target.prefix.length), scope, toolStep)
       return definition?.host === 'bound' ? [{ host: target.host, definition: this.offer(definition, target) }] : []
     })
-    const unprefixed = root.get(name, scope)
+    const unprefixed = root.get(name, scope, toolStep)
     if (matches.length + (unprefixed === undefined ? 0 : 1) > 1) throw collision(name)
     if (unprefixed !== undefined) return this.local.offer(unprefixed)
     const [only] = matches

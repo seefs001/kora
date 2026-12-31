@@ -241,10 +241,22 @@ export class CordisSessionLifecycleService extends Service implements CoreSessio
     return this.inner
   }
 
+  /**
+   * Read the latest lifecycle state record for one session.
+   * @param sessionId - Target session identifier.
+   * @returns Recorded lifecycle snapshot, or `undefined`.
+   */
   getState(sessionId: string): CoreSessionLifecycleRecord | undefined {
     return this.inner.getState(sessionId)
   }
 
+  /**
+   * Record and broadcast a lifecycle status transition for one session.
+   * @param sessionId - Target session identifier.
+   * @param status - New lifecycle status.
+   * @param metadata - Optional machine id and transition reason.
+   * @returns Updated lifecycle record.
+   */
   publishTransition(
     sessionId: string,
     status: CoreSessionLifecycleStatus,
@@ -253,10 +265,20 @@ export class CordisSessionLifecycleService extends Service implements CoreSessio
     return this.inner.publishTransition(sessionId, status, metadata)
   }
 
+  /**
+   * List all sessions currently in a given lifecycle status.
+   * @param status - Lifecycle status filter.
+   * @returns Matching lifecycle records.
+   */
   listByStatus(status: CoreSessionLifecycleStatus): readonly CoreSessionLifecycleRecord[] {
     return this.inner.listByStatus(status)
   }
 
+  /**
+   * Subscribe to session lifecycle state transitions.
+   * @param listener - Callback receiving updated lifecycle records.
+   * @returns Disposer removing the listener.
+   */
   subscribe(listener: (record: CoreSessionLifecycleRecord) => void): CoreDisposer {
     return this.inner.subscribe(listener)
   }

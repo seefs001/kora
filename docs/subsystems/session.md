@@ -1545,6 +1545,183 @@ Types: [SessionHeader](persistence.md) · [SessionHeaderMeta](persistence.md) ·
 
 Source: [`packages/core/session-data/src/data.ts`](../../packages/core/session-data/src/data.ts)
 
+<a id="ctxsessionlease--cordissessionleaseservice"></a>
+
+### `ctx.sessionLease` — `CordisSessionLeaseService`
+
+Cordis service wrapper installing SessionLeaseManager as `ctx.sessionLease` and implementing Core Seam #4 (CoreSessionLeaseService).
+
+```ts cordis-catalog
+/**
+ * Read the current {@link SessionLeaseState} for `sessionId`.
+ * @param sessionId - Target session identifier.
+ * @returns Current authoritative {@link SessionLeaseState}.
+ */
+getLeaseState(sessionId: string): SessionLeaseState
+
+/**
+ * Begin handing a `master_owned` session to a target `runner`-capable machine.
+ * @param sessionId - Target session identifier.
+ * @param targetMachineId - Target `runner` daemon machine identifier.
+ * @param deadlineMs - Handoff deadline timestamp in Unix ms.
+ * @returns Promise resolving to the `handoff_pending` {@link SessionLeaseState}.
+ */
+beginHandoff(sessionId: string, targetMachineId: MachineId, deadlineMs: number): Promise<SessionLeaseState>
+
+/**
+ * Complete handoff and mint a fenced {@link LlmProxyLease} (Core Seam #4 contract).
+ * @param sessionId - Target session identifier.
+ * @param machineId - Confirming worker machine identifier.
+ * @param leaseEpoch - Pending `leaseEpoch` being activated.
+ * @returns Promise resolving to the minted {@link LlmProxyLease}.
+ */
+activateWorkerLease(sessionId: string, machineId: MachineId, leaseEpoch: LeaseEpoch): Promise<LlmProxyLease>
+
+/**
+ * Complete handoff and return both the `worker_leased` state and signed `llmLeaseToken`.
+ * @param sessionId - Target session identifier.
+ * @param machineId - Confirming worker machine identifier.
+ * @param leaseEpoch - Pending `leaseEpoch` being activated.
+ * @param options - Optional LLM proxy lease TTL override.
+ * @returns {@link ActivatedWorkerLease} containing lease metadata and raw bearer token.
+ */
+activateLeaseWithToken( sessionId: string, machineId: MachineId, leaseEpoch: LeaseEpoch | number, options?: ActivateLeaseOptions, ): ActivatedWorkerLease
+
+/**
+ * Idempotently append contiguous WAL events from the active leased worker.
+ * @param sessionId - Target session identifier.
+ * @param machineId - Active worker machine identifier.
+ * @param entries - Contiguous batch of WAL entries.
+ * @returns Promise resolving to {@link WalDrainResult}.
+ */
+drainWalEntries( sessionId: string, machineId: MachineId, entries: readonly SessionWalEntry[], ): Promise<WalDrainResult>
+
+/**
+ * Fence a leased worker, immediately revoke its `LlmProxyLease` in `<1ms`, revoke
+ * step credentials within `<= 10s`, and reclaim `master_owned` with bumped `leaseEpoch`.
+ * @param sessionId - Target session identifier.
+ * @param reason - Fencing reason.
+ * @returns Promise resolving to the reclaimed `master_owned` {@link SessionLeaseState}.
+ */
+async fenceAndReclaim( sessionId: string, reason: SessionLeaseFenceReason, ): Promise<SessionLeaseState>
+
+/**
+ * Fence a leased worker and return full revocation latency metrics alongside the reclaimed state.
+ * @param sessionId - Target session identifier.
+ * @param reason - Fencing reason.
+ * @returns Detailed {@link FenceLeaseResult}.
+ */
+fenceLease(sessionId: string, reason: SessionLeaseFenceReason): Promise<FenceLeaseResult>
+
+/**
+ * Immediately fence every session currently leased or handing off to `machineId`.
+ * @param machineId - Revoked or lost machine identifier.
+ * @param reason - Fencing reason (defaults to `'machine_revoked'`).
+ * @returns Array of {@link FenceLeaseResult} outcomes.
+ */
+fenceMachineSessions( machineId: MachineId, reason: SessionLeaseFenceReason = 'machine_revoked', ): Promise<readonly FenceLeaseResult[]>
+
+/**
+ * Issue a memory-only step-scoped external credential lease bound to the session's active epoch.
+ * @param input - Step credential parameters.
+ * @returns Issued memory-only {@link IssuedStepCredential}.
+ */
+issueStepCredential(input: Omit<IssueStepCredentialInput, 'leaseEpoch'>): IssuedStepCredential
+
+/**
+ * Append one {@link TurnWalRecord} against the session's active epoch.
+ * @param record - Candidate Turn WAL record.
+ * @returns Discriminated {@link TurnWalAppendResult}.
+ */
+appendWal(record: TurnWalRecord): TurnWalAppendResult
+
+/**
+ * Process an inbound wire {@link WalAppendFrame} and produce a {@link WalAckFrame}.
+ * @param frame - Wire `wal_append` frame.
+ * @param machineId - Authenticated sender machine identifier.
+ * @returns Wire {@link WalAckFrame}.
+ */
+handleWalAppendFrame(frame: WalAppendFrame, machineId: MachineId): WalAckFrame
+
+/**
+ * Drain committed Turn WAL records for `sessionId` in strict `(leaseEpoch ASC, seq ASC)` order.
+ * @param sessionId - Target session identifier.
+ * @param options - Optional range filters.
+ * @returns Ordered committed {@link TurnWalRecord}s.
+ */
+drainWal(sessionId: string, options?: TurnWalDrainOptions): readonly TurnWalRecord[]
+
+/**
+ * Subscribe to committed session lease transitions.
+ * @param listener - Callback receiving every {@link SessionLeaseTransitionEvent}.
+ * @returns Synchronous unsubscribe disposer.
+ */
+subscribe(listener: (event: SessionLeaseTransitionEvent) => void): CoreDisposer
+```
+
+Source: [`packages/host/session-lease/src/index.ts`](../../packages/host/session-lease/src/index.ts)
+
+<a id="ctxsessionlifecycle--cordissessionlifecycleservice"></a>
+
+### `ctx.sessionLifecycle` — `CordisSessionLifecycleService`
+
+Cordis service wrapper installing SessionLifecycleHostService as `ctx.sessionLifecycle`.
+
+```ts cordis-catalog
+/**
+ * Read the latest lifecycle state record for one session.
+ * @param sessionId - Target session identifier.
+ * @returns Recorded lifecycle snapshot, or `undefined`.
+ */
+getState(sessionId: string): CoreSessionLifecycleRecord | undefined
+
+/**
+ * Record and broadcast a lifecycle status transition for one session.
+ * @param sessionId - Target session identifier.
+ * @param status - New lifecycle status.
+ * @param metadata - Optional machine id and transition reason.
+ * @returns Updated lifecycle record.
+ */
+publishTransition( sessionId: string, status: CoreSessionLifecycleStatus, metadata?: { readonly machineId?: MachineId; readonly reason?: string }, ): CoreSessionLifecycleRecord
+
+/**
+ * List all sessions currently in a given lifecycle status.
+ * @param status - Lifecycle status filter.
+ * @returns Matching lifecycle records.
+ */
+listByStatus(status: CoreSessionLifecycleStatus): readonly CoreSessionLifecycleRecord[]
+
+/**
+ * Subscribe to session lifecycle state transitions.
+ * @param listener - Callback receiving updated lifecycle records.
+ * @returns Disposer removing the listener.
+ */
+subscribe(listener: (record: CoreSessionLifecycleRecord) => void): CoreDisposer
+
+/**
+ * Emit a structured {@link SessionLifecycleEvent}.
+ * @param input - Structured lifecycle event payload.
+ * @returns Emitted event snapshot.
+ */
+emitEvent(input: SessionLifecycleEventInput): SessionLifecycleEvent
+
+/**
+ * Subscribe to structured {@link SessionLifecycleEvent} notifications.
+ * @param listener - Callback receiving every emitted lifecycle event.
+ * @returns Synchronous unsubscribe disposer.
+ */
+onEvent(listener: (event: SessionLifecycleEvent) => void): CoreDisposer
+
+/**
+ * Read recent lifecycle events, optionally filtered to one session.
+ * @param sessionId - Optional session identifier filter.
+ * @returns Snapshot of matching lifecycle events.
+ */
+getEvents(sessionId?: string): readonly SessionLifecycleEvent[]
+```
+
+Source: [`packages/host/daemon-registry/src/session-lifecycle.ts`](../../packages/host/daemon-registry/src/session-lifecycle.ts)
+
 <a id="ctxsessions--sessionstore"></a>
 
 ### `ctx.sessions` — `SessionStore`
@@ -1643,7 +1820,7 @@ Source: [`packages/core/session/src/store.ts`](../../packages/core/session/src/s
 
 ### `ctx.sidechat` — `SidechatController`
 
-Register the `sideConversations` projection and `sidechat:policy` prompt section, and record each side conversation on its source upon its first post-fork turn, user message, logged command, compaction, or admitted user prompt so unused side tabs stay out of the source's Session panel until used. A resident source receives the record at once; a cold source is resumed through the Session Controller first, as the next prompt to it would. A source that already lists the side conversation is left alone, and a source that cannot be resumed is logged while the side conversation stays unlisted. Unload stops new `fork`, `archiveUnused`, and `session/event` admissions, drains in-flight forks and pending source records, and releases the projection last.
+Register the `sideConversations` projection and `sidechat:policy` prompt section, and record each side conversation on its source upon its first post-fork turn, user message, logged command, compaction, or admitted user prompt so unused side tabs stay out of the source's Session panel until used. A resident source receives the record at once; a cold source is resumed through the Session Controller first, as the next prompt to it would. A source that already lists the side conversation is left alone, and a source that cannot be resumed is logged while the side conversation stays unlisted. Unload stops new `fork`, `archiveUnused`, and `session/event` admissions and drains in-flight forks, archives, and pending source records before releasing the projection.
 
 ```ts cordis-catalog
 /**

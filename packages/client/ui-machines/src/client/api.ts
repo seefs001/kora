@@ -46,7 +46,7 @@ async function readBody(response: Response): Promise<unknown> {
 
 function errorMessage(data: unknown, status: number): string {
   if (isRecord(data) && typeof data['error'] === 'string' && data['error'].length > 0) return data['error']
-  return `HTTP ${String(status)}`
+  return String(status)
 }
 
 async function request(path: string, init?: RequestInit): Promise<unknown> {

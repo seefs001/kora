@@ -1,6 +1,6 @@
 import { useCallback } from 'react'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { APP_LABEL_KEY } from './applications.ts'
 import type { OpenInAppLaunchState } from './controller.ts'
 import type { OpenInAppOutcome } from './outcome.ts'
@@ -56,6 +56,35 @@ export function OpenInAppAction(props: OpenInAppActionProps): React.JSX.Element 
     <OpenTargetButton
       key={absolutePath} kind="directory" applications={apps} defaultId={preferred.id} failed={false} t={t}
       busy={operation.phase === 'busy'} shortcut={shortcut} report={props.report} execute={execute}
+    />
+  )
+}
+
+/** Injected props for the session-header workspace opener split button. */
+export interface SessionHeaderOpenInAppInjected extends OpenInAppActionInjected {
+  /** Fallback workspace directory resolved from the Session list snapshot. */
+  readonly fallbackPath: string
+}
+
+/**
+ * Session-header split button opening the active session workspace in the remembered editor or terminal.
+ * @param props - Session-header runtime hooks, catalog actions, and fallback directory path.
+ * @returns The shared {@link OpenInAppAction} control when a local workspace path is available.
+ */
+export function SessionHeaderOpenInApp(
+  props: PropsLocale<typeof NS>
+    & InjectFace<SessionHeaderOpenInAppInjected>
+    & Pick<PropsRuntime<'conversation.session.header.utilities'>, 'useSession' | 'useProjection'>,
+): React.JSX.Element | null {
+  const cwd = props.useSession(session => session.cwd)
+  const execHost = props.useProjection('workingDirectoryHost', host => host?.id)
+  const absolutePath = (cwd !== undefined && cwd !== '' ? cwd : props.fallbackPath).trim()
+  if (absolutePath === '') return null
+  return (
+    <OpenInAppAction
+      {...props}
+      absolutePath={absolutePath}
+      {...(execHost !== undefined ? { hostId: execHost } : {})}
     />
   )
 }

@@ -131,7 +131,7 @@
 
     # The Schedule service owns the task store and delivers each due occurrence
     # as a follow-up to the task's target Session. The clock reading and the four
-    # reminder tools belong to the `standard`, `cordis`, and `ptc` presets,
+    # reminder tools belong to the `standard` and `ptc` presets,
     # which declare them in their own scope.
     - id: schedule
       name: '@deepseek-ai/dsh-schedule'
@@ -158,8 +158,12 @@
       name: '@deepseek-ai/dsh-mcp-account'
 
     # Workspace commands and reconnect-safe projection over Typert Remote.
+    # Desktop names the directory its Windows installer replaces on every
+    # update; the controller asks before a Workspace is created inside it.
     - id: workspace-controller
       name: '@deepseek-ai/dsh-api-workspace-controller'
+      config:
+        installationDirectory: !!js "ctx.get('profileContext')?.name === 'desktop' ? process.env.DSH_DESKTOP_INSTALLATION_DIRECTORY : undefined"
 
     # Inspection registry plus the process-global Host inspect providers that
     # every preset's `tool-cordis` row reads.
@@ -693,4 +697,4 @@
 - id: agent-preset-registry
   disabled: false
   config:
-    default: standard
+    default: ptc

@@ -38,7 +38,7 @@ export function apply(ctx: Context, config?: Config): void {
   ctx.tools.setRoot({
     register: root.register.bind(root),
     include: root.include.bind(root),
-    get: (name, scope) => allowed.has(name) ? root.get(name, scope) : undefined,
+    get: (name, scope, toolStep) => allowed.has(name) ? root.get(name, scope, toolStep) : undefined,
     getAll: scope => root.getAll(scope).filter(tool => allowed.has(tool.name)),
   })
 }

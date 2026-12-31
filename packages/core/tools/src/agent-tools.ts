@@ -2,6 +2,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ScopeKey } from '@deepseek-ai/dsh-scope'
 import type { ToolDefinition } from './contracts.ts'
+import type { ToolStep } from './step.ts'
 import { NativeToolRegistry } from './native-registry.ts'
 
 /**
@@ -20,9 +21,9 @@ export class AgentToolRegistry extends NativeToolRegistry {
     super('an Agent tool registry')
   }
 
-  override get(name: string, scope?: ScopeKey): ToolDefinition | undefined {
+  override get(name: string, scope?: ScopeKey, toolStep?: ToolStep): ToolDefinition | undefined {
     if (scope !== undefined && this.added.get(scope)?.has(name) !== true) return undefined
-    return super.get(name, scope)
+    return super.get(name, scope, toolStep)
   }
 
   override getAll(scope?: ScopeKey): readonly ToolDefinition[] {

@@ -465,7 +465,7 @@ describe('TypertGatewayService', () => {
 
   it('skips declared Services without an active provider during SRC resolution', async () => {
     const { ctx } = await setup()
-    const unbound = ctx.plugin(class UnboundService extends Service {
+    const unbound = ctx.use(class UnboundService extends Service {
       constructor(ctx: Context) { super(ctx, 'unboundFixture') }
     })
     await unbound
@@ -510,9 +510,9 @@ describe('TypertGatewayService', () => {
 
   it('derives exported, empty, inherited, and distinct-namespace SRC methods', async () => {
     const ctx = await setupGateway()
-    await ctx.plugin(ExportedMethodService)
-    await ctx.plugin(EmptyMethodService)
-    await ctx.plugin(InheritedMethodService)
+    await ctx.use(ExportedMethodService)
+    await ctx.use(EmptyMethodService)
+    await ctx.use(InheritedMethodService)
 
     await expect(ctx.typertGateway.invoke({
       peer: ownerPeer(ctx),
@@ -534,7 +534,7 @@ describe('TypertGatewayService', () => {
 
   it('rejects SRC wire collisions and unavailable Context providers', async () => {
     const colliding = await setupGateway()
-    await colliding.plugin(CollidingWireService)
+    await colliding.use(CollidingWireService)
     registerAgentLookup(colliding, { id: 'agent-1' })
     await expectCode(colliding.typertGateway.invoke({
       peer: ownerPeer(colliding),
@@ -552,7 +552,7 @@ describe('TypertGatewayService', () => {
     }), 'gateway/context-unavailable')
 
     const contextCollision = await setupGateway()
-    await contextCollision.plugin(ContextWireService)
+    await contextCollision.use(ContextWireService)
     contextCollision.typert.contexts.registerHost('gatewayFixture', contextProvider(contextCollision.extend()))
     await expectCode(contextCollision.typertGateway.invoke({
       peer: ownerPeer(contextCollision),
@@ -713,11 +713,11 @@ describe('TypertGatewayService', () => {
 
   it('seeds the no-downgrade guard from definitions present before Gateway startup', async () => {
     const ctx = new Context()
-    await ctx.plugin(TypertRegistry)
-    await ctx.plugin(RemoteAccessService)
+    await ctx.use(TypertRegistry)
+    await ctx.use(RemoteAccessService)
     const dispose = registerStrict(ctx, [passthroughDescriptor()])
-    await ctx.plugin(TypertGatewayService)
-    await ctx.plugin(GoalService)
+    await ctx.use(TypertGatewayService)
+    await ctx.use(GoalService)
     await dispose()
 
     await expectCode(ctx.typertGateway.invoke({
@@ -730,16 +730,16 @@ describe('TypertGatewayService', () => {
 
   it('retains the no-downgrade guard across Gateway Service reloads', async () => {
     const ctx = new Context()
-    await ctx.plugin(TypertRegistry)
-    await ctx.plugin(RemoteAccessService)
-    const gatewayFiber = ctx.plugin(TypertGatewayService)
+    await ctx.use(TypertRegistry)
+    await ctx.use(RemoteAccessService)
+    const gatewayFiber = ctx.use(TypertGatewayService)
     await gatewayFiber
-    await ctx.plugin(GoalService)
+    await ctx.use(GoalService)
     const dispose = registerStrict(ctx, [passthroughDescriptor()])
     await dispose()
 
     await gatewayFiber.dispose()
-    await ctx.plugin(TypertGatewayService)
+    await ctx.use(TypertGatewayService)
 
     await expectCode(ctx.typertGateway.invoke({
       peer: ownerPeer(ctx),
@@ -751,8 +751,8 @@ describe('TypertGatewayService', () => {
 
   it('rejects ambiguous SRC endpoints independently of reflection order', async () => {
     const ctx = await setupGateway()
-    await ctx.plugin(FirstSharedService)
-    await ctx.plugin(SecondSharedService)
+    await ctx.use(FirstSharedService)
+    await ctx.use(SecondSharedService)
 
     const error = await expectCode(ctx.typertGateway.invoke({
       peer: ownerPeer(ctx),
@@ -772,7 +772,7 @@ describe('TypertGatewayService', () => {
     ] as const
     for (const testCase of cases) {
       const ctx = await setupGateway()
-      await ctx.plugin(testCase.plugin)
+      await ctx.use(testCase.plugin)
       await expectCode(ctx.typertGateway.invoke({
         peer: ownerPeer(ctx),
         namespace: testCase.namespace,
@@ -954,7 +954,7 @@ describe('TypertGatewayService', () => {
 
   it('validates binding identity and active method availability', async () => {
     const ctx = await setupGateway()
-    await ctx.plugin(WrongBindingService)
+    await ctx.use(WrongBindingService)
     await expectCode(ctx.typertGateway.invoke({
       peer: ownerPeer(ctx),
       namespace: 'wrong-binding',
@@ -962,7 +962,7 @@ describe('TypertGatewayService', () => {
       args: { value: 'ship' },
     }), 'gateway/binding-invalid')
 
-    await ctx.plugin(GoalService)
+    await ctx.use(GoalService)
     registerStrict(ctx, [{ ...passthroughDescriptor(), method: 'missing' }])
     await expectCode(ctx.typertGateway.invoke({
       peer: ownerPeer(ctx),
@@ -974,7 +974,7 @@ describe('TypertGatewayService', () => {
 
   it('requires a visible binding and supports explicitly provided plain Services', async () => {
     const ctx = await setupGateway()
-    await ctx.plugin(NoBindingService)
+    await ctx.use(NoBindingService)
     registerStrict(ctx, [{
       ...passthroughDescriptor(),
       id: '@fixture/gateway#no-binding/run',
@@ -1014,7 +1014,7 @@ describe('TypertGatewayService', () => {
 
   it('reports a SRC marker whose prototype implementation disappeared', async () => {
     const ctx = await setupGateway()
-    await ctx.plugin(MissingMethodService)
+    await ctx.use(MissingMethodService)
     const descriptor = Object.getOwnPropertyDescriptor(MissingMethodService.prototype, 'run')!
     Object.defineProperty(MissingMethodService.prototype, 'run', {
       configurable: true,
@@ -1055,12 +1055,12 @@ describe('TypertGatewayService', () => {
 
   it('mounts a shared /api interceptor through an optional Connection and returns existing RPC results', async () => {
     const ctx = new Context().extend({ fixtureScope: 'rpc-caller' })
-    await ctx.plugin(TypertRegistry)
-    await ctx.plugin(RemoteAccessService)
-    await ctx.plugin(FakeConnectionService)
-    const gatewayFiber = ctx.plugin(TypertGatewayService)
+    await ctx.use(TypertRegistry)
+    await ctx.use(RemoteAccessService)
+    await ctx.use(FakeConnectionService)
+    const gatewayFiber = ctx.use(TypertGatewayService)
     await gatewayFiber
-    await ctx.plugin(GoalService)
+    await ctx.use(GoalService)
     const connection = rawConnection(ctx)
     expect(connection).toMatchObject({ channel: '/api' })
 
@@ -1159,7 +1159,7 @@ describe('TypertGatewayService', () => {
 
   it('projects strict and SRC result bytes before returning to Connection', async () => {
     const { ctx } = await setup()
-    const fiber = ctx.plugin(FakeConnectionService)
+    const fiber = ctx.use(FakeConnectionService)
     await fiber
     try {
       const value = { content: new Uint8Array([0, 128, 255]) }
@@ -1196,7 +1196,7 @@ describe('TypertGatewayService', () => {
 
   it('owns runtime result projection for SRC methods', async () => {
     const { ctx, service } = await setup()
-    const fiber = ctx.plugin(FakeConnectionService)
+    const fiber = ctx.use(FakeConnectionService)
     await fiber
     try {
       const handler = rawConnection(ctx).handler!
@@ -1265,10 +1265,10 @@ describe('TypertGatewayService', () => {
 
   it('claims and validates in-process Remote event results for the active Client generation', async () => {
     const ctx = new Context()
-    await ctx.plugin(TypertRegistry)
-    await ctx.plugin(RemoteAccessService)
-    await ctx.plugin(FakeConnectionService)
-    await ctx.plugin(TypertGatewayService)
+    await ctx.use(TypertRegistry)
+    await ctx.use(RemoteAccessService)
+    await ctx.use(FakeConnectionService)
+    await ctx.use(TypertGatewayService)
     const connection = rawConnection(ctx)
     const handler = connection.handler
     if (handler === undefined) throw new Error('fixture Connection did not retain the /api interceptor')
@@ -1321,11 +1321,11 @@ describe('TypertGatewayService', () => {
 
   it('preserves a lookup policy rejection through the Connection RPC result', async () => {
     const ctx = new Context()
-    await ctx.plugin(TypertRegistry)
-    await ctx.plugin(RemoteAccessService)
-    await ctx.plugin(FakeConnectionService)
-    await ctx.plugin(TypertGatewayService)
-    await ctx.plugin(GoalService)
+    await ctx.use(TypertRegistry)
+    await ctx.use(RemoteAccessService)
+    await ctx.use(FakeConnectionService)
+    await ctx.use(TypertGatewayService)
+    await ctx.use(GoalService)
     registerStrict(ctx, [createDescriptor()])
     const failure = {
       code: 'session/agent-busy',
@@ -1346,11 +1346,11 @@ describe('TypertGatewayService', () => {
 
   it('caches SRC ownership until the Cordis Service set changes', async () => {
     const ctx = new Context()
-    await ctx.plugin(TypertRegistry)
-    await ctx.plugin(RemoteAccessService)
-    await ctx.plugin(FakeConnectionService)
-    await ctx.plugin(TypertGatewayService)
-    const observedFiber = ctx.plugin(ObservedClaimService)
+    await ctx.use(TypertRegistry)
+    await ctx.use(RemoteAccessService)
+    await ctx.use(FakeConnectionService)
+    await ctx.use(TypertGatewayService)
+    const observedFiber = ctx.use(ObservedClaimService)
     await observedFiber
     const connection = rawConnection(ctx)
     const observed = ctx.get('observedClaim') as unknown as ObservedClaimService & {
@@ -1365,7 +1365,7 @@ describe('TypertGatewayService', () => {
     expect(connection.matches?.('observed-claim/run')).toBe(true)
     expect(service.bindingReads).toBe(1)
 
-    const unrelatedFiber = ctx.plugin(NoBindingService)
+    const unrelatedFiber = ctx.use(NoBindingService)
     await unrelatedFiber
     expect(connection.matches?.('legacy/list')).toBe(false)
     expect(service.bindingReads).toBe(2)
@@ -1380,13 +1380,13 @@ describe('TypertGatewayService', () => {
     const routes: WebRoute[] = []
     provideBrowserCredentials(ctx)
     ctx.provide('webServer', fakeHttpServer(routes) as WebServer)
-    const connectionFiber = ctx.plugin({ inject: [...connectionInject], apply: applyConnection })
+    const connectionFiber = ctx.use({ inject: [...connectionInject], apply: applyConnection })
     await connectionFiber
-    await ctx.plugin(TypertRegistry)
-    await ctx.plugin(RemoteAccessService)
-    const gatewayFiber = ctx.plugin(TypertGatewayService)
+    await ctx.use(TypertRegistry)
+    await ctx.use(RemoteAccessService)
+    const gatewayFiber = ctx.use(TypertGatewayService)
     await gatewayFiber
-    const goalFiber = ctx.plugin(GoalService)
+    const goalFiber = ctx.use(GoalService)
     await goalFiber
     const removeLookup = registerAgentLookup(ctx, { id: 'agent-1' })
     const removeStrict = registerStrict(ctx, [createDescriptor()])
@@ -1483,19 +1483,19 @@ describe('TypertGatewayService', () => {
 async function setup(): Promise<{
   readonly ctx: Context
   readonly service: GoalService
-  readonly serviceFiber: ReturnType<Context['plugin']>
+  readonly serviceFiber: ReturnType<Context['use']>
 }> {
   const ctx = await setupGateway()
-  const serviceFiber = ctx.plugin(GoalService)
+  const serviceFiber = ctx.use(GoalService)
   await serviceFiber
   return { ctx, service: rawGoalService(ctx), serviceFiber }
 }
 
 async function setupGateway(): Promise<Context> {
   const ctx = new Context()
-  await ctx.plugin(TypertRegistry)
-  await ctx.plugin(RemoteAccessService)
-  await ctx.plugin(TypertGatewayService)
+  await ctx.use(TypertRegistry)
+  await ctx.use(RemoteAccessService)
+  await ctx.use(TypertGatewayService)
   return ctx
 }
 

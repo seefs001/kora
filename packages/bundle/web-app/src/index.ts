@@ -27,6 +27,11 @@ export interface WebApp {
    * @returns the configured `publicUrl`, otherwise the listener origin.
    */
   getAdvertisedUrl(): string
+  /**
+   * Report whether macOS idle-sleep prevention (`caffeinate -i -w`) is currently active.
+   * @returns true when the idle-sleep guard process is alive.
+   */
+  isKeepAwakeActive(): boolean
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -56,6 +61,11 @@ export interface Config {
    */
   surfaceContext: boolean
   /**
+   * Prevent macOS idle sleep (`caffeinate -i -w <pid>`) while the Web Host runs,
+   * without forcing the display awake. No-op on non-macOS platforms.
+   */
+  keepAwake: boolean
+  /**
    * Canonical HTTP(S) root to advertise in the printed and opened URL,
    * `DSH_WEB_URL`, and `webApp.getAdvertisedUrl()`, which supplies the Web GUI
    * URL in agent runtime context, e.g. `https://app.example/ui/`, normalized to end in `/`. Configures no routing
@@ -69,6 +79,7 @@ export const Config: z<Config> = z.object({
   openBrowser: z.boolean().default(true),
   printUrl: z.boolean().default(true),
   surfaceContext: z.boolean().default(true),
+  keepAwake: z.boolean().default(true),
   publicUrl: z.transform(z.string(), value => parsePublicUrl(value).href),
 })
 
@@ -205,8 +216,36 @@ export function apply(ctx: Context, config: Config): void {
   const handoffBrowser = config.openBrowser && !launchedThroughSsh(launchEnvironmentOf(ctx))
   /** The advertised root: the canonical `publicUrl`, or the listener's own origin. */
   const appRootUrl = (): string => publicUrl ?? ctx.webServer.getOrigin()
-  ctx.provide('webApp', { getAdvertisedUrl: appRootUrl } satisfies WebApp)
-  ctx.plugin(FrontendStatic, { distIndex: internals.resolveDistIndex() })
+  let keepAwakeChild: ChildProcess | undefined
+  if (config.keepAwake && process.platform === 'darwin') {
+    ctx.effect(() => {
+      const child = spawn('/usr/bin/caffeinate', ['-i', '-w', String(process.pid)], {
+        stdio: 'ignore',
+      })
+      child.unref()
+      keepAwakeChild = child
+      child.once('error', () => {
+        if (keepAwakeChild === child) keepAwakeChild = undefined
+      })
+      child.once('close', () => {
+        if (keepAwakeChild === child) keepAwakeChild = undefined
+      })
+      return () => {
+        if (keepAwakeChild === child) keepAwakeChild = undefined
+        if (child.exitCode === null && child.signalCode === null && !child.killed) {
+          try {
+            child.kill('SIGTERM')
+          } catch (_error: unknown) {
+            // Ignore already-exited caffeinate child during shutdown.
+          }
+        }
+      }
+    }, 'web-app: macOS keep-awake')
+  }
+  const isKeepAwakeActive = (): boolean =>
+    keepAwakeChild !== undefined && keepAwakeChild.exitCode === null && keepAwakeChild.signalCode === null
+  ctx.provide('webApp', { getAdvertisedUrl: appRootUrl, isKeepAwakeActive } satisfies WebApp)
+  ctx.use(FrontendStatic, { distIndex: internals.resolveDistIndex() })
   if (config.surfaceContext) {
     ctx.inject(['shellEnv'], (runtimeCtx) => {
       runtimeCtx.shellEnv.register({

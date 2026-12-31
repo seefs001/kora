@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
+import { IconSlidersTwoOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
 import type { ConversationContentProps, ConversationViewsProps, InputZone } from '../contract/slots.ts'
@@ -22,9 +24,14 @@ function NoConversationWidthControls() {
 export function ConversationContent(props: ConversationContentProps) {
   const {
     sessionId, phase, hero, useSession, useSessions, useSessionStatus,
-    useWorkspaces, useInput, useComposerBlock, useWorkspaceMark, renderSlot, renderSlotChain,
+    useWorkspaces, useInput, useComposerBlock, useWorkspaceMark, useMediaQuery, renderSlot, renderSlotChain,
     moveDraft, t, useFactorySlot,
   } = props
+  const narrowViewport = useMediaQuery('(max-width: 639px)')
+  const mobileHero = hero && narrowViewport && props.variant !== 'embedded'
+  const [heroOptionsOpen, setHeroOptionsOpen] = useState(false)
+  const [heroAuxCount, setHeroAuxCount] = useState(0)
+  const heroOptionsRef = useRef<HTMLDivElement>(null)
   const session = useSession(snapshot => snapshot)
   const Views = useFactorySlot('views', ConversationSessionView)
   const WidthControls = useFactorySlot('widthControls', NoConversationWidthControls)
@@ -115,6 +122,65 @@ export function ConversationContent(props: ConversationContentProps) {
   }, [pendingWorkspaceId, sessionWorkspaceId, workspacesPhase, pendingWorkspaceExists])
 
   const [compact, setCompact] = useState(false)
+  const heroCompact = compact || mobileHero
+
+  useEffect(() => {
+    setHeroOptionsOpen(false)
+  }, [sessionId, mobileHero])
+
+  useEffect(() => {
+    const el = heroOptionsRef.current
+    if (!hero || sessionId === undefined || el === null) {
+      setHeroAuxCount(0)
+      return
+    }
+    const measure = (): void => {
+      const items = Array.from(el.querySelectorAll<HTMLElement>(':scope > [data-slot] > [data-slot-item]'))
+        .filter(item =>
+          item.childElementCount > 0
+          && item.querySelector('[data-hero-primary]') === null
+          && item.querySelector('[data-hero-active]') === null,
+        )
+      setHeroAuxCount(items.length)
+      if (items.length === 0) setHeroOptionsOpen(false)
+    }
+    const observer = new MutationObserver(measure)
+    observer.observe(el, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-hero-primary', 'data-hero-active', 'hidden'],
+    })
+    measure()
+    return () => { observer.disconnect() }
+  }, [hero, sessionId])
+
+  useEffect(() => {
+    if (mobileHero || !heroOptionsOpen) return
+    const onPointerDown = (event: PointerEvent): void => {
+      const el = heroOptionsRef.current
+      const target = event.target instanceof Node ? event.target : null
+      if (el === null || target === null || el.contains(target)) return
+      if (target instanceof Element && target.closest('[role="dialog"], [role="menu"], [data-menu-popup], [popover]:popover-open') !== null) {
+        return
+      }
+      if (el.querySelector('[aria-expanded="true"]:not([data-hero-options-toggle])') !== null) return
+      setHeroOptionsOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      const el = heroOptionsRef.current
+      if (el?.querySelector('[aria-expanded="true"]:not([data-hero-options-toggle])') !== null) return
+      setHeroOptionsOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [mobileHero, heroOptionsOpen])
+
   const zone: InputZone | undefined =
     session === undefined || inputState === undefined ? undefined : { session, input: inputState, compact }
 
@@ -148,33 +214,85 @@ export function ConversationContent(props: ConversationContentProps) {
   )
 
   const heroWorkspaceRow = !hero ? null : (
-    <div className={css.heroWorkspaceRow}>
-      <WorkspaceChip
-        buttonRef={pickerAnchor}
-        label={chipTitle}
-        renderSlot={renderSlot}
-        // A mark describes this Session, so it shows only while the control names this Session's workspace: not on
-        // the placeholder, and not while a picked workspace is waiting for its own Session.
-        marked={marked && sessionId !== undefined && chipTitle !== undefined && !pendingWorkspaceExists}
-        menuOpen={pickerOpen}
-        onClick={toggleWorkspacePicker}
-        t={t}
-      />
-      {renderSlot('conversation.hero.workspace', {
-        open: pickerOpen,
-        anchorRef: pickerAnchor,
-        selectedId: pendingWorkspaceId ?? sessionWorkspaceId,
-        onPick: (workspaceId) => {
-          setPickerOpen(false)
-          setPendingWorkspaceId(workspaceId)
-          void props.onWorkspaceSelected(workspaceId, moveDraft).catch(() => {
-            setPendingWorkspaceId(current => current === workspaceId ? undefined : current)
-          })
-        },
-        onClose: () => { setPickerOpen(false) },
-      })}
+    <div
+      className={css.heroWorkspaceRow}
+      data-mobile-hero={mobileHero ? '' : undefined}
+      data-hero-options-folded={heroAuxCount > 0 && !heroOptionsOpen ? '' : undefined}
+      data-hero-options-open={heroAuxCount > 0 && heroOptionsOpen ? '' : undefined}
+    >
+      <div className={css.heroWorkspaceGroup}>
+        <WorkspaceChip
+          buttonRef={pickerAnchor}
+          label={chipTitle}
+          renderSlot={renderSlot}
+          // A mark describes this Session, so it shows only while the control names this Session's workspace: not on
+          // the placeholder, and not while a picked workspace is waiting for its own Session.
+          marked={marked && sessionId !== undefined && chipTitle !== undefined && !pendingWorkspaceExists}
+          menuOpen={pickerOpen}
+          onClick={toggleWorkspacePicker}
+          t={t}
+        />
+        {renderSlot('conversation.hero.workspace', {
+          open: pickerOpen,
+          anchorRef: pickerAnchor,
+          selectedId: pendingWorkspaceId ?? sessionWorkspaceId,
+          onPick: (workspaceId) => {
+            setPickerOpen(false)
+            setPendingWorkspaceId(workspaceId)
+            void props.onWorkspaceSelected(workspaceId, moveDraft).catch(() => {
+              setPendingWorkspaceId(current => current === workspaceId ? undefined : current)
+            })
+          },
+          onClose: () => { setPickerOpen(false) },
+        })}
+        {sessionId === undefined ? null : (
+          <div className={css.heroWorkspaceTrailing}>
+            {renderSlot('conversation.hero.workspace.trailing', { compact: heroCompact })}
+          </div>
+        )}
+      </div>
       {renderSlot('conversation.hero.agentPreset', {})}
-      {sessionId === undefined ? null : <div className={css.heroOptions}>{renderSlot('conversation.hero.options', {})}</div>}
+      {sessionId === undefined ? null : (
+        <div ref={heroOptionsRef} className={css.heroOptions}>
+          {renderSlot('conversation.hero.options', { compact: heroCompact })}
+          {heroAuxCount > 0 && (
+            mobileHero
+              ? (
+                <button
+                  type="button"
+                  className={css.heroOptionsToggle}
+                  data-hero-options-toggle=""
+                  aria-expanded={heroOptionsOpen}
+                  onClick={() => { setHeroOptionsOpen(open => !open) }}
+                >
+                  <IconSlidersTwoOutlineRegular size={14} />
+                  <span>{heroOptionsOpen ? t('hero.optionsClose') : t('hero.options')}</span>
+                  {!heroOptionsOpen && <span className={css.heroOptionsBadge}>{heroAuxCount}</span>}
+                </button>
+              )
+              : (
+                <Tooltip
+                  label={heroOptionsOpen ? t('hero.optionsClose') : t('hero.options')}
+                  side="bottom"
+                  delayMs={350}
+                  disabled={heroOptionsOpen}
+                  portal
+                >
+                  <button
+                    type="button"
+                    className={css.heroOptionsToggleDesktop}
+                    data-hero-options-toggle=""
+                    aria-label={heroOptionsOpen ? t('hero.optionsClose') : t('hero.options')}
+                    aria-expanded={heroOptionsOpen}
+                    onClick={() => { setHeroOptionsOpen(open => !open) }}
+                  >
+                    <IconSlidersTwoOutlineRegular size={14} />
+                  </button>
+                </Tooltip>
+              )
+          )}
+        </div>
+      )}
     </div>
   )
 
@@ -205,15 +323,17 @@ export function ConversationContent(props: ConversationContentProps) {
         // block keeps the model seat live because choosing a model is how the
         // user clears it.
         ? { blocked: composerBlock, placeholder: composerBlock.reason }
-        : hero ? { placeholder: t('placeholder.hero') } : {}),
+        : hero ? { placeholder: mobileHero ? t('placeholder.hero.compact') : t('placeholder.hero') } : {}),
   })
 
   const composerBar = (
-    <div className={clsx(css.composerStack, hero && css.composerHero)}>
+    <div className={clsx(css.composerStack, hero && css.composerHero, mobileHero && css.composerHeroMobile)}>
       {heroShellElement}
-      {heroWorkspaceRow}
-      {zone !== undefined && renderSlot('conversation.input.dock', zone)}
-      {inputBar}
+      <div className={clsx(mobileHero && css.composerHeroBottom)}>
+        {heroWorkspaceRow}
+        {zone !== undefined && renderSlot('conversation.input.dock', zone)}
+        {inputBar}
+      </div>
     </div>
   )
 

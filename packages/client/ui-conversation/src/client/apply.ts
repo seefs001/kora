@@ -353,6 +353,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       'conversation.hero.headline': { kind: 'hoc', scope: 'root', inline: true },
       'conversation.hero.workspace': { kind: 'single', scope: 'root' },
       'conversation.hero.workspace.mark': { kind: 'list', scope: 'session', inline: true },
+      'conversation.hero.workspace.trailing': { kind: 'list', scope: 'session' },
       'conversation.hero.agentPreset': { kind: 'single', scope: 'session-maybe' },
       'conversation.hero.options': { kind: 'list', scope: 'session' },
     },
@@ -458,6 +459,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
       'conversation.session.header.corner': { kind: 'single', scope: 'session' },
       'conversation.session.header.views.actions': { kind: 'list', scope: 'root' },
+      'conversation.session.header.views.trailing': { kind: 'list', scope: 'session' },
     },
     store: conversationStore,
     inject: (sessionId: SessionId, actions: BoundActions<typeof conversationStore>): ConversationSessionHeaderInjected => ({
@@ -596,11 +598,11 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     yield registerComposerBar()
   })
 
-  ctx.plugin(ConversationController, {
+  ctx.use(ConversationController, {
     input: inputHub,
     blocks: composerBlocks,
     maxConcurrentFileUploads: fileUploadLimit,
   })
-  ctx.plugin(todoDockEntry)
-  ctx.plugin(queueDockEntry)
+  ctx.use(todoDockEntry)
+  ctx.use(queueDockEntry)
 }

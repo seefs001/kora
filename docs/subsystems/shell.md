@@ -170,11 +170,11 @@ The `SANDBOX_UNAVAILABLE` error code (owned by the [sandbox seam](sandbox.md)) i
 
 ## Background processes: `ShellProcess`
 
-`start()` resolves with a handle after asynchronous launch preparation; cancellation or preparation failure rejects before publication. The handle has no id or owner. `dsh-tool-bash` adapts it into `ctx.jobs.start()` hooks; the generic runtime then owns job identity and lifecycle. `done` resolves when the underlying process settles and never rejects; a subprocess provider rejection becomes a `killed` process with a stage-neutral error on stderr. Reads remain valid after settlement, and sandbox facts are stamped before `done` resolves.
+`execute()` returns a handle after preparation. Caller cancellation or a preparation error rejects the call before publication. The handle has no job ID or owner. Both shell tools can register it with `ctx.jobs`. The job runtime owns the job identity and lifecycle. `done` resolves after the executor records the outcome and any sandbox facts. It never rejects. A provider failure sets the status to `killed` and leaves a note on stderr. Output remains readable after settlement.
 
 ```ts type-equiv
 /**
- * A background process handle returned by {@link ShellExecutor.start}. It is the
+ * A background process handle returned by {@link ShellExecutor.execute}. It is the
  * only access path; buffered output remains readable after exit. Composition
  * teardown (the subprocess service's disposal) kills running processes and
  * awaits {@link done}; an executor-only reload leaves them running.
@@ -232,7 +232,9 @@ interface ShellProcessRead {
 
 ## The service
 
-`ShellExecutor` owns `resolve`, foreground `run`, background-process `start`, and the `sandboxMode` capability fact. `dsh-bash-local` owns command defaulting, timeout/abort classification, the terminal environment, and the background read merge; managed-range termination, bounded collectors, spill files, credential scrubbing, and disposal quiescence are the [subprocess service](subprocess.md)'s. `dsh-tool-bash` owns model-facing rendering and adapts background handles into the [generic job runtime](jobs.md). `dsh-shell` owns the shell tools' shared exit-status contract: the exported `parseExitStatus`/`ParsedExitStatus` inverts the `[exit code: N]` / `[killed by signal: X]` markers `dsh-tool-bash`'s `renderResult` and `dsh-tool-pwsh`'s `renderPwshResult` append, and both tools' `presentResult` use it to split the rendered text into the terminal card's output body and its exit-status pill.
+`ShellExecutor` declares `resolve()` and `execute()` and reports `sandboxMode` and `program`. [`dsh-shell-local`](../../packages/shell/shell-local/README.md) resolves command settings, distinguishes timeout from caller cancellation, merges incremental reads and settles the handle. `dsh-bash-local` and `dsh-pwsh-local` select the executable, arguments and terminal environment. The [subprocess service](subprocess.md) scrubs inherited credentials, collects bounded output, manages spill files and stops and joins the process range on disposal.
+
+`dsh-tool-bash` and `dsh-tool-pwsh` render results for the model and register background handles with the [job runtime](jobs.md). Their `renderResult` and `renderPwshResult` functions append `[exit code: N]` or `[killed by signal: X]` when applicable. Both tools use `parseExitStatus` from `dsh-shell` in `presentResult` to separate the terminal card body from the exit status. `ParsedExitStatus` describes the result.
 
 ## Shell program identity
 
@@ -325,6 +327,30 @@ collect(execution: ToolExecution): DshEnvironment
  * @returns declarations sorted by environment variable name.
  */
 list(): BashEnvVariableInfo[]
+
+/**
+ * Register a per-session shell environment interceptor in FIFO order.
+ * Interceptors operate strictly on a per-invocation overlay without mutating `process.env`.
+ * Disposed automatically with the calling plugin fiber or when the returned disposer runs.
+ * @param interceptor - Synchronous or asynchronous environment overlay interceptor.
+ * @returns Synchronous disposer removing this interceptor.
+ */
+interceptEnv(interceptor: ShellEnvInterceptor): () => void
+
+/**
+ * Report whether any shell environment interceptors are currently registered.
+ * @returns `true` when at least one interceptor is active.
+ */
+hasInterceptors(): boolean
+
+/**
+ * Compute a step-scoped child environment overlay by scrubbing {@link DEFAULT_SCRUBBED_ENV_KEYS}
+ * (`NMEM_AGENT_ID`) and caller-specified `scrubKeys`, invoking registered interceptors in FIFO
+ * order, and layering optional `stepOverrides` without ever mutating global `process.env`.
+ * @param input - Session identity, target machine, cwd, optional base env, scrub keys, and step overrides.
+ * @returns Frozen overlay map, scrubbed key list, and materialized child environment.
+ */
+async resolveInterceptedEnv(input: ResolveInterceptedEnvInput): Promise<ResolvedShellEnvOverlay>
 ```
 
 Types: [DshEnvironment](subprocess.md) · [ToolExecution](tools.md)

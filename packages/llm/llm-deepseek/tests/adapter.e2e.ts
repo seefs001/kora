@@ -31,9 +31,9 @@ async function boot(models?: Messages.Options['models'], baseURL = Protocol.PUBL
   vi.stubEnv('DSH_HOME', home)
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
-  await ctx.plugin(LlmRuntime)
-  await ctx.plugin(DeepSeekAuth)
-  await ctx.plugin(Messages, {
+  await ctx.use(LlmRuntime)
+  await ctx.use(DeepSeekAuth)
+  await ctx.use(Messages, {
     baseURL,
     maxTokens: 4096,
     ...models === undefined ? {} : { models },
@@ -88,7 +88,7 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)('DeepSeek Messages real API', () 
 
   it('uploads, lists, retrieves, reuses, and replaces a deleted Files image across Messages requests', async () => {
     const ctx = await boot()
-    await ctx.plugin(LocalAttachments)
+    await ctx.use(LocalAttachments)
     const fetchImpl = globalThis.fetch
     const uploads: string[] = []
     const bodies: string[] = []
@@ -154,6 +154,7 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)('DeepSeek Messages real API', () 
     expect(bodies[3]).toContain(`"file_id":"${uploads[1]}"`)
     expect(bodies[3]).not.toContain('"type":"base64"')
   })
+
 
   it.each(['off', 'low', 'high', 'max'])('streams text with %s effort', async (effort) => {
     const ctx = await boot()

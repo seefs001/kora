@@ -58,16 +58,6 @@ Account login, credentials, and client-safe Remote operations.
 @Remote getBalance(client: AccountClientMetadata): Promise<AccountDetails['balance'] | null>
 
 /**
-/**
- * Open the chat-history export requests of the account signed in now. Host-only: a consumer that imports the
- * export requests it, then follows the task. Every request of one access is sent with the grant stored when the
- * access was opened, so a sequence of requests never continues with another account.
- * @param client - identity of the requesting UI, sent with each request.
- * @returns the requests; each answers null once that grant is replaced or removed.
- */
-openChatHistoryExport(client: AccountClientMetadata): ChatHistoryExportAccess
-
-/**
  * Read credentials for the configured embedded-page origin, bound to their account environment, and
  * pair them with the account ID from the last successful profile read; no profile request is made.
  * @returns a Host-only snapshot, or null while signed out or when the credential changed during the read.
@@ -75,14 +65,34 @@ openChatHistoryExport(client: AccountClientMetadata): ChatHistoryExportAccess
 async getPlatformSession(): Promise<PlatformSession | null>
 
 /**
- * Release the account credential for one request to `url` as the request
- * carries it, together with its invalidation, which runs on the account
- * service mounted when it is called, and the signal this service aborts
- * when it signs out of that credential. Host-only.
- * @param url - actual request destination or API base URL.
- * @returns the request credential, or undefined for other origins or a signed-out account.
+ * Authorize one request to a business API of `domain` with the stored sign-in. Host-only. The caller sends the
+ * request and reads the answer; a consumer of the model API asks `ctx.deepseekAuth` instead, which chooses
+ * between this sign-in and the API key.
+ * @param domain - the domain the request goes to.
+ * @param path - path and query under the domain's origin, starting with `/`.
+ * @param client - identity of the requesting UI, sent as client headers.
+ * @returns the endpoint, the request headers, the invalidation, and the withdrawal signal, or undefined while
+ *   signed out.
+ * @throws {PlatformAuthError} `protocol` for a path that leaves the domain's origin or a grant another Platform
+ *   issued, `storage` for an unreadable grant.
  */
-async resolveRequestCredential(url: string): Promise<AccountRequestCredential | undefined>
+async authorize( domain: AccountBizApiDomain, path: string, client: AccountClientMetadata, ): Promise<AccountBizApiAuthorization | undefined>
+
+/**
+ * Parse the response of an API that answers with the envelope `{ code, data: { biz_code, biz_data } }`, to one
+ * request sent with an authorization of {@link authorize}. Host-only. It serves the APIs that use this envelope:
+ * `authorize()` does not depend on it, and the caller of an API with another response format reads the response
+ * itself. The body is read up to 64 KiB and then released. A failure prints a diagnostic that names the request
+ * path and the failure and no response content. After a `rejected` result the caller invalidates the sign-in with
+ * the authorization's `reject()`.
+ * @param response - the response; its body is consumed or cancelled.
+ * @param signal - the signal the request was sent with; while it is cancelled, as opposed to timed out, a failure
+ *   prints no diagnostic.
+ * @returns `rejected` for HTTP 401 or code 40003, otherwise the business code and data.
+ * @throws {PlatformAuthError} `network` for another unsuccessful status, `protocol` for a body that cannot be read
+ *   or exceeds the limit and for an answer that is no envelope.
+ */
+parseApiResponse(response: Response, signal?: AbortSignal): Promise<AccountApiResponse>
 
 /**
  * Join an active attempt or start browser authorization.
@@ -154,6 +164,16 @@ Source: [`packages/account/deepseek-account/src/index.ts`](../../packages/accoun
 `ctx.deepseekAuth`: the two DeepSeek credential kinds behind one request-authorization operation.
 
 ```ts cordis-catalog
+/**
+ * Register the provider of one credential kind. Call it from within `ctx.effect()`. The API-key source is built
+ * into this service, so only another kind can be registered. `deepseek-auth/sources-changed` fires after the
+ * registration and after its disposal.
+ * @param source - the kind it provides and how it releases a credential for an endpoint.
+ * @returns the disposer removing the source.
+ * @throws {DeepSeekAuthError} code `DUPLICATE_SOURCE` when the kind already has a source.
+ */
+registerSource(source: DeepSeekAuthSource): () => void
+
 /**
  * Connect the deployment a model route plugin's settings name for one kind. Call it from within `ctx.effect()`.
  * @param kind - the kind the plugin's route bills.
@@ -242,6 +262,28 @@ Local grant removal has completed. After the listeners return, the `revoked` sig
 ```
 
 Source: [`packages/account/deepseek-account/src/index.ts`](../../packages/account/deepseek-account/src/index.ts)
+
+<a id="deepseek-auth-events"></a>
+
+### `deepseek-auth/*` events
+
+<a id="deepseek-authsources-changed--emit"></a>
+
+#### `deepseek-auth/sources-changed` — emit
+
+A credential source was registered with `ctx.deepseekAuth`, or its registration was disposed. Payload-free: consumers re-read `ctx.deepseekAuth.candidates()`. It does not report a credential being stored or removed; the credential store's own events report that.
+
+```ts cordis-catalog
+/**
+ * A credential source was registered with `ctx.deepseekAuth`, or its registration was disposed. Payload-free:
+ * consumers re-read `ctx.deepseekAuth.candidates()`. It does not report a credential being stored or removed;
+ * the credential store's own events report that.
+ * @mode emit
+ */
+'deepseek-auth/sources-changed'(): void
+```
+
+Source: [`packages/account/deepseek-auth/src/types.ts`](../../packages/account/deepseek-auth/src/types.ts)
 <!-- END GENERATED cordis-surface -->
 
 The account Service Definition exposes getState, getProfile, getBalance, getNotifications, getNotificationContent, reportNotificationEvent, startSignIn, cancelSignIn, signOut, watch, and Host-only resolveRequestCredential, registerRunningTaskReport, and getPlatformSession. The platform provider implements it with an AuthorizationFlow and a private GrantRecord. AccountView distinguishes stored presence from server validation; attempt IDs bind cancellation to one local flow. AccountUpdate carries a complete AccountView in state and a type of snapshot for initial or progress updates, or credentials-changed for credential writes and removal. Pending credential changes take priority over progress updates. See [the account package](../../packages/account/deepseek-account/README.md).

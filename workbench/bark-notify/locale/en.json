@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Bark notify",
+    "description": "Push Bark notifications when an agent asks a question, submits a plan, or requests approval."
+  }
+}

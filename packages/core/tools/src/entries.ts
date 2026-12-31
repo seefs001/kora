@@ -5,6 +5,7 @@ import { assertSupportedJsonSchema } from './json-schema.ts'
 import { RUN_CODE_NAME, ToolCompositionError } from './contracts.ts'
 import type { ToolDefinition } from './contracts.ts'
 import type { ToolRegistry } from './registry.ts'
+import type { ToolStep } from './step.ts'
 
 /** The read methods of a registry that another registry includes. */
 export type ToolSource = Pick<ToolRegistry, 'get' | 'getAll'>
@@ -88,6 +89,7 @@ export function collectToolCandidates(
  * @param sources - registries included in the place.
  * @param name - tool name to find.
  * @param scope - viewing scope passed to every included registry.
+ * @param toolStep - optional model step passed to every included registry.
  * @returns the definition, the conflicting definitions when several differ, or undefined.
  */
 export function findToolCandidate(
@@ -95,10 +97,11 @@ export function findToolCandidate(
   sources: Iterable<ToolSource>,
   name: string,
   scope: ScopeKey | undefined,
+  toolStep?: ToolStep,
 ): ToolCandidate | undefined {
   let found: ToolCandidate | undefined = own
   for (const source of sources) {
-    const definition = source.get(name, scope)
+    const definition = source.get(name, scope, toolStep)
     if (definition !== undefined) found = mergeToolCandidate(found, definition)
   }
   return found
@@ -222,11 +225,15 @@ export class ToolEntries {
    * Resolve one name.
    * @param name - tool name.
    * @param scope - viewing scope passed to included registries.
+   * @param toolStep - optional model step passed to included registries.
    * @returns the definition, or undefined.
    * @throws ToolCompositionError on conflicting candidates or an inclusion cycle.
    */
-  get(name: string, scope?: ScopeKey): ToolDefinition | undefined {
-    return resolveToolCandidate(name, this.resolve(() => findToolCandidate(this.own.get(name), this.sources.values(), name, scope)))
+  get(name: string, scope?: ScopeKey, toolStep?: ToolStep): ToolDefinition | undefined {
+    return resolveToolCandidate(
+      name,
+      this.resolve(() => findToolCandidate(this.own.get(name), this.sources.values(), name, scope, toolStep)),
+    )
   }
 
   /**

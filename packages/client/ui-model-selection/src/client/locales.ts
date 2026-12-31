@@ -34,6 +34,18 @@ export const zh = {
   'search.empty': '没有匹配的模型。',
   'empty.models': '暂无可用模型',
   'empty.efforts': '当前模型未提供推理等级。',
+  'subagent.label': '子代理模型记录',
+  'subagent.scope': '仅记录',
+  'subagent.readOnly': '只读：由主代理决定。',
+  'subagent.unrecorded': '尚未记录模型',
+  'serviceTier.speed': '速度档位',
+  'serviceTier.default': '标准',
+  'serviceTier.fast': '快速',
+  'serviceTier.ultrafast': '极速',
+  'serviceTier.fastOn': '快速模式已开启',
+  'serviceTier.fastOff': '快速模式已关闭',
+  'serviceTier.saving': '正在保存速度档位…',
+  'serviceTier.failed': '保存速度档位失败：',
 } satisfies Record<string, string>
 
 /** The model namespace key union. */
@@ -65,6 +77,18 @@ export const en = {
   'search.empty': 'No matching models.',
   'empty.models': 'No models available.',
   'empty.efforts': 'This model provides no reasoning effort levels.',
+  'subagent.label': 'Recorded subagent model',
+  'subagent.scope': 'Record only',
+  'subagent.readOnly': 'Read-only: controlled by the parent agent.',
+  'subagent.unrecorded': 'Model not recorded yet',
+  'serviceTier.speed': 'Service tier',
+  'serviceTier.default': 'Standard',
+  'serviceTier.fast': 'Fast',
+  'serviceTier.ultrafast': 'Ultrafast',
+  'serviceTier.fastOn': 'Fast mode enabled',
+  'serviceTier.fastOff': 'Fast mode disabled',
+  'serviceTier.saving': 'Saving service tier…',
+  'serviceTier.failed': 'Failed to save service tier: ',
 } satisfies Record<ModelKey, string>
 
 /** Japanese copy, checked against the English keys. */
@@ -93,6 +117,18 @@ export const ja = {
   'search.empty': '一致するモデルがありません。',
   'empty.models': '利用可能なモデルがありません。',
   'empty.efforts': 'このモデルには推論強度の設定がありません。',
+  'subagent.label': '記録されたサブエージェントモデル',
+  'subagent.scope': '記録のみ',
+  'subagent.readOnly': '読み取り専用：親エージェントが制御します。',
+  'subagent.unrecorded': 'モデルは未記録です',
+  'serviceTier.speed': '速度ティア',
+  'serviceTier.default': '標準',
+  'serviceTier.fast': '高速',
+  'serviceTier.ultrafast': '超高速',
+  'serviceTier.fastOn': '高速モード有効',
+  'serviceTier.fastOff': '高速モード無効',
+  'serviceTier.saving': '速度ティアを保存中…',
+  'serviceTier.failed': '速度ティアの保存に失敗しました: ',
 } satisfies Record<keyof typeof en, string>
 
 /** Spanish dictionary, checked against the English keys. */
@@ -121,6 +157,18 @@ export const es = {
   'search.empty': 'No hay modelos coincidentes.',
   'empty.models': 'No hay modelos disponibles.',
   'empty.efforts': 'Este modelo no proporciona niveles de esfuerzo de razonamiento.',
+  'subagent.label': 'Modelo de subagente registrado',
+  'subagent.scope': 'Solo registro',
+  'subagent.readOnly': 'Solo lectura: controlado por el agente principal.',
+  'subagent.unrecorded': 'Modelo aún no registrado',
+  'serviceTier.speed': 'Nivel de velocidad',
+  'serviceTier.default': 'Estándar',
+  'serviceTier.fast': 'Rápido',
+  'serviceTier.ultrafast': 'Ultrarrápido',
+  'serviceTier.fastOn': 'Modo rápido activado',
+  'serviceTier.fastOff': 'Modo rápido desactivado',
+  'serviceTier.saving': 'Guardando nivel de velocidad…',
+  'serviceTier.failed': 'Error al guardar el nivel de velocidad: ',
 } satisfies Record<keyof typeof en, string>
 
 /** French dictionary, checked against the English keys. */
@@ -149,6 +197,18 @@ export const fr = {
   'search.empty': 'Aucun modèle correspondant.',
   'empty.models': 'Aucun modèle disponible.',
   'empty.efforts': 'Ce modèle ne fournit aucun niveau d’effort de raisonnement.',
+  'subagent.label': 'Modèle de sous-agent enregistré',
+  'subagent.scope': 'Enregistrement uniquement',
+  'subagent.readOnly': "Lecture seule : contrôlé par l'agent parent.",
+  'subagent.unrecorded': 'Modèle non encore enregistré',
+  'serviceTier.speed': 'Niveau de vitesse',
+  'serviceTier.default': 'Standard',
+  'serviceTier.fast': 'Rapide',
+  'serviceTier.ultrafast': 'Ultrarapide',
+  'serviceTier.fastOn': 'Mode rapide activé',
+  'serviceTier.fastOff': 'Mode rapide désactivé',
+  'serviceTier.saving': 'Enregistrement du niveau de vitesse…',
+  'serviceTier.failed': "Échec de l'enregistrement du niveau de vitesse : ",
 } satisfies Record<keyof typeof en, string>
 
 /** German dictionary, checked against the English keys. */
@@ -177,6 +237,18 @@ export const de = {
   'search.empty': 'Keine passenden Modelle.',
   'empty.models': 'Keine Modelle verfügbar.',
   'empty.efforts': 'Dieses Modell liefert keine Argumentationsaufwandsstufen.',
+  'subagent.label': 'Aufgezeichnetes Subagent-Modell',
+  'subagent.scope': 'Nur Aufzeichnung',
+  'subagent.readOnly': 'Schreibgeschützt: vom übergeordneten Agenten gesteuert.',
+  'subagent.unrecorded': 'Modell noch nicht aufgezeichnet',
+  'serviceTier.speed': 'Geschwindigkeitsstufe',
+  'serviceTier.default': 'Standard',
+  'serviceTier.fast': 'Schnell',
+  'serviceTier.ultrafast': 'Ultraschnell',
+  'serviceTier.fastOn': 'Schnellmodus aktiviert',
+  'serviceTier.fastOff': 'Schnellmodus deaktiviert',
+  'serviceTier.saving': 'Geschwindigkeitsstufe wird gespeichert…',
+  'serviceTier.failed': 'Speichern der Geschwindigkeitsstufe fehlgeschlagen: ',
 } satisfies Record<keyof typeof en, string>
 
 /** Russian dictionary, checked against the English keys. */
@@ -205,6 +277,18 @@ export const ru = {
   'search.empty': 'Нет подходящих моделей.',
   'empty.models': 'Нет доступных моделей.',
   'empty.efforts': 'У этой модели нет уровней рассуждений.',
+  'subagent.label': 'Записанная модель субагента',
+  'subagent.scope': 'Только запись',
+  'subagent.readOnly': 'Только чтение: управляется основным агентом.',
+  'subagent.unrecorded': 'Модель ещё не записана',
+  'serviceTier.speed': 'Режим скорости',
+  'serviceTier.default': 'Стандартный',
+  'serviceTier.fast': 'Быстрый',
+  'serviceTier.ultrafast': 'Сверхбыстрый',
+  'serviceTier.fastOn': 'Быстрый режим включён',
+  'serviceTier.fastOff': 'Быстрый режим выключен',
+  'serviceTier.saving': 'Сохранение режима скорости…',
+  'serviceTier.failed': 'Не удалось сохранить режим скорости: ',
 } satisfies Record<keyof typeof en, string>
 
 /** Portuguese dictionary, checked against the English keys. */
@@ -233,4 +317,16 @@ export const pt = {
   'search.empty': 'Não há modelos correspondentes.',
   'empty.models': 'Nenhum modelo disponível.',
   'empty.efforts': 'Este modelo não fornece níveis de esforço de raciocínio.',
+  'subagent.label': 'Modelo de subagente registrado',
+  'subagent.scope': 'Somente registro',
+  'subagent.readOnly': 'Somente leitura: controlado pelo agente principal.',
+  'subagent.unrecorded': 'Modelo ainda não registrado',
+  'serviceTier.speed': 'Nível de velocidade',
+  'serviceTier.default': 'Padrão',
+  'serviceTier.fast': 'Rápido',
+  'serviceTier.ultrafast': 'Ultrarrápido',
+  'serviceTier.fastOn': 'Modo rápido ativado',
+  'serviceTier.fastOff': 'Modo rápido desativado',
+  'serviceTier.saving': 'Salvando nível de velocidade…',
+  'serviceTier.failed': 'Falha ao salvar o nível de velocidade: ',
 } satisfies Record<keyof typeof en, string>

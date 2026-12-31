@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Quick /btw",
+    "description": "Ask quick /btw side questions reusing the main chat prefix cache, with automatic read-only DSH-FS archiving."
+  }
+}

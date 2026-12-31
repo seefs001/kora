@@ -5,7 +5,9 @@
  * @module @deepseek-ai/dsh-api-workspace-files/scope-auth
  */
 
-import { posix, win32 } from 'node:path'
+import { existsSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { FileSystem, FsTarget } from '@deepseek-ai/dsh-fs'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
@@ -42,6 +44,104 @@ export interface WorkspaceFileScope {
 
 /** The byte no path or text page may carry. */
 export const NUL = String.fromCharCode(0)
+
+const DSH_FS_URI_RE = /^dshfs:\/\/(fs|ro|run)(?:\/(.*))?$/u
+const HUB_DSH_FS_PREFIX_RE = /^\/__dsh_hub__\/(fs|ro|run)(?:\/(.*))?$/u
+const TILDE_DSH_FS_RE = /^~[/\\]\.dsh[/\\](fs|ro|run)(?:[/\\](.*))?$/u
+
+/** Physical resolution of a Hub-authoritative DSH-FS URI or `~/.dsh/{fs,ro,run}` path. */
+export interface ResolvedSpecialPath {
+  readonly kind: 'dshfs'
+  readonly areaRoot: string
+  readonly path: string
+}
+
+function resolveDshFsAreaRoot(ctx: Context, area: 'fs' | 'ro' | 'run'): string {
+  const dshFs = (ctx as unknown as { readonly get?: (key: string) => unknown }).get?.('dshFs') as
+    | { readonly roots?: { readonly fsRoot?: string; readonly roRoot?: string; readonly runRoot?: string } }
+    | undefined
+  const configured = area === 'fs'
+    ? dshFs?.roots?.fsRoot
+    : area === 'ro'
+      ? dshFs?.roots?.roRoot
+      : dshFs?.roots?.runRoot
+  if (typeof configured === 'string' && configured.trim().length > 0) return resolve(configured)
+  const envHome = process.env['DSH_HOME']
+  const dshHome = typeof envHome === 'string' && envHome.trim().length > 0
+    ? resolve(envHome)
+    : join(homedir(), '.dsh')
+  return join(dshHome, area)
+}
+
+function isWithinLocalRoot(rootDir: string, targetPath: string): boolean {
+  const rel = relative(rootDir, targetPath)
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+}
+
+function resolveExistingAncestorRealpath(targetPath: string): string {
+  let cursor = targetPath
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor)
+    if (parent === cursor) break
+    cursor = parent
+  }
+  return existsSync(cursor) ? realpathSync(cursor) : cursor
+}
+
+/**
+ * Translate a `dshfs://(fs|ro|run)/...` URI, `/__dsh_hub__/(fs|ro|run)/...` virtual path,
+ * or local `~/...` home-relative path into a verified Hub physical path.
+ * @param ctx - Host context carrying optional `dshFs` root overrides.
+ * @param rawPath - Wire path or DSH-FS URI.
+ * @param sessionId - Optional owning Session ID used to expand `dshfs://run/(scratch|view)/...`.
+ * @param pathField - Request field name for bad-request errors.
+ * @returns Resolved physical Hub path, or `undefined` for ordinary workspace paths.
+ */
+export function resolveSpecialHubPath(
+  ctx: Context,
+  rawPath: string,
+  sessionId?: string,
+  pathField = 'path',
+): ResolvedSpecialPath | undefined {
+  if (rawPath.includes(NUL)) {
+    throw new RemoteError('gateway/bad-request', `${pathField} must be an absolute path`, {})
+  }
+  const dshMatch = DSH_FS_URI_RE.exec(rawPath) ?? HUB_DSH_FS_PREFIX_RE.exec(rawPath) ?? TILDE_DSH_FS_RE.exec(rawPath)
+  if (dshMatch !== null) {
+    const area = dshMatch[1] as 'fs' | 'ro' | 'run'
+    const rawRest = (dshMatch[2] ?? '').replace(/\\/gu, '/')
+    const segments: string[] = []
+    for (const part of rawRest.split('/')) {
+      if (part === '' || part === '.') continue
+      if (part === '..') {
+        throw new RemoteError('gateway/bad-request', `${pathField} contains invalid DSH-FS traversal`, {})
+      }
+      segments.push(part)
+    }
+    const areaRoot = resolveDshFsAreaRoot(ctx, area)
+    const canonicalAreaRoot = existsSync(areaRoot) ? realpathSync(areaRoot) : areaRoot
+    let relSegments = segments
+    if (area === 'run' && (segments[0] === 'scratch' || segments[0] === 'view')) {
+      const safeSession = typeof sessionId === 'string' && sessionId.trim().length > 0
+        ? sessionId.trim().replace(/[^A-Za-z0-9._-]+/gu, '_')
+        : ''
+      if (safeSession.length === 0) {
+        throw new RemoteError('gateway/bad-request', `${pathField} requires a Session scope for dshfs://run/`, {})
+      }
+      relSegments = [safeSession, ...segments]
+    }
+    const joined = relSegments.length > 0 ? resolve(canonicalAreaRoot, ...relSegments) : canonicalAreaRoot
+    if (!isWithinLocalRoot(canonicalAreaRoot, joined)) {
+      throw new RemoteError('workspace-file/outside-workspace', `"${rawPath}" is outside DSH-FS`, { path: rawPath })
+    }
+    const ancestorReal = resolveExistingAncestorRealpath(joined)
+    if (existsSync(areaRoot) && !isWithinLocalRoot(canonicalAreaRoot, ancestorReal)) {
+      throw new RemoteError('workspace-file/outside-workspace', `"${rawPath}" is outside DSH-FS`, { path: rawPath })
+    }
+    return { kind: 'dshfs', areaRoot: canonicalAreaRoot, path: joined }
+  }
+  return undefined
+}
 
 /** Refuse a wire path that is not absolute in POSIX, Windows drive, or UNC syntax, or that carries a NUL byte. */
 function assertAbsolutePath(path: string, name: string): void {

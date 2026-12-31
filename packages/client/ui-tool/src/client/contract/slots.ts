@@ -10,14 +10,18 @@ import type {
 import type { MessageImageLoader, MessageImageSource } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions/types'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
-import type { ToolFileInjected } from '../tool/file-menu.ts'
+
+/** File paths are resolved when a gesture begins, not when the Slot is mounted. */
+export interface ToolFileInjected {
+  /** Resolve an argument from the live Session directory. @param path - Recorded path. @returns Host path. */
+  resolveFilePath: (path: string) => string
+  /** Read the active non-local execution host id at gesture time. */
+  resolveFileHost?: () => string | undefined
+}
 
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface SlotMap {
-    /**
-     * Key by wire name, including custom tools; a typo never renders. Unclaimed keys use the generic row.
-     * Use `key: '<tool name>'` to replace the view; phase data has `name` and lazy, possibly partial `args`.
-     */
+    /** Key by wire tool name to replace the generic row; phase data has `name` and possibly partial `args`. */
     'tool.call.toolview': {
       kind: 'keyed'
       scope: 'session'
@@ -37,7 +41,26 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      * slot.
      */
     'tool.call.images': { kind: 'single'; scope: 'session'; owner: ToolImagesOwnerProps }
+    /**
+     * Facts about one call that another feature owns, such as a review
+     * verdict. The call tree supplies the entries, ordered by `order` and
+     * then by registration order, to the accessory seat of the call's row:
+     * after the summary line and outside its disclosure target. A view built
+     * on `DisclosureRow` shows them without placing anything; a view with
+     * other row markup shows none. A program call's row is its header row.
+     * Entries render a compact inline element no taller than that line, or
+     * nothing.
+     */
+    'tool.call.annotation': { kind: 'list'; scope: 'session'; inline: true; owner: ToolCallAnnotationOwnerProps }
   }
+}
+
+/** Identity of the call an annotation describes. */
+export interface ToolCallAnnotationOwnerProps {
+  /** Call identity, the same id the Session log records. */
+  callId: string
+  /** Wire Tool name. */
+  toolName: string
 }
 
 /** Owner currency of the Tool image gallery slot: references plus the loader. */
@@ -52,7 +75,7 @@ export interface ToolImagesOwnerProps {
 
 /** Standard owner currency supplied to every atomic Tool view. */
 export interface ToolCallCommonProps {
-  /** Stable Hook; each invocation owns its open state and subscribes to enclosing-Turn resets. */
+  /** Hook owning open state and subscribing to Turn resets. */
   useDisclosure: UseDisclosure
   /** Call identity, stable across all stages. */
   callId: string
@@ -64,7 +87,7 @@ export interface ToolCallCommonProps {
   home?: string | undefined
   /** Open an argument path at its optional requested line. */
   openFile: (path: string, options?: OpenFileOptions) => void
-  /** Chat-supplied, Gateway-authorized loader for durable images; Tool views do not manage attachment URLs. */
+  /** Gateway-authorized loader for durable images. */
   loadImage: MessageImageLoader
   /** Inspect this call in the trajectory view when available. */
   inspect?: (() => void) | undefined
@@ -149,6 +172,6 @@ export type ToolHostInfoInjected = {
 
 /** Full props of the Tool call-tree renderer registered as a tool-call Chat Node. */
 export type ToolTreeProps = PropsRuntime<'conversation.chat.node', 'tool-call'>
-  & PropsRenderSlots<'tool.call.toolview'>
+  & PropsRenderSlots<'tool.call.toolview' | 'tool.call.annotation'>
   & PropsLocale<'conversation'>
   & InjectFace<ToolHostInfoInjected & ToolFileInjected>

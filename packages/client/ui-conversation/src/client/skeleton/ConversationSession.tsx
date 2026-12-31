@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, startTransition } from 'react'
 import clsx from 'clsx'
-import { Button, IconEllipsisOutlineRegular, Menu, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, IconEllipsisOutlineRegular, IconSlidersTwoOutlineRegular, Menu, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
 import type { SessionListState, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
@@ -22,10 +23,10 @@ export type ConversationSessionHeaderProps = ConversationSessionHeaderSlotProps
 type ViewsMoreMenuProps =
   Omit<ConversationViewActionsOwnerProps, 'onDismiss'>
   & Pick<ConversationSessionHeaderSlotProps, 'renderSlot'>
-  & { readonly label: string; readonly current: boolean }
+  & { readonly label: string; readonly current: boolean; readonly narrow?: boolean }
 
 /** The View tab row's More launcher; its menu rows come from `conversation.session.header.views.actions`. */
-function ViewsMoreMenu({ label, current, entries, onOpen, onPinnedChange, renderSlot }: ViewsMoreMenuProps) {
+function ViewsMoreMenu({ label, current, narrow = false, entries, onOpen, onPinnedChange, renderSlot }: ViewsMoreMenuProps) {
   const [open, setOpen] = useState(false)
   const onDismiss = useCallback((): void => { setOpen(false) }, [])
   const toggleMenu = useCallback((): void => { setOpen(value => !value) }, [])
@@ -35,7 +36,7 @@ function ViewsMoreMenu({ label, current, entries, onOpen, onPinnedChange, render
         <Tooltip label={label} portal>
           <Button size="sm" className={clsx(css.viewsMore, current && css.viewsMoreActive)} aria-label={label} aria-haspopup="menu" aria-expanded={open}
             onClick={toggleMenu}>
-            <IconEllipsisOutlineRegular size={13} />
+            {narrow ? <IconSlidersTwoOutlineRegular size={13} /> : <IconEllipsisOutlineRegular size={13} />}
           </Button>
         </Tooltip>
       )}>
@@ -122,8 +123,9 @@ function equalBreadcrumbs(left: readonly Breadcrumb[], right: readonly Breadcrum
  */
 export function ConversationSessionHeader({
   sessionId, hideChrome, useSessions, useConversationViews, useStore,
-  renderSlot, renderFactorySlot, open, useContextMenu, selectView, setPinned, t, useEntryPins, useEntryActions,
+  renderSlot, renderFactorySlot, open, useContextMenu, useMediaQuery, selectView, setPinned, t, useEntryPins, useEntryActions,
 }: ConversationSessionHeaderProps) {
+  const narrowHeader = useMediaQuery('(max-width: 639px)')
   const { getTriggerProps } = useContextMenu()
   const tabs = useConversationViews(value => value)
   const selectedId = useStore(s => s.view)
@@ -267,6 +269,7 @@ export function ConversationSessionHeader({
             <ViewsMoreMenu
               label={t('session.moreViews')}
               current={currentInMore}
+              narrow={narrowHeader}
               entries={moreTabs.map(viewTab => ({
                 id: viewTab.id, label: viewTab.label,
                 pinned: !unpinned.includes(viewTab.id), active: viewTab.id === active?.id,
@@ -276,6 +279,9 @@ export function ConversationSessionHeader({
               renderSlot={renderSlot}
             />
           )}
+          <div className={css.tabsTrailing} data-conversation-tabs-trailing="">
+            {renderSlot('conversation.session.header.views.trailing', {})}
+          </div>
         </div>
       )}
     </>

@@ -9,7 +9,7 @@
  */
 
 import type { Branded } from '@deepseek-ai/dsh-brand'
-import type { HubId } from './pairing.ts'
+import type { DaemonPermission, HubId } from './pairing.ts'
 import type {
   DaemonSandboxCapability,
   Ed25519PublicKeyB64,
@@ -145,6 +145,9 @@ export type DirectAttachScope =
     readonly readOnly: boolean
   }
 
+/** Fast-path direct transport endpoint kinds permitted by a {@link DirectAttachTicket}. */
+export type DirectAttachEndpointKind = 'local_ipc' | 'tailscale_direct' | 'lan_direct'
+
 /** Signed payload inside a short-lived {@link DirectAttachTicket}. */
 export interface DirectAttachTicketPayload {
   /** Schema version marker. */
@@ -162,7 +165,7 @@ export interface DirectAttachTicketPayload {
   /** Strictly scoped PTY or workspace-file target. */
   readonly scope: DirectAttachScope
   /** Fast-path carrier kinds permitted for this ticket (never widens beyond local/direct). */
-  readonly allowedEndpoints: readonly ('local_ipc' | 'tailscale_direct' | 'lan_direct')[]
+  readonly allowedEndpoints: readonly DirectAttachEndpointKind[]
   /** Ticket issuance timestamp in Unix milliseconds. */
   readonly issuedAtMs: number
   /** Ticket expiration timestamp in Unix milliseconds. */
@@ -924,4 +927,86 @@ export function evaluatePolicyPathAccess(
   }
 
   return { allowed: false, reason: 'outside_write_paths', normalizedPath: normalizedTarget }
+}
+
+const RPC_METHOD_EXACT_PERMISSIONS: Readonly<Record<string, DaemonPermission>> = {
+  'fs.read': 'fs.read',
+  'fs.readFile': 'fs.read',
+  'fs.stat': 'fs.read',
+  'fs.listDir': 'fs.read',
+  'fs.readdir': 'fs.read',
+  'fs.search': 'fs.read',
+  'spill.read': 'fs.read',
+  'spill.readChunk': 'fs.read',
+  'spill.stat': 'fs.read',
+  'fs.write': 'fs.write',
+  'fs.writeFile': 'fs.write',
+  'fs.patch': 'fs.write',
+  'fs.mkdir': 'fs.write',
+  'fs.rm': 'fs.write',
+  'fs.rename': 'fs.write',
+  'spill.write': 'fs.write',
+  'spill.delete': 'fs.write',
+  'spill.release': 'fs.write',
+  'git.probeFact': 'git.read',
+  'git.status': 'git.read',
+  'git.diff': 'git.read',
+  'git.branches': 'git.read',
+  'git.patchExport': 'git.read',
+  'git.checkout': 'git.write',
+  'git.exec': 'git.write',
+}
+
+const RPC_DOMAIN_PREFIX_PERMISSIONS: readonly (readonly [string, DaemonPermission])[] = [
+  ['subprocess.', 'subprocess.exec'],
+  ['sandbox.', 'sandbox.run'],
+  ['worktree.', 'worktree.manage'],
+  ['pty.', 'pty.attach'],
+  ['lsp.', 'lsp.run'],
+  ['mcp.', 'mcp.stdio'],
+  ['ptc.', 'ptc.eval'],
+  ['jobs.', 'jobs.manage'],
+  ['acp.', 'acp.run'],
+]
+
+const UNSAFE_GIT_REF_META_RE = /[\s\\;|&$`]/u
+
+/**
+ * Map an Execution World RPC method name to the required {@link DaemonPermission}
+ * that must appear in the machine's `permissionCeiling`.
+ * Returns `undefined` for unrecognized methods so callers can fail closed.
+ * @param method - Execution World RPC method name (e.g. `fs.read`, `git.checkout`, `pty.spawn`).
+ * @returns Required {@link DaemonPermission}, or `undefined` if the method is unknown.
+ */
+export function requiredPermissionForRpcMethod(method: string): DaemonPermission | undefined {
+  if (Object.hasOwn(RPC_METHOD_EXACT_PERMISSIONS, method)) {
+    return RPC_METHOD_EXACT_PERMISSIONS[method]
+  }
+  for (const [prefix, permission] of RPC_DOMAIN_PREFIX_PERMISSIONS) {
+    if (method.startsWith(prefix) && method.length > prefix.length) {
+      return permission
+    }
+  }
+  return undefined
+}
+
+/**
+ * Validate whether a candidate Git ref, branch name, or revision range is safe to pass
+ * as a positional argument to `git` without option injection, path traversal, or shell metacharacters.
+ * Rejects empty strings, values longer than 256 characters, leading `-` or `/`,
+ * whitespace, ASCII control characters (`0x00..0x1f`, `0x7f`), `../`, backslashes,
+ * and shell metacharacters (`;`, `|`, `&`, `$`, `` ` ``).
+ * @param value - Candidate Git ref or revision range (e.g. `HEAD`, `HEAD~1`, `origin/main`, `main..HEAD`).
+ * @returns `true` only when `value` satisfies all Git ref safety constraints.
+ */
+export function isSafeGitRef(value: string): boolean {
+  if (value.length === 0 || value.length > 256) return false
+  if (value.startsWith('-') || value.startsWith('/')) return false
+  if (value === '..' || value.includes('../') || value.endsWith('/..')) return false
+  if (UNSAFE_GIT_REF_META_RE.test(value)) return false
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return false
+  }
+  return true
 }

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Wait, what? Reply explanations",
+    "description": "Adds a Wait, what? button beside completed replies to explain them in a dialog using an isolated model call."
+  }
+}

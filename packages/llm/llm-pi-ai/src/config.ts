@@ -260,6 +260,11 @@ export interface Config {
    * and registers them the moment a settings section supplies profiles.
    */
   providers: Volatile<Record<string, PiAiProviderProfile>>
+  /**
+   * Optional per-model OpenAI Responses `service_tier` overrides (`priority` or `ultrafast`),
+   * keyed by `<provider>/<model>`.
+   */
+  serviceTiers?: Volatile<Record<string, 'priority' | 'ultrafast'>>
 }
 
 /** Plain options accepted by the provider resolver. */
@@ -401,6 +406,7 @@ const profile = z.object({
 /** Runtime schema for {@link Config}. */
 export const Config = z.object({
   providers: z.dict(profile).default({}).volatile(),
+  serviceTiers: z.dict(z.union(['priority', 'ultrafast'])).default({}).volatile(),
 })
 
 /** Field schemas of one route's profile, which an entry of the `providers` dict and a provider row share. */

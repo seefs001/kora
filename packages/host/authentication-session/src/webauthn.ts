@@ -77,6 +77,10 @@ export interface PendingPasskeyChallenge {
   readonly sessionId?: string
   /** User `authEpoch` snapshot captured when registration options were issued. */
   readonly authEpoch?: number
+  /** TOTP step verified during registration options re-authentication (bound to this single-use ceremony). */
+  readonly reauthTotpStep?: number
+  /** Domain-separated SHA-256 hash of a recovery code consumed during registration options re-authentication. */
+  readonly reauthRecoveryHash?: string
   /** Expiration timestamp in Unix milliseconds. */
   readonly expiresAt: number
 }
@@ -813,6 +817,8 @@ export class PasskeyChallengeStore {
     readonly username?: string
     readonly sessionId?: string
     readonly authEpoch?: number
+    readonly reauthTotpStep?: number
+    readonly reauthRecoveryHash?: string
     readonly nowMs?: number
   }): PendingPasskeyChallenge {
     const now = input.nowMs ?? Date.now()
@@ -830,6 +836,8 @@ export class PasskeyChallengeStore {
       ...(input.username === undefined ? {} : { username: input.username }),
       ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
       ...(input.authEpoch === undefined ? {} : { authEpoch: input.authEpoch }),
+      ...(input.reauthTotpStep === undefined ? {} : { reauthTotpStep: input.reauthTotpStep }),
+      ...(input.reauthRecoveryHash === undefined ? {} : { reauthRecoveryHash: input.reauthRecoveryHash }),
       expiresAt: now + this.ttlMs,
     }
     this.entries.set(challenge, entry)

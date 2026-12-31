@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Wait, what? 回复解释",
+    "description": "在已完成回复旁添加「Wait, what?」按钮，用独立模型在弹窗中解释该回复，不写入主对话。"
+  }
+}

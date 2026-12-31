@@ -238,6 +238,11 @@ export class CordisDaemonRegistryService extends Service implements DaemonRegist
     return this.broker.invoke(machineId, method, params, opts)
   }
 
+  /**
+   * List registered daemon machines optionally filtered by status or tag.
+   * @param filter - Optional status/tag filter.
+   * @returns Matching machine nodes.
+   */
   listMachines(filter?: {
     readonly status?: MachineOnlineStatus
     readonly tag?: string
@@ -245,18 +250,40 @@ export class CordisDaemonRegistryService extends Service implements DaemonRegist
     return this.broker.listMachines(filter)
   }
 
+  /**
+   * Look up one paired machine node by identifier.
+   * @param machineId - Target machine identifier.
+   * @returns Matching machine node, or `undefined`.
+   */
   getMachine(machineId: MachineId): MachineNode | undefined {
     return this.broker.getMachine(machineId)
   }
 
+  /**
+   * Register a sandbox provider implementation with the broker.
+   * @param provider - Sandbox provider contract instance.
+   * @returns Disposer unregistering the provider.
+   */
   registerSandboxProvider(provider: SandboxProviderContract): CoreDisposer {
     return this.broker.registerSandboxProvider(provider)
   }
 
+  /**
+   * Retrieve a registered sandbox provider by id.
+   * @param providerId - Provider identifier.
+   * @returns Matching provider, or `undefined`.
+   */
   getSandboxProvider(providerId: string): SandboxProviderContract | undefined {
     return this.broker.getSandboxProvider(providerId)
   }
 
+  /**
+   * Dispatch a signed Execution World RPC request to a paired daemon.
+   * @param machineId - Target machine identifier.
+   * @param request - Signed execution-world RPC payload.
+   * @param signal - Optional cancellation signal.
+   * @returns Discriminated RPC response.
+   */
   dispatchRpc(
     machineId: MachineId,
     request: ExecutionWorldRpcRequest,
@@ -265,6 +292,14 @@ export class CordisDaemonRegistryService extends Service implements DaemonRegist
     return this.broker.dispatchRpc(machineId, request, signal)
   }
 
+  /**
+   * Open a streaming Execution World RPC call against a paired daemon.
+   * @param machineId - Target machine identifier.
+   * @param request - Signed execution-world RPC payload.
+   * @param onEvent - Stream event callback.
+   * @param signal - Optional cancellation signal.
+   * @returns Final RPC response.
+   */
   openRpcStream(
     machineId: MachineId,
     request: ExecutionWorldRpcRequest,
@@ -274,20 +309,58 @@ export class CordisDaemonRegistryService extends Service implements DaemonRegist
     return this.broker.openRpcStream(machineId, request, onEvent, signal)
   }
 
+  /**
+   * Sign and issue a scoped {@link ExecutionPolicyEnvelope} for a daemon RPC.
+   * @param input - Policy scope, grant tier, and TTL inputs.
+   * @returns Signed policy envelope.
+   */
   issuePolicyEnvelope(input: IssuePolicyEnvelopeInput): Promise<ExecutionPolicyEnvelope> {
     return this.broker.issuePolicyEnvelope(input)
   }
 
+  /**
+   * Mint a short-lived signed {@link DirectAttachTicket} for direct client-to-daemon transport.
+   * @param input - Ticket target, scope, and auth epoch inputs.
+   * @returns Signed direct-attach ticket.
+   */
   mintDirectAttachTicket(input: MintDirectAttachTicketInput): Promise<DirectAttachTicket> {
     return this.broker.mintDirectAttachTicket(input)
   }
 
+  /**
+   * Revoke a paired machine and close active connections.
+   * @param machineId - Machine identifier to revoke.
+   * @param reason - Optional human-readable revocation reason.
+   * @returns Resolves once revocation is persisted and active sessions are closed.
+   */
   revokeMachine(machineId: MachineId, reason?: string): Promise<void> {
     return this.broker.revokeMachine(machineId, reason)
   }
 
+  /**
+   * Subscribe to paired machine registration and online-state changes.
+   * @param listener - Change callback.
+   * @returns Disposer removing the listener.
+   */
   onMachineChange(listener: (event: MachineNodeChangeEvent) => void): CoreDisposer {
     return this.broker.onMachineChange(listener)
+  }
+
+  /**
+   * Read the broker's current minimum accepted authentication epoch floor.
+   * @returns Non-negative integer `minAuthEpoch`.
+   */
+  getMinAuthEpoch(): number {
+    return this.broker.getMinAuthEpoch()
+  }
+
+  /**
+   * Monotonically raise the broker's minimum authentication epoch floor and broadcast
+   * an `auth_epoch_sync` frame to every active authenticated daemon carrier.
+   * @param epoch - New non-negative integer authentication epoch floor.
+   */
+  setMinAuthEpoch(epoch: number): void {
+    this.broker.setMinAuthEpoch(epoch)
   }
 }
 
@@ -312,6 +385,19 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
 
   new CordisDaemonRegistryService(ctx, broker)
+
+  // Subscribe to host-authentication-session epoch bumps (optional cross-plugin event)
+  // so every password/session/passkey revocation raises Hub minAuthEpoch and syncs active daemons.
+  const eventEmitter = ctx as unknown as {
+    on(event: string, listener: (payload: unknown) => void): () => void
+  }
+  eventEmitter.on('auth-session/epoch-changed', (payload: unknown) => {
+    if (typeof payload !== 'object' || payload === null) return
+    const authEpoch = (payload as Readonly<Record<string, unknown>>)['authEpoch']
+    if (typeof authEpoch === 'number' && Number.isSafeInteger(authEpoch) && authEpoch >= 0) {
+      broker.setMinAuthEpoch(authEpoch)
+    }
+  })
 
   if (config.enabled === false) return
 

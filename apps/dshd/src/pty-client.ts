@@ -192,6 +192,7 @@ export class PtyClient {
     readonly cols?: number
     readonly rows?: number
     readonly env?: Readonly<Record<string, string>>
+    readonly replaceEnv?: boolean
   } = {}): Promise<PtySessionInfo> {
     const res = await this.#request({
       op: 'create',
@@ -201,6 +202,7 @@ export class PtyClient {
       ...(params.cols !== undefined ? { cols: params.cols } : {}),
       ...(params.rows !== undefined ? { rows: params.rows } : {}),
       ...(params.env !== undefined ? { env: params.env } : {}),
+      ...(params.replaceEnv !== undefined ? { replaceEnv: params.replaceEnv } : {}),
     }) as { readonly session: PtySessionInfo }
     return res.session
   }

@@ -1,7 +1,7 @@
 {
   "name": "@deepseek-ai/dsh-dshd",
   "description": "Standalone DeepSeek Harness daemon (dshd) with Execution World RPCs, detached PTY v10 process pool, Noise_NK outbound connector, and watchdog capsule manager",
-  "version": "0.4.0-rc.1",
+  "version": "0.4.1-alpha.1",
   "publishConfig": {
     "access": "public"
   },

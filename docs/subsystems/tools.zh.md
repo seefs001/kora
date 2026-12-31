@@ -935,22 +935,24 @@ restrict(filter: ToolRestriction): () => void
  * in programs without offering them as root entries.
  * @param name - the registered or included tool name.
  * @param scope - the viewing Agent or preset; omitted selects the unscoped view.
+ * @param toolStep - optional model step forwarded to included registries.
  * @returns the registration the scope resolves, or undefined when none is visible.
  * @throws ToolCompositionError when the deciding scope offers several definitions for the name.
  */
-getRegistration(name: string, scope?: ScopeKey): ToolDefinition | undefined
+getRegistration(name: string, scope?: ScopeKey, toolStep?: ToolStep): ToolDefinition | undefined
 
 /**
  * Resolve one entry of the root a scope selects: a native root resolves the
  * scope's registrations, a PTC root only its program entry.
  * @param name - entry name.
  * @param scope - the viewing scope (the agent); omitted reads the root the unscoped context selects.
+ * @param toolStep - optional model step forwarded to the selected root.
  * @returns the root's entry, or undefined when the root has none with that name.
  * @throws ToolRegistryUnavailableError when the scope's selected root is missing or unloaded.
  * @throws ToolCompositionError when the deciding scope offers several definitions, or when the root
  * or an included registry reads `ctx.tools`.
  */
-get(name: string, scope?: ScopeKey): ToolDefinition | undefined
+get(name: string, scope?: ScopeKey, toolStep?: ToolStep): ToolDefinition | undefined
 
 /**
  * List the entries of the root a scope selects, which its model steps
@@ -1038,6 +1040,22 @@ guard(guard: ToolGuard): () => void
  * @returns the first denial with its optional structured identity, or undefined when no guard denies.
  */
 checkGuards(exec: ToolExecution): ToolGuardDenial | undefined
+
+/**
+ * Register a formal around-execution tool middleware in the calling scope.
+ * Middlewares execute in FIFO onion order (global registrations first, then outer-to-inner scopes).
+ * Registration is disposed automatically with the calling plugin fiber or when the returned disposer runs.
+ * @param middleware - Middleware wrapping tool execution around `next()`.
+ * @returns Synchronous disposer removing this middleware.
+ */
+useMiddleware(middleware: ToolMiddleware): () => void
+
+/**
+ * Collect all active middlewares visible to one tool invocation in FIFO onion order.
+ * @param exec - Invocation whose global and inherited middlewares are collected.
+ * @returns Ordered array of middlewares to wrap around the tool body.
+ */
+getMiddlewares(exec: ToolExecution): readonly ToolMiddleware[]
 ```
 
 Types: [ScopeKey](scope.zh.md)

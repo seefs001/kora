@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Paseo Hub",
+    "description": "将本机 DSH Host 接入 Paseo Hub 运行自动化触发会话，或通过组织 API 管理触发器与手动运行。"
+  }
+}

@@ -6,7 +6,7 @@
  * @returns Whether a filesystem prefix makes the destination unambiguous.
  */
 export function isExplicitFilePath(value: string): boolean {
-  return /^(?:[\\/]|\.{1,2}[\\/]|[a-z]:[\\/])/i.test(value)
+  return /^(?:[\\/]|~[\\/]\.dsh[\\/](?:fs|ro|run)[\\/]|dshfs:\/\/(?:fs|ro|run)\/|\.{1,2}[\\/]|[a-z]:[\\/])/i.test(value)
 }
 
 /**

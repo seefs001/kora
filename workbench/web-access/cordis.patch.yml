@@ -1,0 +1,17 @@
+- insert:
+    - id: web-access
+      name: dsh-web-access
+      config:
+        timeoutMs: 120000
+        # provider/model: a local llm-pi-ai route with api openai-responses.
+        # Endpoint and key come from that route. Empty = tool not offered.
+        grok:
+          enabled: true
+          provider: ''
+          model: ''
+          tools: [web_search, x_search]
+        openai:
+          enabled: true
+          provider: ''
+          model: ''
+          tools: [web_search]

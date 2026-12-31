@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Auto review model",
+    "description": "Route Auto review requests to a separate model, customize the review prompt, and inspect session review logs."
+  }
+}

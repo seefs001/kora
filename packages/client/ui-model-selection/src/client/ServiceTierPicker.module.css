@@ -1,0 +1,119 @@
+.wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 28px;
+  width: auto;
+  height: 28px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.btn[data-active="true"] {
+  color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary));
+}
+
+.btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.btn:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+@media (hover: hover) {
+  .btn:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+
+  .btn[data-active="true"]:hover:not(:disabled) {
+    color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary));
+  }
+}
+
+.label {
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+}
+
+.btn[data-active="false"] .label {
+  font-weight: 400;
+  opacity: 0.85;
+}
+
+.chev {
+  opacity: 0.72;
+}
+
+.error {
+  position: fixed;
+  left: 50%;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 1100;
+  pointer-events: none;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(26em, calc(100vw - 24px));
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base));
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  box-shadow: var(--dsw-elevation-prominent);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-state-error-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn {
+    transition: none;
+  }
+}
+
+@media (max-width: 600px) {
+  .label {
+    display: none;
+  }
+
+  .btn:not([data-wide="true"]) {
+    width: 28px;
+    padding: 0;
+  }
+}
+
+:global([data-composer-compact]) .label {
+  display: none;
+}
+
+:global([data-composer-compact]) .btn:not([data-wide="true"]) {
+  width: 28px;
+  padding: 0;
+}
+
+@media (pointer: coarse) {
+  .btn {
+    min-width: 32px;
+    height: 32px;
+  }
+}

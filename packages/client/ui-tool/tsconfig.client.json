@@ -22,7 +22,13 @@
       "path": "../../api/remotes/tsconfig.client.json"
     },
     {
+      "path": "../../api/session-controller/tsconfig.client.json"
+    },
+    {
       "path": "../../api/workspace-controller/tsconfig.client.json"
+    },
+    {
+      "path": "../../boot/plugin-manager"
     },
     {
       "path": "../../../vendor/cordis"
@@ -37,7 +43,16 @@
       "path": "../ui-chat/tsconfig.client.json"
     },
     {
+      "path": "../ui-code-viewer"
+    },
+    {
+      "path": "../ui-context-menu"
+    },
+    {
       "path": "../ui-conversation/tsconfig.client.json"
+    },
+    {
+      "path": "../ui-layout"
     },
     {
       "path": "../ui-primitives"
@@ -49,7 +64,16 @@
       "path": "../ui-session"
     },
     {
+      "path": "../ui-sidebar-documentpreview/tsconfig.client.json"
+    },
+    {
+      "path": "../ui-sidebar-right"
+    },
+    {
       "path": "../ui-slots"
+    },
+    {
+      "path": "../ui-workspace/tsconfig.client.json"
     },
     {
       "path": "../../core/tools"

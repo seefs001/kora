@@ -11,6 +11,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -29,6 +30,42 @@ import {
   type RemoteDshFsResponse,
   type WritableDshFsUri,
 } from '@deepseek-ai/dsh-daemon-protocol'
+
+/** Owner-only SSE endpoint broadcasting DSH-FS mutation events. */
+export const DSH_FS_EVENTS_PATH = '/dsh-fs/events'
+
+const MAX_SSE_CLIENTS = 64
+const SSE_HEARTBEAT_MS = 25_000
+
+/** Descriptor of a mounted DSH-FS logical area exposed to agents and UIs. */
+export interface DshFsMountDescriptor {
+  /** Stable logical mount identifier (e.g. `board`, `roles`, `snippets`). */
+  readonly id: string
+  /** Physical area root hosting this mount (`fs`, `ro`, or `run`). */
+  readonly area: DshFsArea
+  /** Absolute filesystem path of the mounted directory or file. */
+  readonly mountPath: string
+  /** Short human/agent-readable description of files stored in this mount. */
+  readonly description: string
+  /** Optional absolute path to `_SCHEMA.md` documenting file contracts. */
+  readonly schemaPath?: string
+  /** True when agents must treat this mount as read-only. */
+  readonly readOnly?: boolean
+}
+
+/** Change notification broadcast to subscribed host listeners and `/dsh-fs/events` SSE clients. */
+export interface DshFsChangeEvent {
+  /** Domain or mount identifier (e.g. `board`, `roles`, `fs`). */
+  readonly domain: string
+  /** Optional sub-event kind (e.g. `commit`, `sync`, `refresh`). */
+  readonly kind?: string
+  /** Optional entity or relative path identifier. */
+  readonly id?: string
+  /** Optional monotonic revision number. */
+  readonly rev?: number
+  /** Unix timestamp in milliseconds when emitted. */
+  readonly ts: number
+}
 
 /** Alias matching the Hub `DshFsService` seam contract. */
 export type DshFsService = CoreDshFsService
@@ -56,6 +93,13 @@ export interface ResolvedDshFsRoots {
 }
 
 const PROTECTED_WRITE_FILENAMES = new Set(['_SCHEMA.md'])
+const REMOTE_DENIED_FS_AREAS: ReadonlySet<string> = new Set(['roles', 'paseo', 'router', 'prefs'])
+
+function isRemoteDeniedFsSubpath(area: DshFsArea, relativePath: string): boolean {
+  if (area !== 'fs') return false
+  const firstSegment = relativePath.split('/').find(seg => seg.length > 0)
+  return firstSegment !== undefined && REMOTE_DENIED_FS_AREAS.has(firstSegment)
+}
 
 function defaultDshHome(configured?: string): string {
   if (configured !== undefined && configured.trim().length > 0) return resolve(configured)
@@ -107,6 +151,10 @@ export class DshFsHostService implements CoreDshFsService {
   readonly roots: ResolvedDshFsRoots
   private readonly registrations = new Set<DshFsSubpathRegistration>()
   private readonly revisions = new Map<string, number>()
+  private readonly mounts = new Map<string, DshFsMountDescriptor>()
+  private readonly changeListeners = new Set<(event: DshFsChangeEvent) => void>()
+  private readonly sseClients = new Set<ServerResponse>()
+  private sseHeartbeatTimer: ReturnType<typeof setInterval> | undefined
 
   /**
    * Create a standalone {@link DshFsHostService} backed by Hub-local roots.
@@ -154,6 +202,142 @@ export class DshFsHostService implements CoreDshFsService {
     return () => {
       this.registrations.delete(registration)
     }
+  }
+
+  /**
+   * Register a logical DSH-FS mount area descriptor for prompt discovery and runtime diagnostics.
+   * @param descriptor - Mount metadata (`id`, `area`, `mountPath`, `description`, optional `schemaPath`).
+   * @returns Disposer unregistering the mount descriptor.
+   */
+  registerMount(descriptor: DshFsMountDescriptor): CoreDisposer {
+    this.mounts.set(descriptor.id, descriptor)
+    return () => {
+      if (this.mounts.get(descriptor.id) === descriptor) {
+        this.mounts.delete(descriptor.id)
+      }
+    }
+  }
+
+  /**
+   * List all currently registered DSH-FS mount descriptors, sorted by `id`.
+   * @returns Snapshot array of mount descriptors.
+   */
+  listMounts(): readonly DshFsMountDescriptor[] {
+    return [...this.mounts.values()].sort((a, b) => a.id.localeCompare(b.id))
+  }
+
+  /**
+   * Subscribe to DSH-FS mutation notifications inside the Host process.
+   * @param listener - Callback receiving each emitted {@link DshFsChangeEvent}.
+   * @returns Disposer removing the listener.
+   */
+  onChange(listener: (event: DshFsChangeEvent) => void): CoreDisposer {
+    this.changeListeners.add(listener)
+    return () => {
+      this.changeListeners.delete(listener)
+    }
+  }
+
+  /**
+   * Emit a DSH-FS change notification to local listeners and connected `/dsh-fs/events` SSE clients.
+   * @param event - Event fields excluding timestamp.
+   */
+  emitChange(event: Omit<DshFsChangeEvent, 'ts'>): void {
+    const full: DshFsChangeEvent = { ...event, ts: Date.now() }
+    for (const listener of this.changeListeners) {
+      try {
+        listener(full)
+      } catch (_error: unknown) {
+        // Isolate listener failures from mutation broadcasts.
+      }
+    }
+    if (this.sseClients.size > 0) {
+      const payload = `event: change\ndata: ${JSON.stringify(full)}\n\n`
+      for (const client of this.sseClients) {
+        if (client.writableEnded || client.destroyed) {
+          this.sseClients.delete(client)
+          continue
+        }
+        try {
+          client.write(payload)
+        } catch (_error: unknown) {
+          this.sseClients.delete(client)
+        }
+      }
+    }
+  }
+
+  /**
+   * Serve an authenticated owner-only Server-Sent Events stream at `/dsh-fs/events`.
+   * @param req - Incoming HTTP request.
+   * @param res - Outgoing HTTP response upgraded into an SSE stream.
+   */
+  handleSseRequest(req: IncomingMessage, res: ServerResponse): void {
+    if (req.method !== 'GET') {
+      res.writeHead(405, { Allow: 'GET', 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ ok: false, error: 'Method Not Allowed' }))
+      return
+    }
+    if (this.sseClients.size >= MAX_SSE_CLIENTS) {
+      res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ ok: false, error: 'Too many DSH-FS event subscribers' }))
+      return
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    })
+    res.write(`event: ready\ndata: ${JSON.stringify({ ok: true, mounts: this.listMounts().map(m => m.id) })}\n\n`)
+    this.sseClients.add(res)
+    if (this.sseHeartbeatTimer === undefined) {
+      this.sseHeartbeatTimer = setInterval(() => {
+        for (const client of this.sseClients) {
+          if (client.writableEnded || client.destroyed) {
+            this.sseClients.delete(client)
+            continue
+          }
+          try {
+            client.write(': ping\n\n')
+          } catch {
+            this.sseClients.delete(client)
+          }
+        }
+        if (this.sseClients.size === 0 && this.sseHeartbeatTimer !== undefined) {
+          clearInterval(this.sseHeartbeatTimer)
+          this.sseHeartbeatTimer = undefined
+        }
+      }, SSE_HEARTBEAT_MS)
+      this.sseHeartbeatTimer.unref?.()
+    }
+    const cleanup = (): void => {
+      this.sseClients.delete(res)
+      if (this.sseClients.size === 0 && this.sseHeartbeatTimer !== undefined) {
+        clearInterval(this.sseHeartbeatTimer)
+        this.sseHeartbeatTimer = undefined
+      }
+    }
+    req.once('close', cleanup)
+    res.once('close', cleanup)
+  }
+
+  /** Close all active SSE streams and stop the heartbeat timer. */
+  closeSse(): void {
+    if (this.sseHeartbeatTimer !== undefined) {
+      clearInterval(this.sseHeartbeatTimer)
+      this.sseHeartbeatTimer = undefined
+    }
+    for (const client of this.sseClients) {
+      if (!client.writableEnded) {
+        try {
+          client.end()
+        } catch (_error: unknown) {
+          // Ignore broken socket close errors during shutdown.
+        }
+      }
+    }
+    this.sseClients.clear()
   }
 
   /**
@@ -373,6 +557,13 @@ export class DshFsHostService implements CoreDshFsService {
           message: `Refused remote write to read-only DSH-FS URI "${parsed.normalizedUri}".`,
         }
       }
+      if (isRemoteDeniedFsSubpath(parsed.area, parsed.relativePath)) {
+        return {
+          ok: false,
+          code: 'DSH_FS_FORBIDDEN',
+          message: `Refused remote daemon write to protected Hub control area "${parsed.normalizedUri}".`,
+        }
+      }
       const outcome = this.validateWrite(parsed.normalizedUri, request.content, request.expectedRev)
       if (!outcome.ok) {
         return {
@@ -407,6 +598,7 @@ export class DshFsHostService implements CoreDshFsService {
         const writable = parsed.writable
           && !isReadOnlyRunViewPath(parsed.area, parsed.relativePath)
           && !isProtectedWritePath(parsed.relativePath)
+          && !isRemoteDeniedFsSubpath(parsed.area, parsed.relativePath)
         return {
           ok: true,
           method: 'dshfs.stat',
@@ -424,7 +616,8 @@ export class DshFsHostService implements CoreDshFsService {
             exists: false,
             writable: parsed.writable
               && !isReadOnlyRunViewPath(parsed.area, parsed.relativePath)
-              && !isProtectedWritePath(parsed.relativePath),
+              && !isProtectedWritePath(parsed.relativePath)
+              && !isRemoteDeniedFsSubpath(parsed.area, parsed.relativePath),
           }
         }
         return {
@@ -503,18 +696,44 @@ export class CordisDshFsService extends Service implements CoreDshFsService {
     return this.inner
   }
 
+  /**
+   * Register a governed DSH-FS subpath validator and commit hook.
+   * @param registration - Area, subpath prefix, and validation hooks.
+   * @returns Disposer removing the registration.
+   */
   registerSubpath(registration: DshFsSubpathRegistration): CoreDisposer {
     return this.inner.registerSubpath(registration)
   }
 
+  /**
+   * Synchronously validate a proposed write against DSH-FS rules and subpath validators.
+   * @param uri - Candidate writable `dshfs://` URI.
+   * @param content - Proposed UTF-8 file content.
+   * @param expectedRev - Optional optimistic-concurrency revision.
+   * @returns Synchronous validation outcome.
+   */
   validateWrite(uri: WritableDshFsUri, content: string, expectedRev?: number): DshFsValidationOutcome {
     return this.inner.validateWrite(uri, content, expectedRev)
   }
 
+  /**
+   * Atomically validate and commit a UTF-8 write to a Hub-local writable DSH-FS URI.
+   * @param uri - Target writable `dshfs://` URI.
+   * @param content - UTF-8 content to persist.
+   * @param expectedRev - Optional optimistic-concurrency revision.
+   * @returns Committed revision envelope.
+   */
   commitWrite(uri: WritableDshFsUri, content: string, expectedRev?: number): Promise<{ readonly committedRev: number }> {
     return this.inner.commitWrite(uri, content, expectedRev)
   }
 
+  /**
+   * Execute an authenticated remote `dshfs.*` request from a paired `dshd` node.
+   * @param machineId - Authenticated source machine identifier.
+   * @param sessionId - Session scope authorizing `dshfs://run/<sessionId>/...`.
+   * @param request - Remote DSH-FS request payload.
+   * @returns Discriminated remote response.
+   */
   handleRemoteRequest(
     machineId: MachineId,
     sessionId: string,
@@ -543,5 +762,39 @@ export class CordisDshFsService extends Service implements CoreDshFsService {
    */
   list(uri: string): Promise<readonly RemoteDshFsEntry[]> {
     return this.inner.list(uri)
+  }
+
+  /**
+   * Register a logical DSH-FS mount descriptor.
+   * @param descriptor - Mount metadata (`id`, `area`, `mountPath`, `description`).
+   * @returns Disposer unregistering the mount descriptor.
+   */
+  registerMount(descriptor: DshFsMountDescriptor): CoreDisposer {
+    return this.inner.registerMount(descriptor)
+  }
+
+  /**
+   * List all registered DSH-FS mount descriptors.
+   * @returns Sorted mount descriptors.
+   */
+  listMounts(): readonly DshFsMountDescriptor[] {
+    return this.inner.listMounts()
+  }
+
+  /**
+   * Subscribe to DSH-FS change notifications.
+   * @param listener - Change callback invoked on every emitted mutation event.
+   * @returns Disposer removing the listener.
+   */
+  onChange(listener: (event: DshFsChangeEvent) => void): CoreDisposer {
+    return this.inner.onChange(listener)
+  }
+
+  /**
+   * Emit a DSH-FS change notification to Host listeners and `/dsh-fs/events` SSE clients.
+   * @param event - Domain and entity change metadata without timestamp.
+   */
+  emitChange(event: Omit<DshFsChangeEvent, 'ts'>): void {
+    this.inner.emitChange(event)
   }
 }

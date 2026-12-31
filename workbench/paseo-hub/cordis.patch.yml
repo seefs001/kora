@@ -1,0 +1,9 @@
+- insert:
+    - id: paseo-hub
+      name: dsh-paseo-hub
+      config:
+        modes: {}
+        defaultMode: ''
+        agentPreset: ''
+        listWorkspaces: true
+        sharedProjectPaths: []

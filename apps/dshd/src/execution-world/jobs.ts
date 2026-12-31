@@ -98,6 +98,9 @@ export class DaemonJobManager {
     },
     ctx: ExecutionCallContext,
   ): Promise<DaemonJobInfo> {
+    if (ctx.policy !== undefined && ctx.policy.grantTier === 'read_only') {
+      throw new ExecutionWorldError('POLICY_DENIED', 'jobs.spawn is forbidden under read_only execution grant.')
+    }
     if (params.command.trim().length === 0) {
       throw new ExecutionWorldError('POLICY_DENIED', 'jobs.spawn command must not be empty.')
     }

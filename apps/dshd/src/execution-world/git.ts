@@ -8,10 +8,14 @@
 
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import type { GitFactProbeResult, GitLanePriority } from '@deepseek-ai/dsh-daemon-protocol'
+import {
+  isSafeGitRef,
+  type GitFactProbeResult,
+  type GitLanePriority,
+} from '@deepseek-ai/dsh-daemon-protocol'
 import { assertPathAccess } from '../policy.ts'
 import { ExecutionWorldError, type ExecutionCallContext } from './errors.ts'
-import { handleSubprocessExec } from './subprocess.ts'
+import { runSanitizedSubprocess } from './subprocess.ts'
 
 interface QueuedTask<T> {
   readonly run: () => Promise<T>
@@ -194,7 +198,177 @@ export function parseWorktreePorcelain(stdout: string): readonly GitWorktreeEntr
   return entries
 }
 
-async function runGitCommand(
+const GIT_DANGEROUS_EXACT_FLAGS = new Set<string>([
+  '-c',
+  '-C',
+  '--config-env',
+  '--git-dir',
+  '--work-tree',
+  '--exec-path',
+  '--upload-pack',
+  '--receive-pack',
+  '--output',
+  '--no-index',
+  '--ext-diff',
+])
+
+const GIT_DANGEROUS_PREFIX_FLAGS: readonly string[] = [
+  '--config-env=',
+  '--git-dir=',
+  '--work-tree=',
+  '--exec-path=',
+  '--upload-pack=',
+  '--receive-pack=',
+  '--output=',
+]
+
+const READ_ONLY_GIT_SUBCOMMANDS = new Set<string>([
+  'status',
+  'diff',
+  'log',
+  'show',
+  'rev-parse',
+  'branch',
+  'symbolic-ref',
+  'ls-files',
+  'merge-base',
+  'describe',
+  'rev-list',
+  'cat-file',
+  'for-each-ref',
+])
+
+const GIT_MUTATING_EXACT_FLAGS = new Set<string>([
+  '-d',
+  '-D',
+  '-m',
+  '-M',
+  '-f',
+  '--delete',
+  '--move',
+  '--copy',
+  '--force',
+  '--set-upstream-to',
+  '--unset-upstream',
+  '--edit-description',
+])
+
+const GIT_BRANCH_MUTATING_SHORT_CHARS = new Set<string>(['d', 'D', 'm', 'M', 'f', 'c', 'C'])
+
+function isDangerousGitFlag(arg: string): boolean {
+  if (GIT_DANGEROUS_EXACT_FLAGS.has(arg)) return true
+  if (GIT_DANGEROUS_PREFIX_FLAGS.some(prefix => arg.startsWith(prefix))) return true
+  if (arg.startsWith('-c') && arg.length > 2) return true
+  if (arg.startsWith('-C') && arg.length > 2) return true
+  return false
+}
+
+function isMutatingGitFlag(subcommand: string, arg: string): boolean {
+  if (GIT_MUTATING_EXACT_FLAGS.has(arg)) return true
+  if (arg.startsWith('--set-upstream-to=')) return true
+  if (subcommand === 'branch' && arg.startsWith('-') && !arg.startsWith('--') && arg.length > 1) {
+    for (const ch of arg.slice(1)) {
+      if (GIT_BRANCH_MUTATING_SHORT_CHARS.has(ch)) return true
+    }
+  }
+  return false
+}
+
+function inspectGitExecArgs(args: readonly string[]): {
+  readonly isReadOnly: boolean
+  readonly hasDangerousFlag: boolean
+  readonly reason?: string
+} {
+  if (args.length === 0) {
+    return { isReadOnly: false, hasDangerousFlag: false, reason: 'git.exec requires a subcommand.' }
+  }
+
+  let subcommandIdx = 0
+  while (subcommandIdx < args.length) {
+    const token = args[subcommandIdx]
+    if (token === undefined) break
+    if (token === '--') {
+      return { isReadOnly: false, hasDangerousFlag: false, reason: 'Missing git subcommand before "--".' }
+    }
+    if (isDangerousGitFlag(token)) {
+      return { isReadOnly: false, hasDangerousFlag: true, reason: `Forbidden git flag "${token}".` }
+    }
+    if (token === '--no-pager') {
+      subcommandIdx += 1
+      continue
+    }
+    if (token.startsWith('-')) {
+      return { isReadOnly: false, hasDangerousFlag: false, reason: `Global git flag "${token}" is not permitted under read_only.` }
+    }
+    break
+  }
+
+  const subcommand = args[subcommandIdx]
+  if (subcommand === undefined || !READ_ONLY_GIT_SUBCOMMANDS.has(subcommand)) {
+    return {
+      isReadOnly: false,
+      hasDangerousFlag: false,
+      reason: `Git subcommand "${subcommand ?? ''}" is not in the read-only allowlist.`,
+    }
+  }
+
+  let positionalCount = 0
+  let branchListMode = false
+  for (let i = subcommandIdx + 1; i < args.length; i += 1) {
+    const arg = args[i]
+    if (arg === undefined) continue
+    if (arg === '--') break
+    if (isDangerousGitFlag(arg)) {
+      return { isReadOnly: false, hasDangerousFlag: true, reason: `Forbidden git flag "${arg}".` }
+    }
+    if (isMutatingGitFlag(subcommand, arg)) {
+      return { isReadOnly: false, hasDangerousFlag: false, reason: `Mutating git flag "${arg}" is forbidden under read_only.` }
+    }
+    if (arg === '--list' || arg === '-l' || arg === '--all' || arg === '-a' || arg === '--remotes' || arg === '-r') {
+      branchListMode = true
+      continue
+    }
+    if (arg.startsWith('-')) continue
+    positionalCount += 1
+  }
+
+  if (subcommand === 'branch' && positionalCount > 0 && !branchListMode) {
+    return {
+      isReadOnly: false,
+      hasDangerousFlag: false,
+      reason: 'Creating a branch via positional argument is forbidden under read_only.',
+    }
+  }
+  if (subcommand === 'symbolic-ref' && positionalCount > 1) {
+    return {
+      isReadOnly: false,
+      hasDangerousFlag: false,
+      reason: 'Mutating symbolic-ref with multiple targets is forbidden under read_only.',
+    }
+  }
+
+  return { isReadOnly: true, hasDangerousFlag: false }
+}
+
+function assertValidGitRefParam(value: string, name: string): void {
+  if (!isSafeGitRef(value)) {
+    throw new ExecutionWorldError('POLICY_DENIED', `Unsafe git reference for "${name}": "${value}".`)
+  }
+}
+
+/**
+ * Execute an internal daemon-constructed Git command through the 3-lane scheduler
+ * after enforcing policy path access for `mode`.
+ * @param scheduler - Shared {@link GitLaneScheduler}.
+ * @param cwd - Target repository directory.
+ * @param args - Validated Git argument vector.
+ * @param priority - Queue priority lane.
+ * @param ctx - Active execution call context.
+ * @param mode - Required policy access mode (`'read'` or `'write'`).
+ * @param timeoutMs - Execution timeout in milliseconds.
+ * @returns Captured stdout, stderr, and exitCode.
+ */
+export async function runGitCommand(
   scheduler: GitLaneScheduler,
   cwd: string,
   args: readonly string[],
@@ -209,7 +383,7 @@ async function runGitCommand(
     fallbackRoot: ctx.fallbackRoot,
   })
   return scheduler.schedule(priority, async () => {
-    const result = await handleSubprocessExec(
+    const result = await runSanitizedSubprocess(
       {
         command: 'git',
         args,
@@ -377,9 +551,12 @@ export async function handleGitDiff(
   ctx: ExecutionCallContext,
 ): Promise<{ readonly diff: string }> {
   const cwd = params.cwd ?? params.repoPath ?? ctx.policy?.workspaceRoot ?? ctx.fallbackRoot ?? process.cwd()
-  const args = ['diff']
+  const args = ['diff', '--no-color']
   if (params.staged === true) args.push('--staged')
-  if (params.baseRef !== undefined && params.baseRef.length > 0) args.push(params.baseRef)
+  if (params.baseRef !== undefined && params.baseRef.length > 0) {
+    assertValidGitRefParam(params.baseRef, 'baseRef')
+    args.push(params.baseRef, '--')
+  }
   const res = await runGitCommand(scheduler, cwd, args, params.priority ?? 'normal', ctx)
   if (res.exitCode !== 0) {
     throw new ExecutionWorldError('INTERNAL_ERROR', res.stderr.trim() || 'git diff failed')
@@ -443,6 +620,7 @@ export async function handleGitCheckout(
   },
   ctx: ExecutionCallContext,
 ): Promise<{ readonly stdout: string; readonly stderr: string }> {
+  assertValidGitRefParam(params.ref, 'ref')
   const cwd = params.cwd ?? params.repoPath ?? ctx.policy?.workspaceRoot ?? ctx.fallbackRoot ?? process.cwd()
   const args = params.create === true ? ['checkout', '-b', params.ref] : ['checkout', params.ref]
   const res = await runGitCommand(scheduler, cwd, args, params.priority ?? 'high', ctx, 'write')
@@ -471,6 +649,16 @@ export async function handleGitExec(
   },
   ctx: ExecutionCallContext,
 ): Promise<{ readonly stdout: string; readonly stderr: string; readonly exitCode: number | null }> {
+  const inspection = inspectGitExecArgs(params.args)
+  if (ctx.policy !== undefined && ctx.policy.grantTier === 'read_only' && (!inspection.isReadOnly || inspection.hasDangerousFlag)) {
+    throw new ExecutionWorldError(
+      'POLICY_DENIED',
+      inspection.reason ?? 'git.exec command is forbidden under read_only execution grant.',
+    )
+  }
+  const effectiveMode: 'read' | 'write' = !inspection.isReadOnly || inspection.hasDangerousFlag || params.write === true
+    ? 'write'
+    : 'read'
   const cwd = params.cwd ?? params.repoPath ?? ctx.policy?.workspaceRoot ?? ctx.fallbackRoot ?? process.cwd()
   return runGitCommand(
     scheduler,
@@ -478,7 +666,7 @@ export async function handleGitExec(
     params.args,
     params.priority ?? 'normal',
     ctx,
-    params.write === true ? 'write' : 'read',
+    effectiveMode,
     params.timeoutMs,
   )
 }

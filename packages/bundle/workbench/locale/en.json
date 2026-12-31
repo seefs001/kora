@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH Workbench",
+    "description": "Built-in vertical domains, DSH-FS stores, orchestration, and optional integrations over dsh-web-app."
+  }
+}

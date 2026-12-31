@@ -19,6 +19,7 @@ import {
   computeReconnectDelayMs,
   createNoiseNKInitiator,
   DAEMON_WS_CLOSE_CODES,
+  DEFAULT_SCRUBBED_MEMORY_ENV_KEYS,
   decodeWireFrame,
   derivePairingSas,
   encodeLengthPrefixed,
@@ -38,6 +39,7 @@ import {
   type DaemonPlatform,
   type DerivedPairingSas,
   type DirectAttachTicket,
+  type ExecutionPolicyPayload,
   type MachineCapabilities,
   type NoiseTransportSession,
   type PtyWireFrame,
@@ -54,6 +56,7 @@ import {
   probeSandboxCapability,
   type ExecutionWorldRouter,
 } from './execution-world/index.ts'
+import { assertPathAccess } from './policy.ts'
 import type { AttachedPtyHandle, PtyClient } from './pty-client.ts'
 import {
   detectAcpEngines,
@@ -298,6 +301,8 @@ export interface DaemonConnectorOptions {
   readonly heartbeat?: Partial<HeartbeatTimingConfig>
   /** Optional callback fired whenever `carrierEpoch` advances so callers can persist it. */
   readonly onEpochAdvance?: (epoch: number) => Promise<void> | void
+  /** Optional callback fired whenever Hub raises the minimum non-revoked `authEpoch`. */
+  readonly onMinAuthEpochAdvance?: (minAuthEpoch: number) => Promise<void> | void
   /** Optional callback fired when Hub revokes the machine (`4403`). */
   readonly onRevoked?: (reason: string) => Promise<void> | void
   /** Optional runtime profile advertised during Noise_NK capability negotiation (`'worker'` | `'runner'`). */
@@ -488,6 +493,7 @@ export async function openAuthenticatedNoiseCarrier(options: {
               machineId: options.identity.machineId,
               daemonPubHex: options.identity.ed25519PubHex,
               nonce: claimNonce,
+              handshakeHashHex,
             })
             hello = {
               type: 'auth_hello',
@@ -546,6 +552,14 @@ export async function openAuthenticatedNoiseCarrier(options: {
           }
           if (frame.hubId !== options.hubId) {
             fail(new Error(`Hub ID mismatch: expected "${options.hubId}", received "${frame.hubId}".`))
+            return
+          }
+          if (frame.machineId !== options.identity.machineId) {
+            fail(new Error(`Machine ID mismatch: expected "${options.identity.machineId}", received "${frame.machineId}".`))
+            return
+          }
+          if (frame.carrierEpoch !== options.carrierEpoch) {
+            fail(new Error(`Carrier epoch mismatch: expected ${String(options.carrierEpoch)}, received ${String(frame.carrierEpoch)}.`))
             return
           }
           if (frame.hubEd25519PubHex.toLowerCase() !== options.hubEd25519PubHex.toLowerCase()) {
@@ -646,6 +660,7 @@ export class DaemonConnector {
   readonly #rttTracker = new TransportRttTracker()
   #status: ConnectorStatus = 'idle'
   #carrierEpoch: number
+  #minAuthEpoch: number
   #active: ActiveCarrier | null = null
   #reconnectAttempt = 0
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -665,6 +680,7 @@ export class DaemonConnector {
   constructor(options: DaemonConnectorOptions) {
     this.#options = options
     this.#carrierEpoch = Math.max(0, options.hubPin.carrierEpoch)
+    this.#minAuthEpoch = Math.max(0, options.hubPin.minAuthEpoch ?? 0)
     this.#heartbeat = {
       pingIntervalMs: options.heartbeat?.pingIntervalMs ?? UNIFIED_HEARTBEAT_CONFIG.pingIntervalMs,
       pingTimeoutMs: options.heartbeat?.pingTimeoutMs ?? UNIFIED_HEARTBEAT_CONFIG.pingTimeoutMs,
@@ -757,6 +773,9 @@ export class DaemonConnector {
       this.#carrierEpoch = opened.carrierEpoch
       if (this.#options.onEpochAdvance !== undefined) {
         await this.#options.onEpochAdvance(this.#carrierEpoch)
+      }
+      if (opened.ack.minAuthEpoch !== undefined) {
+        await this.#advanceMinAuthEpoch(opened.ack.minAuthEpoch)
       }
 
       if (opened.ws.readyState !== WebSocket.OPEN) {
@@ -903,6 +922,9 @@ export class DaemonConnector {
       if (this.#options.onEpochAdvance !== undefined) {
         await this.#options.onEpochAdvance(this.#carrierEpoch)
       }
+      if (opened.ack.minAuthEpoch !== undefined) {
+        await this.#advanceMinAuthEpoch(opened.ack.minAuthEpoch)
+      }
 
       if (this.#isStopping()) {
         opened.takeBufferedFrames()
@@ -1036,12 +1058,24 @@ export class DaemonConnector {
         this.#options.onWalAck?.(frame)
         return
       }
+      case 'auth_epoch_sync': {
+        await this.#advanceMinAuthEpoch(frame.minAuthEpoch)
+        return
+      }
       case 'graceful_shutdown': {
         void this.#options.logger?.info('transport', `Hub initiated graceful shutdown: ${frame.reason}`)
         return
       }
       default:
         return
+    }
+  }
+
+  async #advanceMinAuthEpoch(incoming: number): Promise<void> {
+    if (!Number.isSafeInteger(incoming) || incoming <= this.#minAuthEpoch) return
+    this.#minAuthEpoch = incoming
+    if (this.#options.onMinAuthEpochAdvance !== undefined) {
+      await this.#options.onMinAuthEpochAdvance(this.#minAuthEpoch)
     }
   }
 
@@ -1356,7 +1390,17 @@ export class LocalControlIpcServer {
             sendReply(false, undefined, 'Daemon is not paired with a Cloud Hub; cannot verify DirectAttachTicket.')
             return
           }
-          const verified = verifyDirectAttachTicket(req.ticket, hubPin.hubEd25519PubHex)
+          if (hubPin.revoked === true) {
+            sendReply(false, undefined, 'Daemon pairing has been revoked; DirectAttachTicket rejected.')
+            return
+          }
+          const minAuthEpoch = hubPin.minAuthEpoch ?? 0
+          const verified = verifyDirectAttachTicket(req.ticket, hubPin.hubEd25519PubHex, {
+            expectedHubId: hubPin.hubId,
+            expectedMachineId: this.#options.identity.machineId,
+            endpoint: 'local_ipc',
+            minAuthEpoch,
+          })
           if (!verified.ok) {
             sendReply(false, undefined, `DirectAttachTicket rejected (${verified.reason}): ${verified.message}`)
             return
@@ -1368,6 +1412,10 @@ export class LocalControlIpcServer {
           }
           if (!ticketPayload.allowedEndpoints.includes('local_ipc')) {
             sendReply(false, undefined, 'DirectAttachTicket does not permit local_ipc endpoint.')
+            return
+          }
+          if (ticketPayload.authEpoch < minAuthEpoch) {
+            sendReply(false, undefined, 'DirectAttachTicket authEpoch has been revoked.')
             return
           }
 
@@ -1397,14 +1445,65 @@ export class LocalControlIpcServer {
                 sendReply(false, undefined, 'Direct-attach workspace_files scope requires an fs.* RPC payload.')
                 return
               }
-              const writeMethods = new Set(['fs.write', 'fs.writeFile', 'fs.mkdir', 'fs.rm', 'fs.rename'])
-              if (ticketPayload.scope.readOnly && writeMethods.has(req.rpc.method)) {
+              const readOnlyFsMethods = new Set([
+                'fs.read',
+                'fs.readFile',
+                'fs.stat',
+                'fs.listDir',
+                'fs.readdir',
+                'fs.search',
+              ])
+              const isReadMethod = readOnlyFsMethods.has(req.rpc.method)
+              if (ticketPayload.scope.readOnly && !isReadMethod) {
                 sendReply(false, undefined, 'DirectAttachTicket workspace_files scope is read-only.')
                 return
               }
-              const outcome = await this.#options.router.dispatchRpc({
+              const scopedPolicy: ExecutionPolicyPayload = {
+                v: 1,
+                policyId: `dat_${ticketPayload.ticketId}`,
+                hubId: ticketPayload.hubId,
+                machineId: ticketPayload.machineId,
+                sessionId: ticketPayload.clientSessionId,
+                grantTier: ticketPayload.scope.readOnly ? 'read_only' : 'workspace_write',
+                workspaceRoot: ticketPayload.scope.workspaceRoot,
+                writePaths: ticketPayload.scope.readOnly ? [] : [ticketPayload.scope.workspaceRoot],
+                allowNetwork: false,
+                stepCredentialLeases: [],
+                nmemEnvScrub: { scrubKeys: [...DEFAULT_SCRUBBED_MEMORY_ENV_KEYS] },
+                issuedAtMs: ticketPayload.issuedAtMs,
+                expiresAtMs: ticketPayload.expiresAtMs,
+              }
+              const pathMode: 'read' | 'write' = isReadMethod ? 'read' : 'write'
+              if (req.rpc.method === 'fs.rename') {
+                const fromPath = req.rpc.params['from']
+                const toPath = req.rpc.params['to']
+                if (typeof fromPath !== 'string' || typeof toPath !== 'string') {
+                  sendReply(false, undefined, 'POLICY_DENIED: fs.rename requires string from and to parameters.')
+                  return
+                }
+                await assertPathAccess(fromPath, 'write', {
+                  policy: scopedPolicy,
+                  profileDir: this.#options.profileDir,
+                })
+                await assertPathAccess(toPath, 'write', {
+                  policy: scopedPolicy,
+                  profileDir: this.#options.profileDir,
+                })
+              } else {
+                const targetPath = req.rpc.params['path']
+                if (typeof targetPath !== 'string') {
+                  sendReply(false, undefined, `POLICY_DENIED: ${req.rpc.method} requires a string path parameter.`)
+                  return
+                }
+                await assertPathAccess(targetPath, pathMode, {
+                  policy: scopedPolicy,
+                  profileDir: this.#options.profileDir,
+                })
+              }
+              const outcome = await this.#options.router.dispatchScopedRpc({
                 method: req.rpc.method,
                 params: req.rpc.params,
+                verifiedPolicy: scopedPolicy,
               })
               if (outcome.ok) {
                 sendReply(true, outcome.result)

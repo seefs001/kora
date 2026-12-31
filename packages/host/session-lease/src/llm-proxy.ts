@@ -429,12 +429,20 @@ export class LlmProxyLeaseStore {
       }
     }
 
-    // Cryptographic verification.
-    let sigValid = false
-    if (decodedPayload.alg === 'ed25519') {
-      if (this.#ed25519KeyPair !== undefined) {
-        sigValid = ed25519Verify(this.#ed25519KeyPair.publicKeyHex, encodedPayload, signature)
+    // Cryptographic verification strictly bound to the store's configured verification mode
+    // (never select verifier algorithm solely from untrusted token payload).
+    const expectedAlg: SignedTokenPayload['alg'] = this.#ed25519KeyPair !== undefined ? 'ed25519' : 'hmac-sha256'
+    if (decodedPayload.alg !== expectedAlg) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'LLM_LEASE_INVALID',
+        message: 'LLM proxy lease signature algorithm does not match Hub verifier mode.',
       }
+    }
+    let sigValid = false
+    if (this.#ed25519KeyPair !== undefined) {
+      sigValid = ed25519Verify(this.#ed25519KeyPair.publicKeyHex, encodedPayload, signature)
     } else {
       const expectedMac = hmacSha256Hex(this.#signingSecret, encodedPayload)
       sigValid = timingSafeEqualHex(signature, expectedMac)
@@ -673,16 +681,30 @@ export async function startLlmLeaseProxyServer(
 
       try {
         const bodyText = await readRequestBody(req, MAX_PROXY_BODY_BYTES)
+        // Re-verify lease liveness AFTER reading request body to eliminate TOCTOU forwarding windows
+        // when a lease is fenced/revoked while the client streams the body.
+        const postBodyVerified = options.store.verifyLlmProxyToken(rawToken)
+        if (!postBodyVerified.ok) {
+          sendJsonResponse(res, postBodyVerified.httpStatus, {
+            ok: false,
+            code: postBodyVerified.code,
+            message: postBodyVerified.message,
+            ...(postBodyVerified.leaseId !== undefined ? { leaseId: postBodyVerified.leaseId } : {}),
+            ...(postBodyVerified.sessionId !== undefined ? { sessionId: postBodyVerified.sessionId } : {}),
+            ...(postBodyVerified.leaseEpoch !== undefined ? { leaseEpoch: postBodyVerified.leaseEpoch } : {}),
+          })
+          return
+        }
         if (options.onAuthorizedRequest !== undefined) {
-          await options.onAuthorizedRequest(req, res, verified, bodyText)
+          await options.onAuthorizedRequest(req, res, postBodyVerified, bodyText)
           return
         }
         sendJsonResponse(res, 200, {
           ok: true,
-          leaseId: verified.lease.leaseId,
-          sessionId: verified.sessionId,
-          machineId: verified.machineId,
-          leaseEpoch: verified.leaseEpoch,
+          leaseId: postBodyVerified.lease.leaseId,
+          sessionId: postBodyVerified.sessionId,
+          machineId: postBodyVerified.machineId,
+          leaseEpoch: postBodyVerified.leaseEpoch,
           method: req.method ?? 'GET',
           path: req.url ?? '/',
         })

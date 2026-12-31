@@ -30,6 +30,7 @@ import {
   isValidSha256Hex,
   sha256Hex,
   x25519PublicKeyHexToB64,
+  type DaemonPermission,
   type DirectTailscaleHint,
   type Ed25519PublicKeyB64,
   type HubId,
@@ -149,6 +150,10 @@ export interface HubPinRecord {
   readonly destroyEpoch?: number
   /** Whether Cloud Hub has revoked this pairing. */
   readonly revoked?: boolean
+  /** Optional fine-grained daemon permission ceiling persisted from the pairing token. */
+  readonly permissionCeiling?: readonly DaemonPermission[]
+  /** Optional monotonic Hub authEpoch floor synchronized from Cloud Hub. */
+  readonly minAuthEpoch?: number
 }
 
 /** Structured JSONL log entry written by {@link RotatingLogger}. */
@@ -649,6 +654,23 @@ export async function loadOrCreateIdentity(
   return record
 }
 
+const VALID_DAEMON_PERMISSIONS = new Set<string>([
+  'fs.read',
+  'fs.write',
+  'subprocess.exec',
+  'sandbox.run',
+  'git.read',
+  'git.write',
+  'worktree.manage',
+  'pty.attach',
+  'lsp.run',
+  'mcp.stdio',
+  'ptc.eval',
+  'jobs.manage',
+  'acp.run',
+  'desktop.gui',
+])
+
 function parseHubPinRecord(raw: unknown): HubPinRecord | null {
   if (!isPlainObject(raw)) return null
   if (raw['v'] !== 1) return null
@@ -686,6 +708,32 @@ function parseHubPinRecord(raw: unknown): HubPinRecord | null {
     return null
   }
 
+  let permissionCeiling: readonly DaemonPermission[] | undefined
+  if (raw['permissionCeiling'] !== undefined) {
+    if (
+      !Array.isArray(raw['permissionCeiling'])
+      || !raw['permissionCeiling'].every(
+        (entry: unknown): entry is DaemonPermission =>
+          typeof entry === 'string' && VALID_DAEMON_PERMISSIONS.has(entry),
+      )
+    ) {
+      return null
+    }
+    permissionCeiling = [...raw['permissionCeiling']]
+  }
+
+  let minAuthEpoch: number | undefined
+  if (raw['minAuthEpoch'] !== undefined) {
+    if (
+      typeof raw['minAuthEpoch'] !== 'number'
+      || !Number.isSafeInteger(raw['minAuthEpoch'])
+      || raw['minAuthEpoch'] < 0
+    ) {
+      return null
+    }
+    minAuthEpoch = raw['minAuthEpoch']
+  }
+
   const label = typeof raw['label'] === 'string' ? raw['label'] : undefined
   const destroyEpoch = typeof raw['destroyEpoch'] === 'number' ? raw['destroyEpoch'] : undefined
   const revoked = typeof raw['revoked'] === 'boolean' ? raw['revoked'] : undefined
@@ -714,6 +762,8 @@ function parseHubPinRecord(raw: unknown): HubPinRecord | null {
     ...(directTailscaleHint !== undefined ? { directTailscaleHint } : {}),
     ...(destroyEpoch !== undefined ? { destroyEpoch } : {}),
     ...(revoked !== undefined ? { revoked } : {}),
+    ...(permissionCeiling !== undefined ? { permissionCeiling } : {}),
+    ...(minAuthEpoch !== undefined ? { minAuthEpoch } : {}),
   }
 }
 

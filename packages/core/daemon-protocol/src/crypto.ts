@@ -28,6 +28,7 @@ import {
 } from 'node:crypto'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type {
+  DirectAttachEndpointKind,
   DirectAttachTicket,
   DirectAttachTicketPayload,
   ExecutionPolicyEnvelope,
@@ -52,6 +53,7 @@ import {
   RELAY_PREIMAGE_PREFIX,
   RELAY_ROUTE_DOMAIN,
   isValidMachineId,
+  isValidRelayRouteId,
   parseRelayBearerPreimage,
   type Ed25519PublicKeyB64,
   type Ed25519SignatureB64Url,
@@ -75,12 +77,19 @@ const MAX_NOISE_NONCE = 0xffff_ffff_ffff_ffffn
 
 const HEX_64_RE = /^[0-9a-fA-F]{64}$/u
 const HEX_EVEN_RE = /^(?:[0-9a-fA-F]{2})+$/u
+const B64_RE = /^[A-Za-z0-9+/]+=*$/u
 const B64URL_RE = /^[A-Za-z0-9_-]+$/u
 const URL_IN_TOKEN_RE = /^(?:https?|wss?):\/\/|[?&#]token=/iu
 const WHITESPACE_RE = /\s/u
 
 const EXECUTION_POLICY_SIGN_DOMAIN = 'dsh-execution-policy-v1\0'
 const DIRECT_ATTACH_TICKET_SIGN_DOMAIN = 'dsh-direct-attach-ticket-v1\0'
+
+const MAX_PAIRING_TOKEN_TTL_MS: Readonly<Record<SignedPairingTokenPayload['kind'], number>> = {
+  ephemeral: 30 * 60_000,
+  persistent: 24 * 60 * 60_000,
+  headless_ci: 365 * 24 * 60 * 60_000,
+}
 
 /** Domain separator used by {@link derivePairingSas} for pairing SAS derivation. */
 export const PAIRING_SAS_DOMAIN = 'dsh-pairing-sas-v1' as const
@@ -338,6 +347,8 @@ export interface ClaimMacInput {
   readonly daemonPubHex: string
   /** Per-attempt CSPRNG nonce string. */
   readonly nonce: string
+  /** Optional `Noise_NK` handshake transcript hash (64 hex chars) binding the MAC to the active encrypted carrier. */
+  readonly handshakeHashHex?: string
 }
 
 /** Structured inputs bound into {@link derivePairingSas}. */
@@ -434,12 +445,38 @@ export interface NoiseNKResponder {
   writeMessage2(payload?: Uint8Array): NoiseResponderWriteMessage2Result
 }
 
+/** Optional audience and clock constraints enforced by {@link verifyExecutionPolicyEnvelope}. */
+export interface VerifyExecutionPolicyOptions {
+  /** Reference Unix timestamp in milliseconds for expiry verification (defaults to `Date.now()`). */
+  readonly nowMs?: number
+  /** Expected issuing Cloud Hub identifier (`hub_<id>`). */
+  readonly expectedHubId?: string
+  /** Expected target daemon machine identifier (`mch_<id>`). */
+  readonly expectedMachineId?: string
+  /** Expected session identifier bound to the policy envelope. */
+  readonly expectedSessionId?: string
+}
+
+/** Optional audience, endpoint, epoch, and clock constraints enforced by {@link verifyDirectAttachTicket}. */
+export interface VerifyDirectAttachTicketOptions {
+  /** Reference Unix timestamp in milliseconds for expiry verification (defaults to `Date.now()`). */
+  readonly nowMs?: number
+  /** Expected issuing Cloud Hub identifier (`hub_<id>`). */
+  readonly expectedHubId?: string
+  /** Expected target daemon machine identifier (`mch_<id>`). */
+  readonly expectedMachineId?: string
+  /** Fast-path direct endpoint kind being redeemed (must be listed in `payload.allowedEndpoints`). */
+  readonly endpoint?: DirectAttachEndpointKind
+  /** Minimum monotonic Hub `authEpoch` required (tickets below this floor are rejected as revoked). */
+  readonly minAuthEpoch?: number
+}
+
 /** Verification outcome returned by {@link verifyExecutionPolicyEnvelope}. */
 export type PolicyEnvelopeVerifyResult =
   | { readonly ok: true; readonly payload: ExecutionPolicyPayload }
   | {
     readonly ok: false
-    readonly reason: 'invalid_signature' | 'signer_mismatch' | 'expired' | 'malformed_payload'
+    readonly reason: 'invalid_signature' | 'signer_mismatch' | 'expired' | 'malformed_payload' | 'audience_mismatch'
     readonly message: string
   }
 
@@ -448,7 +485,13 @@ export type DirectAttachTicketVerifyResult =
   | { readonly ok: true; readonly payload: DirectAttachTicketPayload }
   | {
     readonly ok: false
-    readonly reason: 'invalid_signature' | 'expired' | 'malformed_payload'
+    readonly reason:
+      | 'invalid_signature'
+      | 'expired'
+      | 'malformed_payload'
+      | 'audience_mismatch'
+      | 'endpoint_forbidden'
+      | 'epoch_revoked'
     readonly message: string
   }
 
@@ -567,9 +610,12 @@ export function ed25519PublicKeyHexToB64(publicKeyHex: string): Ed25519PublicKey
  * @returns Lowercase 64-character hexadecimal public key.
  */
 export function ed25519PublicKeyB64ToHex(publicKeyB64: string): string {
+  if (!B64_RE.test(publicKeyB64) || publicKeyB64.length % 4 !== 0) {
+    throw new RangeError('Ed25519 base64 public key must be canonical standard base64.')
+  }
   const raw = Buffer.from(publicKeyB64, 'base64')
-  if (raw.byteLength !== RAW_KEY_BYTES) {
-    throw new RangeError(`Ed25519 base64 public key must decode to 32 bytes, received ${raw.byteLength}.`)
+  if (raw.byteLength !== RAW_KEY_BYTES || raw.toString('base64') !== publicKeyB64) {
+    throw new RangeError(`Ed25519 base64 public key must decode canonically to 32 bytes, received ${raw.byteLength}.`)
   }
   return raw.toString('hex')
 }
@@ -621,9 +667,12 @@ export function x25519PublicKeyHexToB64(publicKeyHex: string): X25519PublicKeyB6
  * @returns Lowercase 64-character hexadecimal public key.
  */
 export function x25519PublicKeyB64ToHex(publicKeyB64: string): string {
+  if (!B64_RE.test(publicKeyB64) || publicKeyB64.length % 4 !== 0) {
+    throw new RangeError('X25519 base64 public key must be canonical standard base64.')
+  }
   const raw = Buffer.from(publicKeyB64, 'base64')
-  if (raw.byteLength !== RAW_KEY_BYTES) {
-    throw new RangeError(`X25519 base64 public key must decode to 32 bytes, received ${raw.byteLength}.`)
+  if (raw.byteLength !== RAW_KEY_BYTES || raw.toString('base64') !== publicKeyB64) {
+    throw new RangeError(`X25519 base64 public key must decode canonically to 32 bytes, received ${raw.byteLength}.`)
   }
   return raw.toString('hex')
 }
@@ -727,7 +776,9 @@ export function ed25519Verify(
   if (!HEX_64_RE.test(publicKeyHex) || !B64URL_RE.test(sigB64Url)) return false
   try {
     const sigBuf = Buffer.from(sigB64Url, 'base64url')
-    if (sigBuf.byteLength !== ED25519_SIG_BYTES) return false
+    if (sigBuf.byteLength !== ED25519_SIG_BYTES || sigBuf.toString('base64url') !== sigB64Url) {
+      return false
+    }
     const pubKey = ed25519PublicKeyFromHex(publicKeyHex)
     return verify(null, toBuffer(payload), pubKey, sigBuf)
   } catch (_verifyErr) {
@@ -797,57 +848,128 @@ function parseIpv4Octets(host: string): readonly [number, number, number, number
   return [a, b, c, d]
 }
 
-function extractMappedIpv4FromIpv6(rawIpv6: string): readonly [number, number, number, number] | null {
+type Ipv6Groups = readonly [number, number, number, number, number, number, number, number]
+
+function parseIpv6SegmentList(segment: string): number[] | null {
+  if (segment.length === 0) return []
+  const tokens = segment.split(':')
+  const groups: number[] = []
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]
+    if (token === undefined || token.length === 0) return null
+    if (token.includes('.')) {
+      if (i !== tokens.length - 1) return null
+      const ipv4 = parseIpv4Octets(token)
+      if (ipv4 === null) return null
+      groups.push(((ipv4[0] << 8) | ipv4[1]) & 0xffff, ((ipv4[2] << 8) | ipv4[3]) & 0xffff)
+      continue
+    }
+    if (!/^[0-9a-f]{1,4}$/u.test(token)) return null
+    groups.push(Number.parseInt(token, 16))
+  }
+  return groups
+}
+
+function parseIpv6Groups(rawIpv6: string): Ipv6Groups | null {
   const lower = rawIpv6.toLowerCase()
-  const dotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/u.exec(lower)
-  if (dotted !== null && dotted[1] !== undefined) {
-    return parseIpv4Octets(dotted[1])
+  if (lower.length === 0 || lower.includes('%')) return null
+  const halves = lower.split('::')
+  if (halves.length > 2) return null
+
+  if (halves.length === 1) {
+    const full = parseIpv6SegmentList(halves[0] ?? '')
+    if (full === null || full.length !== 8) return null
+    return full as unknown as Ipv6Groups
   }
-  const hexGroups = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u.exec(lower)
-  if (hexGroups !== null && hexGroups[1] !== undefined && hexGroups[2] !== undefined) {
-    const hi = Number.parseInt(hexGroups[1], 16)
-    const lo = Number.parseInt(hexGroups[2], 16)
-    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]
-  }
-  return null
+
+  const left = parseIpv6SegmentList(halves[0] ?? '')
+  const right = parseIpv6SegmentList(halves[1] ?? '')
+  if (left === null || right === null) return null
+  const missing = 8 - (left.length + right.length)
+  if (missing < 1) return null
+  const expanded = [...left, ...new Array<number>(missing).fill(0), ...right]
+  if (expanded.length !== 8) return null
+  return expanded as unknown as Ipv6Groups
 }
 
 function classifyIpv4(octets: readonly [number, number, number, number]): 'blocked' | 'loopback' | 'tailscale' | 'private_lan' | 'public' {
-  const [a, b] = octets
-  // Unspecified 0.0.0.0/8 and link-local / cloud metadata 169.254.0.0/16 are ALWAYS blocked.
-  if (a === 0 || (a === 169 && b === 254)) return 'blocked'
+  const [a, b, c, d] = octets
+  // Unspecified 0.0.0.0/8, link-local / cloud metadata 169.254.0.0/16,
+  // and Alibaba Cloud IMDS 100.100.100.200 are ALWAYS blocked.
+  if (a === 0 || (a === 169 && b === 254) || (a === 100 && b === 100 && c === 100 && d === 200)) {
+    return 'blocked'
+  }
   // Loopback 127.0.0.0/8.
   if (a === 127) return 'loopback'
-  // Tailscale CGNAT 100.64.0.0/10 (100.64.0.0 - 100.127.255.255).
+  // Tailscale CGNAT 100.64.0.0/10 (100.64.0.0 - 100.127.255.255, excluding Alibaba IMDS above).
   if (a === 100 && b >= 64 && b <= 127) return 'tailscale'
   // RFC1918 private LAN ranges.
   if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return 'private_lan'
   return 'public'
 }
 
-function classifyHost(hostname: string): 'blocked' | 'loopback' | 'tailscale' | 'private_lan' | 'public' {
-  const lower = hostname.toLowerCase()
-  if (BLOCKED_METADATA_HOSTS.has(lower)) return 'blocked'
-  if (lower === 'localhost' || lower.endsWith('.localhost')) return 'loopback'
+function classifyIpv6(groups: Ipv6Groups): 'blocked' | 'loopback' | 'tailscale' | 'private_lan' | 'public' {
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups
+  // Loopback ::1.
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) {
+    return 'loopback'
+  }
+  // Unspecified :: and deprecated IPv4-compatible ::/96 (excluding ::1 handled above).
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    return 'blocked'
+  }
+  // IPv4-mapped ::ffff:0:0/96 and RFC 2765 SIIT ::ffff:0:0:0/96.
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && ((g4 === 0 && g5 === 0xffff) || (g4 === 0xffff && g5 === 0))) {
+    return 'blocked'
+  }
+  // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48.
+  if (g0 === 0x0064 && g1 === 0xff9b && ((g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) || g2 === 0x0001)) {
+    return 'blocked'
+  }
+  // Link-local fe80::/10 (fe80..febf) and multicast ff00::/8.
+  if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xff00) === 0xff00) {
+    return 'blocked'
+  }
+  // AWS EC2 IPv6 IMDS fd00:ec2::254 (must be checked before generic fc00::/7 ULA).
+  if (g0 === 0xfd00 && g1 === 0x0ec2 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0x0254) {
+    return 'blocked'
+  }
+  // Tailscale IPv6 ULA fd7a:115c:a1e0::/48.
+  if (g0 === 0xfd7a && g1 === 0x115c && g2 === 0xa1e0) {
+    return 'tailscale'
+  }
+  // Generic IPv6 ULA fc00::/7.
+  if ((g0 & 0xfe00) === 0xfc00) {
+    return 'private_lan'
+  }
+  return 'public'
+}
 
-  if (lower.startsWith('[') && lower.endsWith(']')) {
-    const bare = lower.slice(1, -1)
-    if (bare === '::1' || bare === '0:0:0:0:0:0:0:1') return 'loopback'
-    if (bare === '::' || bare === '0:0:0:0:0:0:0:0') return 'blocked'
-    const mapped = extractMappedIpv4FromIpv6(bare)
-    if (mapped !== null) return classifyIpv4(mapped)
-    // Link-local fe80::/10 (fe80..febf).
-    if (/^fe[89ab][0-9a-f]:/u.test(bare)) return 'blocked'
-    // Tailscale IPv6 ULA fd7a:115c:a1e0::/48.
-    if (bare.startsWith('fd7a:115c:a1e0:')) return 'tailscale'
-    // Generic IPv6 ULA fc00::/7.
-    if (/^f[cd][0-9a-f]{2}:/u.test(bare)) return 'private_lan'
-    return 'public'
+function classifyHost(rawHost: string): 'blocked' | 'loopback' | 'tailscale' | 'private_lan' | 'public' {
+  const normalized = rawHost.toLowerCase().replace(/\.+$/u, '')
+  if (normalized.length === 0) return 'blocked'
+  if (BLOCKED_METADATA_HOSTS.has(normalized)) return 'blocked'
+  if (normalized === 'localhost' || normalized.endsWith('.localhost')) return 'loopback'
+
+  if (normalized.startsWith('[') && normalized.endsWith(']')) {
+    const bare = normalized.slice(1, -1)
+    const groups = parseIpv6Groups(bare)
+    if (groups === null) return 'blocked'
+    return classifyIpv6(groups)
   }
 
-  const ipv4 = parseIpv4Octets(lower)
+  const ipv4 = parseIpv4Octets(normalized)
   if (ipv4 !== null) return classifyIpv4(ipv4)
   return 'public'
+}
+
+function isValidTailscaleIp(rawIp: string): boolean {
+  if (rawIp.length === 0 || WHITESPACE_RE.test(rawIp)) return false
+  const ipv4 = parseIpv4Octets(rawIp)
+  if (ipv4 !== null) return classifyIpv4(ipv4) === 'tailscale'
+  const ipv6 = parseIpv6Groups(rawIp)
+  if (ipv6 !== null) return classifyIpv6(ipv6) === 'tailscale'
+  return false
 }
 
 function effectivePort(url: URL): string {
@@ -954,46 +1076,54 @@ export function verifyCredentialSecret(credentialSecret: string, storedVerifier:
 }
 
 function buildClaimMacBytes(input: ClaimMacInput): Buffer {
-  return Buffer.concat([
+  const parts: Buffer[] = [
     encodeLengthPrefixedUtf8(CLAIM_MAC_DOMAIN),
     encodeLengthPrefixedUtf8(input.tokenId),
     encodeLengthPrefixedUtf8(input.machineId),
     encodeLengthPrefixedUtf8(input.daemonPubHex.toLowerCase()),
     encodeLengthPrefixedUtf8(input.nonce),
-  ])
+  ]
+  if (input.handshakeHashHex !== undefined) {
+    parts.push(encodeLengthPrefixedUtf8(input.handshakeHashHex.toLowerCase()))
+  }
+  return Buffer.concat(parts)
 }
 
 /**
- * Compute an anti-race pairing `claimMac` binding `(tokenId, machineId, daemonPubHex, nonce)`
- * under the pairing credential verifier or secret via HMAC-SHA256.
- * @param credentialVerifierOrSecret - Shared HMAC key (typically `credentialVerifier` or `credentialSecret`).
+ * Compute an anti-race pairing `claimMac` binding `(tokenId, machineId, daemonPubHex, nonce[, handshakeHashHex])`
+ * under the verified plaintext pairing `credentialSecret` via HMAC-SHA256.
+ * Callers MUST key this exclusively with the plaintext credential secret and NEVER with
+ * the Hub-persisted SHA-256 `credentialVerifier` hash.
+ * @param credentialSecret - Plaintext pairing credential secret (never the persisted SHA-256 verifier hash).
  * @param input - Structured claim binding tuple.
  * @returns Lowercase 64-character hexadecimal HMAC-SHA256 tag (`Sha256Hex`).
  */
 export function computeClaimMac(
-  credentialVerifierOrSecret: string,
+  credentialSecret: string,
   input: ClaimMacInput,
 ): Sha256Hex {
-  if (credentialVerifierOrSecret.length === 0) {
-    throw new RangeError('credentialVerifierOrSecret must not be empty.')
+  if (credentialSecret.length === 0) {
+    throw new RangeError('credentialSecret must not be empty.')
   }
-  return hmacSha256Hex(credentialVerifierOrSecret, buildClaimMacBytes(input))
+  return hmacSha256Hex(credentialSecret, buildClaimMacBytes(input))
 }
 
 /**
  * Verify an anti-race pairing `claimMac` using constant-time comparison (`timingSafeEqual`).
- * @param credentialVerifierOrSecret - Shared HMAC key used to compute the expected tag.
+ * Callers MUST verify `credentialSecret` against the stored SHA-256 verifier first and key
+ * `verifyClaimMac` exclusively with the plaintext `credentialSecret` (never the persisted SHA-256 verifier hash).
+ * @param credentialSecret - Verified plaintext pairing credential secret (never the persisted SHA-256 verifier hash).
  * @param input - Structured claim binding tuple.
  * @param claimMacHex - Candidate 64-character hexadecimal MAC tag.
  * @returns `true` only when the MAC matches in constant time.
  */
 export function verifyClaimMac(
-  credentialVerifierOrSecret: string,
+  credentialSecret: string,
   input: ClaimMacInput,
   claimMacHex: string,
 ): boolean {
-  if (credentialVerifierOrSecret.length === 0) return false
-  const expected = computeClaimMac(credentialVerifierOrSecret, input)
+  if (credentialSecret.length === 0) return false
+  const expected = computeClaimMac(credentialSecret, input)
   return timingSafeEqualHex(expected, claimMacHex)
 }
 
@@ -1035,6 +1165,15 @@ export function issuePairingToken(
     throw new RangeError(`Invalid hubId "${input.hubId}"; expected hub_<id>.`)
   }
   assertSafeHubOrigin(input.hubUrl, input.originOptions)
+  if (input.directTailscaleHint !== undefined && parseOptionalTailscaleHint(input.directTailscaleHint) === null) {
+    throw new RangeError('Invalid directTailscaleHint; expected a valid Tailscale IP and port in 1..65535.')
+  }
+  if (input.relay !== undefined) {
+    const relayCheck = parseOptionalRelayBootstrap(input.relay, input.originOptions)
+    if (!relayCheck.ok) {
+      throw new RangeError(relayCheck.message)
+    }
+  }
 
   const privKey = createPrivateKey(hubEd25519PrivateKeyPem)
   if (privKey.asymmetricKeyType !== 'ed25519') {
@@ -1052,8 +1191,10 @@ export function issuePairingToken(
 
   const issuedAtMs = input.nowMs ?? Date.now()
   const ttlMs = input.ttlMs ?? defaultTtlForKind(input.kind)
-  if (!Number.isFinite(issuedAtMs) || !Number.isFinite(ttlMs) || ttlMs <= 0) {
-    throw new RangeError('Pairing token issuedAtMs and ttlMs must be positive finite numbers.')
+  if (!Number.isFinite(issuedAtMs) || !Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > MAX_PAIRING_TOKEN_TTL_MS[input.kind]) {
+    throw new RangeError(
+      `Pairing token issuedAtMs and ttlMs must be positive finite numbers within max TTL (${MAX_PAIRING_TOKEN_TTL_MS[input.kind]}ms).`,
+    )
   }
   const expiresAtMs = issuedAtMs + ttlMs
 
@@ -1180,39 +1321,93 @@ function parseOptionalTailscaleHint(value: unknown): DirectTailscaleHint | undef
   if (value === undefined) return undefined
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
   const rec = value as Record<string, unknown>
-  if (typeof rec['tailscaleIp'] !== 'string' || typeof rec['port'] !== 'number' || !Number.isSafeInteger(rec['port'])) {
+  if (
+    typeof rec['tailscaleIp'] !== 'string'
+    || !isValidTailscaleIp(rec['tailscaleIp'])
+    || typeof rec['port'] !== 'number'
+    || !Number.isSafeInteger(rec['port'])
+    || rec['port'] < 1
+    || rec['port'] > 65535
+  ) {
     return null
   }
   return { tailscaleIp: rec['tailscaleIp'], port: rec['port'] }
 }
 
-function parseOptionalRelayBootstrap(value: unknown): PairingRelayBootstrap | undefined | null {
-  if (value === undefined) return undefined
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
-  const rec = value as Record<string, unknown>
-  if (typeof rec['relayUrl'] !== 'string'
-    || !rec['relayUrl'].startsWith('wss://')
-    || typeof rec['routeId'] !== 'string'
-    || typeof rec['routeSecretB64Url'] !== 'string') {
-    return null
+function parseOptionalRelayBootstrap(
+  value: unknown,
+  originOptions?: SafeHubOriginOptions,
+): { readonly ok: true; readonly relay: PairingRelayBootstrap | undefined }
+  | { readonly ok: false; readonly reason: 'malformed_payload' | 'ssrf_origin_rejected'; readonly message: string } {
+  if (value === undefined) return { ok: true, relay: undefined }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return { ok: false, reason: 'malformed_payload', message: 'Pairing token relay bootstrap must be an object.' }
   }
+  const rec = value as Record<string, unknown>
+  if (
+    typeof rec['relayUrl'] !== 'string'
+    || typeof rec['routeId'] !== 'string'
+    || typeof rec['routeSecretB64Url'] !== 'string'
+    || !B64URL_RE.test(rec['routeSecretB64Url'])
+  ) {
+    return { ok: false, reason: 'malformed_payload', message: 'Pairing token relay bootstrap is malformed.' }
+  }
+  if (!isValidRelayRouteId(rec['routeId'])) {
+    return { ok: false, reason: 'malformed_payload', message: 'Pairing token relay routeId is invalid.' }
+  }
+
+  const relayOriginOptions: SafeHubOriginOptions = {
+    ...(originOptions?.allowLoopback !== undefined ? { allowLoopback: originOptions.allowLoopback } : {}),
+    ...(originOptions?.allowTailscale !== undefined ? { allowTailscale: originOptions.allowTailscale } : {}),
+    ...(originOptions?.allowPrivateLan !== undefined ? { allowPrivateLan: originOptions.allowPrivateLan } : {}),
+  }
+
+  let parsedRelayUrl: URL
+  try {
+    parsedRelayUrl = assertSafeHubOrigin(rec['relayUrl'], relayOriginOptions)
+  } catch (originErr) {
+    return {
+      ok: false,
+      reason: 'ssrf_origin_rejected',
+      message: originErr instanceof Error ? originErr.message : 'Relay URL failed SSRF verification.',
+    }
+  }
+
+  if (parsedRelayUrl.protocol !== 'wss:') {
+    const hostClass = classifyHost(parsedRelayUrl.hostname)
+    const allowPlainWs = parsedRelayUrl.protocol === 'ws:'
+      && ((hostClass === 'loopback' && originOptions?.allowLoopback === true)
+        || (hostClass === 'private_lan' && originOptions?.allowPrivateLan === true))
+    if (!allowPlainWs) {
+      return {
+        ok: false,
+        reason: 'ssrf_origin_rejected',
+        message: 'Pairing token relayUrl must use wss:// unless loopback/private plain ws:// is explicitly allowed.',
+      }
+    }
+  }
+
   return {
-    relayUrl: rec['relayUrl'] as `wss://${string}`,
-    routeId: brandString<RouteId>(rec['routeId']),
-    routeSecretB64Url: rec['routeSecretB64Url'],
+    ok: true,
+    relay: {
+      relayUrl: rec['relayUrl'] as `wss://${string}`,
+      routeId: brandString<RouteId>(rec['routeId']),
+      routeSecretB64Url: rec['routeSecretB64Url'],
+    },
   }
 }
 
 function validateParsedPairingPayload(
   raw: unknown,
   expectedKind: SignedPairingTokenPayload['kind'],
+  originOptions?: SafeHubOriginOptions,
 ): {
   readonly ok: true
   readonly payload: SignedPairingTokenPayload
   readonly hubEd25519PubHex: string
   readonly hubNoiseStaticPubHex: string
 }
-  | { readonly ok: false; readonly reason: 'unsupported_version' | 'malformed_payload'; readonly message: string } {
+  | { readonly ok: false; readonly reason: 'unsupported_version' | 'malformed_payload' | 'ssrf_origin_rejected'; readonly message: string } {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return { ok: false, reason: 'malformed_payload', message: 'Pairing token payload must be a JSON object.' }
   }
@@ -1241,6 +1436,14 @@ function validateParsedPairingPayload(
     || obj['expiresAtMs'] <= obj['issuedAtMs']) {
     return { ok: false, reason: 'malformed_payload', message: 'Pairing token timestamps are invalid.' }
   }
+  const ttlMs = obj['expiresAtMs'] - obj['issuedAtMs']
+  if (ttlMs > MAX_PAIRING_TOKEN_TTL_MS[expectedKind]) {
+    return {
+      ok: false,
+      reason: 'malformed_payload',
+      message: `Pairing token TTL (${ttlMs}ms) exceeds maximum allowed for "${expectedKind}".`,
+    }
+  }
   if (typeof obj['hubVerifyEd25519PubB64'] !== 'string' || typeof obj['hubNoiseStaticPubB64'] !== 'string') {
     return { ok: false, reason: 'malformed_payload', message: 'Pairing token is missing pinned Hub public keys.' }
   }
@@ -1255,10 +1458,11 @@ function validateParsedPairingPayload(
   if (directTailscaleHint === null) {
     return { ok: false, reason: 'malformed_payload', message: 'Pairing token directTailscaleHint is malformed.' }
   }
-  const relay = parseOptionalRelayBootstrap(obj['relay'])
-  if (relay === null) {
-    return { ok: false, reason: 'malformed_payload', message: 'Pairing token relay bootstrap is malformed.' }
+  const relayParsed = parseOptionalRelayBootstrap(obj['relay'], originOptions)
+  if (!relayParsed.ok) {
+    return relayParsed
   }
+  const relay = relayParsed.relay
   if (obj['suggestedName'] !== undefined && typeof obj['suggestedName'] !== 'string') {
     return { ok: false, reason: 'malformed_payload', message: 'Pairing token suggestedName must be a string.' }
   }
@@ -1390,14 +1594,19 @@ export function parseAndVerifyPairingTokenOffline(
     return { ok: false, reason: 'malformed_encoding', message: 'Pairing token segments must be unpadded base64url.' }
   }
 
+  const payloadBuf = Buffer.from(payloadB64Url, 'base64url')
+  if (payloadBuf.toString('base64url') !== payloadB64Url) {
+    return { ok: false, reason: 'malformed_encoding', message: 'Pairing token payload segment is not canonical unpadded base64url.' }
+  }
+
   let decodedJson: unknown
   try {
-    decodedJson = JSON.parse(Buffer.from(payloadB64Url, 'base64url').toString('utf8'))
+    decodedJson = JSON.parse(payloadBuf.toString('utf8'))
   } catch (_jsonErr) {
     return { ok: false, reason: 'malformed_payload', message: 'Pairing token payload is not valid JSON.' }
   }
 
-  const validated = validateParsedPairingPayload(decodedJson, matched.expectedKind)
+  const validated = validateParsedPairingPayload(decodedJson, matched.expectedKind, options.originOptions)
   if (!validated.ok) return validated
 
   let verifiedUrl: URL
@@ -1689,7 +1898,7 @@ export function createNoiseNKInitiator(options: NoiseNKInitiatorOptions): NoiseN
   // NK pre-message: <- s
   symmetric.mixHash(responderStaticRaw)
 
-  let phase: 'init' | 'msg1_sent' | 'established' = 'init'
+  let phase: 'init' | 'msg1_sent' | 'established' | 'failed' = 'init'
   let localEphemeralPriv: KeyObject | null = null
 
   return {
@@ -1697,50 +1906,62 @@ export function createNoiseNKInitiator(options: NoiseNKInitiatorOptions): NoiseN
       if (phase !== 'init') {
         throw new Error(`Noise_NK initiator writeMessage1 invalid in phase "${phase}".`)
       }
-      const eph = generateX25519KeyPair()
-      localEphemeralPriv = x25519PrivateKeyFromDer(eph.privateKeyDer)
-      const ePubRaw = Buffer.from(eph.publicKeyHex, 'hex')
+      try {
+        const eph = generateX25519KeyPair()
+        localEphemeralPriv = x25519PrivateKeyFromDer(eph.privateKeyDer)
+        const ePubRaw = Buffer.from(eph.publicKeyHex, 'hex')
 
-      // -> e
-      symmetric.mixHash(ePubRaw)
-      // -> es
-      const sharedEs = x25519ComputeDh(localEphemeralPriv, responderStaticPub)
-      symmetric.mixKey(sharedEs)
-      sharedEs.fill(0)
+        // -> e
+        symmetric.mixHash(ePubRaw)
+        // -> es
+        const sharedEs = x25519ComputeDh(localEphemeralPriv, responderStaticPub)
+        symmetric.mixKey(sharedEs)
+        sharedEs.fill(0)
 
-      const ct = symmetric.encryptAndHash(payload !== undefined ? toBuffer(payload) : Buffer.alloc(0))
-      phase = 'msg1_sent'
-      return Buffer.concat([ePubRaw, ct])
+        const ct = symmetric.encryptAndHash(payload !== undefined ? toBuffer(payload) : Buffer.alloc(0))
+        phase = 'msg1_sent'
+        return Buffer.concat([ePubRaw, ct])
+      } catch (err) {
+        phase = 'failed'
+        localEphemeralPriv = null
+        throw err
+      }
     },
 
     readMessage2(msg2: Uint8Array): NoiseInitiatorReadMessage2Result {
       if (phase !== 'msg1_sent' || localEphemeralPriv === null) {
         throw new Error(`Noise_NK initiator readMessage2 invalid in phase "${phase}".`)
       }
-      const buf = toBuffer(msg2)
-      if (buf.byteLength < RAW_KEY_BYTES + AEAD_TAG_BYTES) {
-        throw new Error('Noise_NK message 2 is truncated.')
-      }
+      try {
+        const buf = toBuffer(msg2)
+        if (buf.byteLength < RAW_KEY_BYTES + AEAD_TAG_BYTES) {
+          throw new Error('Noise_NK message 2 is truncated.')
+        }
 
-      const rePubRaw = buf.subarray(0, RAW_KEY_BYTES)
-      const rePub = x25519PublicKeyFromHex(rePubRaw.toString('hex'))
-      // <- e
-      symmetric.mixHash(rePubRaw)
-      // <- ee
-      const sharedEe = x25519ComputeDh(localEphemeralPriv, rePub)
-      symmetric.mixKey(sharedEe)
-      sharedEe.fill(0)
+        const rePubRaw = buf.subarray(0, RAW_KEY_BYTES)
+        const rePub = x25519PublicKeyFromHex(rePubRaw.toString('hex'))
+        // <- e
+        symmetric.mixHash(rePubRaw)
+        // <- ee
+        const sharedEe = x25519ComputeDh(localEphemeralPriv, rePub)
+        symmetric.mixKey(sharedEe)
+        sharedEe.fill(0)
 
-      const payload = symmetric.decryptAndHash(buf.subarray(RAW_KEY_BYTES))
-      const handshakeHashHex = symmetric.getHandshakeHashHex()
-      const [c1, c2] = symmetric.split()
-      localEphemeralPriv = null
-      phase = 'established'
+        const payload = symmetric.decryptAndHash(buf.subarray(RAW_KEY_BYTES))
+        const handshakeHashHex = symmetric.getHandshakeHashHex()
+        const [c1, c2] = symmetric.split()
+        localEphemeralPriv = null
+        phase = 'established'
 
-      return {
-        payload,
-        handshakeHashHex,
-        session: createTransportSession(handshakeHashHex, c1, c2),
+        return {
+          payload,
+          handshakeHashHex,
+          session: createTransportSession(handshakeHashHex, c1, c2),
+        }
+      } catch (err) {
+        phase = 'failed'
+        localEphemeralPriv = null
+        throw err
       }
     },
   }
@@ -1765,7 +1986,7 @@ export function createNoiseNKResponder(options: NoiseNKResponderOptions): NoiseN
   // NK pre-message: <- s
   symmetric.mixHash(staticPubRaw)
 
-  let phase: 'init' | 'msg1_received' | 'established' = 'init'
+  let phase: 'init' | 'msg1_received' | 'established' | 'failed' = 'init'
   let remoteEphemeralPub: KeyObject | null = null
 
   return {
@@ -1773,53 +1994,64 @@ export function createNoiseNKResponder(options: NoiseNKResponderOptions): NoiseN
       if (phase !== 'init') {
         throw new Error(`Noise_NK responder readMessage1 invalid in phase "${phase}".`)
       }
-      const buf = toBuffer(msg1)
-      if (buf.byteLength < RAW_KEY_BYTES + AEAD_TAG_BYTES) {
-        throw new Error('Noise_NK message 1 is truncated.')
+      try {
+        const buf = toBuffer(msg1)
+        if (buf.byteLength < RAW_KEY_BYTES + AEAD_TAG_BYTES) {
+          throw new Error('Noise_NK message 1 is truncated.')
+        }
+
+        const rePubRaw = buf.subarray(0, RAW_KEY_BYTES)
+        const rePub = x25519PublicKeyFromHex(rePubRaw.toString('hex'))
+        // -> e
+        symmetric.mixHash(rePubRaw)
+        // -> es
+        const sharedEs = x25519ComputeDh(staticPriv, rePub)
+        symmetric.mixKey(sharedEs)
+        sharedEs.fill(0)
+
+        const payload = symmetric.decryptAndHash(buf.subarray(RAW_KEY_BYTES))
+        remoteEphemeralPub = rePub
+        phase = 'msg1_received'
+        return { payload }
+      } catch (err) {
+        phase = 'failed'
+        remoteEphemeralPub = null
+        throw err
       }
-
-      const rePubRaw = buf.subarray(0, RAW_KEY_BYTES)
-      const rePub = x25519PublicKeyFromHex(rePubRaw.toString('hex'))
-      // -> e
-      symmetric.mixHash(rePubRaw)
-      // -> es
-      const sharedEs = x25519ComputeDh(staticPriv, rePub)
-      symmetric.mixKey(sharedEs)
-      sharedEs.fill(0)
-
-      const payload = symmetric.decryptAndHash(buf.subarray(RAW_KEY_BYTES))
-      remoteEphemeralPub = rePub
-      phase = 'msg1_received'
-      return { payload }
     },
 
     writeMessage2(payload?: Uint8Array): NoiseResponderWriteMessage2Result {
       if (phase !== 'msg1_received' || remoteEphemeralPub === null) {
         throw new Error(`Noise_NK responder writeMessage2 invalid in phase "${phase}".`)
       }
+      try {
+        const eph = generateX25519KeyPair()
+        const localEphPriv = x25519PrivateKeyFromDer(eph.privateKeyDer)
+        const ePubRaw = Buffer.from(eph.publicKeyHex, 'hex')
 
-      const eph = generateX25519KeyPair()
-      const localEphPriv = x25519PrivateKeyFromDer(eph.privateKeyDer)
-      const ePubRaw = Buffer.from(eph.publicKeyHex, 'hex')
+        // <- e
+        symmetric.mixHash(ePubRaw)
+        // <- ee
+        const sharedEe = x25519ComputeDh(localEphPriv, remoteEphemeralPub)
+        symmetric.mixKey(sharedEe)
+        sharedEe.fill(0)
 
-      // <- e
-      symmetric.mixHash(ePubRaw)
-      // <- ee
-      const sharedEe = x25519ComputeDh(localEphPriv, remoteEphemeralPub)
-      symmetric.mixKey(sharedEe)
-      sharedEe.fill(0)
+        const ct = symmetric.encryptAndHash(payload !== undefined ? toBuffer(payload) : Buffer.alloc(0))
+        const handshakeHashHex = symmetric.getHandshakeHashHex()
+        const [c1, c2] = symmetric.split()
+        remoteEphemeralPub = null
+        phase = 'established'
 
-      const ct = symmetric.encryptAndHash(payload !== undefined ? toBuffer(payload) : Buffer.alloc(0))
-      const handshakeHashHex = symmetric.getHandshakeHashHex()
-      const [c1, c2] = symmetric.split()
-      remoteEphemeralPub = null
-      phase = 'established'
-
-      return {
-        message: Buffer.concat([ePubRaw, ct]),
-        handshakeHashHex,
-        // Responder transmits with c2 and receives with c1.
-        session: createTransportSession(handshakeHashHex, c2, c1),
+        return {
+          message: Buffer.concat([ePubRaw, ct]),
+          handshakeHashHex,
+          // Responder transmits with c2 and receives with c1.
+          session: createTransportSession(handshakeHashHex, c2, c1),
+        }
+      } catch (err) {
+        phase = 'failed'
+        remoteEphemeralPub = null
+        throw err
       }
     },
   }
@@ -1857,29 +2089,81 @@ function hasValidVersionAndTimestamps(rawEnvelope: unknown): boolean {
   if (typeof rawEnvelope !== 'object' || rawEnvelope === null) return false
   const env = rawEnvelope as Record<string, unknown>
   const payload = env['payload']
-  if (typeof payload !== 'object' || payload === null) return false
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return false
   const rec = payload as Record<string, unknown>
   return rec['v'] === 1
     && typeof rec['issuedAtMs'] === 'number'
     && Number.isFinite(rec['issuedAtMs'])
     && typeof rec['expiresAtMs'] === 'number'
     && Number.isFinite(rec['expiresAtMs'])
+    && rec['expiresAtMs'] > rec['issuedAtMs']
+}
+
+function isValidDirectAttachTicketPayload(rawPayload: unknown): boolean {
+  if (typeof rawPayload !== 'object' || rawPayload === null || Array.isArray(rawPayload)) return false
+  const rec = rawPayload as Record<string, unknown>
+  if (rec['v'] !== 1) return false
+  if (typeof rec['issuedAtMs'] !== 'number' || !Number.isFinite(rec['issuedAtMs'])) return false
+  if (typeof rec['expiresAtMs'] !== 'number' || !Number.isFinite(rec['expiresAtMs'])) return false
+  if (rec['expiresAtMs'] <= rec['issuedAtMs']) return false
+  if (typeof rec['authEpoch'] !== 'number' || !Number.isSafeInteger(rec['authEpoch']) || rec['authEpoch'] < 0) {
+    return false
+  }
+  if (typeof rec['hubId'] !== 'string' || rec['hubId'].length === 0) return false
+  if (typeof rec['machineId'] !== 'string' || rec['machineId'].length === 0) return false
+
+  const scope = rec['scope']
+  if (typeof scope !== 'object' || scope === null || Array.isArray(scope)) return false
+  const scopeRec = scope as Record<string, unknown>
+  if (scopeRec['kind'] === 'pty') {
+    if (typeof scopeRec['ptyId'] !== 'string' || scopeRec['ptyId'].length === 0) return false
+  } else if (scopeRec['kind'] === 'workspace_files') {
+    if (
+      typeof scopeRec['workspaceRoot'] !== 'string'
+      || scopeRec['workspaceRoot'].length === 0
+      || typeof scopeRec['readOnly'] !== 'boolean'
+    ) {
+      return false
+    }
+  } else {
+    return false
+  }
+
+  const allowedEndpoints = rec['allowedEndpoints']
+  if (
+    !Array.isArray(allowedEndpoints)
+    || allowedEndpoints.length === 0
+    || !allowedEndpoints.every((ep: unknown) => typeof ep === 'string' && ep.length > 0)
+  ) {
+    return false
+  }
+  return true
 }
 
 /**
- * Verify an {@link ExecutionPolicyEnvelope} against the daemon's pinned Hub Ed25519 public key and clock.
+ * Verify an {@link ExecutionPolicyEnvelope} against the daemon's pinned Hub Ed25519 public key,
+ * clock, and optional audience bounds (`expectedHubId`, `expectedMachineId`, `expectedSessionId`).
  * @param envelope - Signed policy envelope received from Cloud Hub.
  * @param hubEd25519PubHex - Pinned 64-character hex Hub Ed25519 public key.
- * @param nowMs - Optional Unix timestamp in milliseconds for expiry verification (defaults to `Date.now()`).
+ * @param nowMsOrOptions - Optional Unix timestamp in milliseconds or {@link VerifyExecutionPolicyOptions}.
  * @returns Discriminated {@link PolicyEnvelopeVerifyResult}.
  */
 export function verifyExecutionPolicyEnvelope(
   envelope: ExecutionPolicyEnvelope,
   hubEd25519PubHex: string,
-  nowMs: number = Date.now(),
+  nowMsOrOptions?: number | VerifyExecutionPolicyOptions,
 ): PolicyEnvelopeVerifyResult {
+  const options: VerifyExecutionPolicyOptions = typeof nowMsOrOptions === 'number'
+    ? { nowMs: nowMsOrOptions }
+    : (nowMsOrOptions ?? {})
+  const nowMs = options.nowMs ?? Date.now()
+
   if (!hasValidVersionAndTimestamps(envelope)) {
-    return { ok: false, reason: 'malformed_payload', message: 'ExecutionPolicyEnvelope has missing payload, version, or timestamps.' }
+    return {
+      ok: false,
+      reason: 'malformed_payload',
+      message: 'ExecutionPolicyEnvelope has missing payload, invalid version, or invalid timestamps.',
+    }
   }
 
   let envelopeSignerHex: string
@@ -1899,6 +2183,28 @@ export function verifyExecutionPolicyEnvelope(
 
   if (nowMs >= envelope.payload.expiresAtMs) {
     return { ok: false, reason: 'expired', message: 'ExecutionPolicyEnvelope has expired.' }
+  }
+
+  if (options.expectedHubId !== undefined && envelope.payload.hubId !== options.expectedHubId) {
+    return {
+      ok: false,
+      reason: 'audience_mismatch',
+      message: 'ExecutionPolicyEnvelope hubId does not match expected Hub.',
+    }
+  }
+  if (options.expectedMachineId !== undefined && envelope.payload.machineId !== options.expectedMachineId) {
+    return {
+      ok: false,
+      reason: 'audience_mismatch',
+      message: 'ExecutionPolicyEnvelope machineId does not match expected machine.',
+    }
+  }
+  if (options.expectedSessionId !== undefined && envelope.payload.sessionId !== options.expectedSessionId) {
+    return {
+      ok: false,
+      reason: 'audience_mismatch',
+      message: 'ExecutionPolicyEnvelope sessionId does not match expected session.',
+    }
   }
 
   return { ok: true, payload: envelope.payload }
@@ -1925,19 +2231,29 @@ export function signDirectAttachTicket(
 }
 
 /**
- * Verify a {@link DirectAttachTicket} against the pinned Hub Ed25519 public key and clock.
+ * Verify a {@link DirectAttachTicket} against the pinned Hub Ed25519 public key, clock,
+ * structural invariants, and optional audience/endpoint/authEpoch constraints.
  * @param ticket - Signed direct-attach ticket presented by a client.
  * @param hubEd25519PubHex - Pinned 64-character hex Hub Ed25519 public key.
- * @param nowMs - Optional Unix timestamp in milliseconds for expiry verification (defaults to `Date.now()`).
+ * @param nowMsOrOptions - Optional Unix timestamp in milliseconds or {@link VerifyDirectAttachTicketOptions}.
  * @returns Discriminated {@link DirectAttachTicketVerifyResult}.
  */
 export function verifyDirectAttachTicket(
   ticket: DirectAttachTicket,
   hubEd25519PubHex: string,
-  nowMs: number = Date.now(),
+  nowMsOrOptions?: number | VerifyDirectAttachTicketOptions,
 ): DirectAttachTicketVerifyResult {
-  if (!hasValidVersionAndTimestamps(ticket)) {
-    return { ok: false, reason: 'malformed_payload', message: 'DirectAttachTicket has missing payload, version, or timestamps.' }
+  const options: VerifyDirectAttachTicketOptions = typeof nowMsOrOptions === 'number'
+    ? { nowMs: nowMsOrOptions }
+    : (nowMsOrOptions ?? {})
+  const nowMs = options.nowMs ?? Date.now()
+
+  if (!hasValidVersionAndTimestamps(ticket) || !isValidDirectAttachTicketPayload(ticket.payload)) {
+    return {
+      ok: false,
+      reason: 'malformed_payload',
+      message: 'DirectAttachTicket has missing or malformed payload, version, scope, endpoints, or timestamps.',
+    }
   }
 
   const signingMessage = `${DIRECT_ATTACH_TICKET_SIGN_DOMAIN}${canonicalJson(ticket.payload)}`
@@ -1947,6 +2263,38 @@ export function verifyDirectAttachTicket(
 
   if (nowMs >= ticket.payload.expiresAtMs) {
     return { ok: false, reason: 'expired', message: 'DirectAttachTicket has expired.' }
+  }
+
+  if (options.expectedHubId !== undefined && ticket.payload.hubId !== options.expectedHubId) {
+    return {
+      ok: false,
+      reason: 'audience_mismatch',
+      message: 'DirectAttachTicket hubId does not match expected Hub.',
+    }
+  }
+  if (options.expectedMachineId !== undefined && ticket.payload.machineId !== options.expectedMachineId) {
+    return {
+      ok: false,
+      reason: 'audience_mismatch',
+      message: 'DirectAttachTicket machineId does not match expected machine.',
+    }
+  }
+  if (options.endpoint !== undefined && !ticket.payload.allowedEndpoints.includes(options.endpoint)) {
+    return {
+      ok: false,
+      reason: 'endpoint_forbidden',
+      message: `DirectAttachTicket does not permit endpoint "${options.endpoint}".`,
+    }
+  }
+  if (
+    options.minAuthEpoch !== undefined
+    && (!Number.isSafeInteger(options.minAuthEpoch) || ticket.payload.authEpoch < options.minAuthEpoch)
+  ) {
+    return {
+      ok: false,
+      reason: 'epoch_revoked',
+      message: `DirectAttachTicket authEpoch (${ticket.payload.authEpoch}) is below active Hub minAuthEpoch (${options.minAuthEpoch}).`,
+    }
   }
 
   return { ok: true, payload: ticket.payload }

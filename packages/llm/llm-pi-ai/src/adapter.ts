@@ -122,6 +122,14 @@ export interface PiAiAdapterOptions {
    * conversation report them again.
    */
   onThinkingOmitted?: (detail: { provider: string; model: string; count: number }) => void
+  /**
+   * Optional outgoing payload transform invoked immediately before pi-ai dispatches a request.
+   * @param payload - SDK request payload.
+   * @param model - Resolved pi-ai model descriptor.
+   * @param provider - Target provider route id.
+   * @returns Replacement payload or `undefined` to leave untouched.
+   */
+  onPayload?: (payload: unknown, model: Model<Api>, provider: string) => unknown
 }
 
 /** The two auth injectables a pi-ai collection is built with. */
@@ -487,6 +495,9 @@ export class PiAiAdapter extends LlmAdapter {
       const events = snapshot.models.streamSimple(model, context, {
         ...profileOptions(profile, reasoning, apiKey),
         onResponse: (response) => { lastResponse = response },
+        ...this.config.onPayload === undefined
+          ? {}
+          : { onPayload: (payload: unknown, payloadModel: Model<Api>) => this.config.onPayload?.(payload, payloadModel, options.provider) },
         ...options.temperature === undefined ? {} : { temperature: options.temperature },
         ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
         ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },

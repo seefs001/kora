@@ -7,7 +7,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { brandString } from '@deepseek-ai/dsh-brand'
+import { brandNumber, brandString } from '@deepseek-ai/dsh-brand'
 import {
   ed25519Sign,
   ed25519Verify,
@@ -23,6 +23,7 @@ import {
   type StepCredentialLease,
   type StepCredentialLeaseId,
 } from './execution-world.ts'
+import type { LeaseEpoch } from './lifecycle.ts'
 import type { HubId } from './pairing.ts'
 import {
   FRAME_MUX_CONFIG,
@@ -47,6 +48,7 @@ const AUTH_ACK_PROOF_DOMAIN = 'dsh-auth-ack-v1'
 const LENGTH_PREFIX_BYTES = 4
 const PTY_ENVELOPE_MIN_BYTES = 1 + 2 + 8 + PTY_V10_HEADER_BYTES
 const DEFAULT_HIGH_WATER_MARK_BYTES = 4 * 1024 * 1024
+const EMPTY_CHUNK = new Uint8Array(0)
 
 /** Wire-level `dshd-pty` v10 binary frame kind codes encoded in header byte 1 (`kind: u8`). */
 export const PTY_V10_FRAME_KINDS = {
@@ -126,12 +128,10 @@ export interface AuthHelloFrame {
   readonly proofSig: string
 }
 
-/** Hub -> Daemon authentication acknowledgement and Hub mutual Ed25519 pin proof frame. */
-export interface AuthAckFrame {
+/** Common fields shared by accepted and rejected {@link AuthAckFrame} messages. */
+export interface AuthAckFrameBase {
   /** Frame discriminator. */
   readonly type: 'auth_ack'
-  /** Whether authentication and epoch fencing succeeded. */
-  readonly ok: boolean
   /** Confirmed machine identifier (`mch_<id>`). */
   readonly machineId: string
   /** Authoritative Cloud Hub identifier (`hub_<id>`). */
@@ -146,12 +146,39 @@ export interface AuthAckFrame {
   readonly sasSha256?: string
   /** Currently active carrier identifier recognized by Hub. */
   readonly activeCarrierId: string
+  /** Optional monotonic minimum Hub `authEpoch` required for `DirectAttachTicket` admission. */
+  readonly minAuthEpoch?: number
   /** Optional machine-readable error code when `ok === false`. */
   readonly errorCode?: string
   /** Optional diagnostic message when `ok === false`. */
   readonly errorMessage?: string
-  /** Hub Ed25519 signature over `(handshakeHashHex, machineId, hubId, carrierEpoch)`. */
-  readonly hubProofSig: string
+}
+
+/** Hub -> Daemon authentication acknowledgement and Hub mutual Ed25519 pin proof frame. */
+export type AuthAckFrame =
+  | (AuthAckFrameBase & {
+    /** Whether authentication and epoch fencing succeeded (`true` requires `hubProofSig`). */
+    readonly ok: true
+    /** Hub Ed25519 signature over `(handshakeHashHex, machineId, hubId, carrierEpoch)`. */
+    readonly hubProofSig: string
+  })
+  | (AuthAckFrameBase & {
+    /** Whether authentication and epoch fencing succeeded (`false` permits omitting `hubProofSig`). */
+    readonly ok: false
+    /** Optional Hub Ed25519 signature; omitted on unauthenticated rejections so Hub never signs unvalidated IDs. */
+    readonly hubProofSig?: string
+  })
+
+/** Monotonic Hub `authEpoch` floor synchronization frame pushed to connected `dshd` daemons. */
+export interface AuthEpochSyncFrame {
+  /** Wire frame discriminator for monotonic Hub auth-epoch synchronization. */
+  readonly type: 'auth_epoch_sync'
+  /** Monotonic minimum Hub authEpoch required for DirectAttachTicket admission. */
+  readonly minAuthEpoch: number
+  /** Hub wall-clock timestamp when this epoch floor took effect. */
+  readonly updatedAtMs: number
+  /** Active carrier epoch of the receiving daemon connection. */
+  readonly carrierEpoch: number
 }
 
 /** Make-Before-Break candidate carrier staging frame initiating a lossless path switch. */
@@ -381,6 +408,7 @@ export interface GracefulShutdownFrame {
 export type WireFrame =
   | AuthHelloFrame
   | AuthAckFrame
+  | AuthEpochSyncFrame
   | MbbStageFrame
   | MbbPromoteFrame
   | MbbAbortFrame
@@ -426,17 +454,26 @@ export interface LengthPrefixedDecoderOptions {
   readonly maxBufferedBytes?: number
 }
 
+function hasNulByte(...fields: readonly string[]): boolean {
+  return fields.some(field => field.includes('\0'))
+}
+
 /**
  * Build the canonical domain-separated proof message signed by `dshd` in {@link AuthHelloFrame.proofSig}.
+ * Rejects embedded NUL bytes to prevent delimiter-smuggling collisions.
  * @param input - Handshake hash, machine ID, and carrier epoch tuple.
  * @returns Canonical UTF-8 signing message.
  */
 export function buildAuthHelloProofMessage(input: AuthHelloProofInput): string {
+  if (hasNulByte(input.handshakeHashHex, input.machineId)) {
+    throw new RangeError('AuthHelloProofInput fields must not contain NUL bytes.')
+  }
   return `${AUTH_HELLO_PROOF_DOMAIN}\0${input.handshakeHashHex.toLowerCase()}\0${input.machineId}\0${String(input.carrierEpoch)}`
 }
 
 /**
  * Sign the daemon `auth_hello` mutual pin proof over `(handshakeHashHex, machineId, carrierEpoch)`.
+ * Throws `RangeError` if `handshakeHashHex` or `machineId` contains a NUL byte.
  * @param daemonEd25519PrivateKeyPem - Daemon PKCS#8 PEM-encoded Ed25519 private key.
  * @param input - Handshake hash, machine ID, and carrier epoch tuple.
  * @returns Unpadded base64url Ed25519 signature.
@@ -450,6 +487,7 @@ export function signAuthHelloProof(
 
 /**
  * Verify a daemon `auth_hello` mutual pin proof signature against the daemon's Ed25519 public key.
+ * Fails closed (`false`) if `handshakeHashHex` or `machineId` contains a NUL byte.
  * @param daemonEd25519PubHex - 64-character hexadecimal daemon Ed25519 public key.
  * @param input - Handshake hash, machine ID, and carrier epoch tuple.
  * @param proofSig - Candidate unpadded base64url Ed25519 signature.
@@ -460,20 +498,26 @@ export function verifyAuthHelloProof(
   input: AuthHelloProofInput,
   proofSig: string,
 ): boolean {
+  if (hasNulByte(input.handshakeHashHex, input.machineId)) return false
   return ed25519Verify(daemonEd25519PubHex, buildAuthHelloProofMessage(input), proofSig)
 }
 
 /**
  * Build the canonical domain-separated proof message signed by Cloud Hub in {@link AuthAckFrame.hubProofSig}.
+ * Rejects embedded NUL bytes to prevent delimiter-smuggling collisions.
  * @param input - Handshake hash, machine ID, hub ID, and carrier epoch tuple.
  * @returns Canonical UTF-8 signing message.
  */
 export function buildAuthAckProofMessage(input: AuthAckProofInput): string {
+  if (hasNulByte(input.handshakeHashHex, input.machineId, input.hubId)) {
+    throw new RangeError('AuthAckProofInput fields must not contain NUL bytes.')
+  }
   return `${AUTH_ACK_PROOF_DOMAIN}\0${input.handshakeHashHex.toLowerCase()}\0${input.machineId}\0${input.hubId}\0${String(input.carrierEpoch)}`
 }
 
 /**
  * Sign the Hub `auth_ack` mutual pin proof over `(handshakeHashHex, machineId, hubId, carrierEpoch)`.
+ * Throws `RangeError` if `handshakeHashHex`, `machineId`, or `hubId` contains a NUL byte.
  * @param hubEd25519PrivateKeyPem - Hub PKCS#8 PEM-encoded Ed25519 private key.
  * @param input - Handshake hash, machine ID, hub ID, and carrier epoch tuple.
  * @returns Unpadded base64url Ed25519 signature.
@@ -487,6 +531,7 @@ export function signAuthAckProof(
 
 /**
  * Verify a Hub `auth_ack` mutual pin proof signature against the pinned Hub Ed25519 public key.
+ * Fails closed (`false`) if `handshakeHashHex`, `machineId`, or `hubId` contains a NUL byte.
  * @param hubEd25519PubHex - 64-character hexadecimal Hub Ed25519 public key.
  * @param input - Handshake hash, machine ID, hub ID, and carrier epoch tuple.
  * @param hubProofSig - Candidate unpadded base64url Ed25519 signature.
@@ -497,6 +542,7 @@ export function verifyAuthAckProof(
   input: AuthAckProofInput,
   hubProofSig: string,
 ): boolean {
+  if (hasNulByte(input.handshakeHashHex, input.machineId, input.hubId)) return false
   return ed25519Verify(hubEd25519PubHex, buildAuthAckProofMessage(input), hubProofSig)
 }
 
@@ -791,6 +837,28 @@ function validateWireRpcError(val: unknown): WireRpcError | undefined {
   }
 }
 
+function parseSessionWalEntry(val: unknown, fieldPath: string): SessionWalEntry {
+  if (!isPlainRecord(val)) {
+    throw new TypeError(`WireFrame field "${fieldPath}" must be an object.`)
+  }
+  const seq = assertFiniteNumberField(val, 'seq', fieldPath)
+  if (!Number.isSafeInteger(seq) || seq < 1) {
+    throw new TypeError(`WireFrame field "${fieldPath}.seq" must be a positive safe integer.`)
+  }
+  const leaseEpoch = assertFiniteNumberField(val, 'leaseEpoch', fieldPath)
+  if (!Number.isSafeInteger(leaseEpoch) || leaseEpoch < 1) {
+    throw new TypeError(`WireFrame field "${fieldPath}.leaseEpoch" must be a positive safe integer.`)
+  }
+  const tsMs = assertFiniteNumberField(val, 'tsMs', fieldPath)
+  const eventJson = assertStringField(val, 'eventJson', fieldPath)
+  return {
+    seq,
+    leaseEpoch: brandNumber<LeaseEpoch>(leaseEpoch),
+    tsMs,
+    eventJson,
+  }
+}
+
 function validateJsonWireFrame(raw: unknown): WireFrame {
   if (!isPlainRecord(raw)) {
     throw new TypeError('Decoded wire frame JSON must be an object.')
@@ -833,13 +901,17 @@ function validateJsonWireFrame(raw: unknown): WireFrame {
       }
     }
     case 'auth_ack': {
+      const ok = assertBooleanField(raw, 'ok', 'auth_ack')
       const sasShortCode = assertOptionalStringField(raw, 'sasShortCode', 'auth_ack')
       const sasSha256 = assertOptionalStringField(raw, 'sasSha256', 'auth_ack')
+      const minAuthEpoch = assertOptionalFiniteNumberField(raw, 'minAuthEpoch', 'auth_ack')
+      if (minAuthEpoch !== undefined && (!Number.isSafeInteger(minAuthEpoch) || minAuthEpoch < 0)) {
+        throw new TypeError('WireFrame "auth_ack" optional field "minAuthEpoch" must be a non-negative safe integer.')
+      }
       const errorCode = assertOptionalStringField(raw, 'errorCode', 'auth_ack')
       const errorMessage = assertOptionalStringField(raw, 'errorMessage', 'auth_ack')
-      return {
+      const base: AuthAckFrameBase = {
         type: 'auth_ack',
-        ok: assertBooleanField(raw, 'ok', 'auth_ack'),
         machineId: assertStringField(raw, 'machineId', 'auth_ack'),
         hubId: assertStringField(raw, 'hubId', 'auth_ack'),
         hubEd25519PubHex: assertStringField(raw, 'hubEd25519PubHex', 'auth_ack'),
@@ -847,9 +919,39 @@ function validateJsonWireFrame(raw: unknown): WireFrame {
         ...(sasShortCode !== undefined ? { sasShortCode } : {}),
         ...(sasSha256 !== undefined ? { sasSha256 } : {}),
         activeCarrierId: assertStringField(raw, 'activeCarrierId', 'auth_ack'),
+        ...(minAuthEpoch !== undefined ? { minAuthEpoch } : {}),
         ...(errorCode !== undefined ? { errorCode } : {}),
         ...(errorMessage !== undefined ? { errorMessage } : {}),
-        hubProofSig: assertStringField(raw, 'hubProofSig', 'auth_ack'),
+      }
+      if (ok) {
+        return {
+          ...base,
+          ok: true,
+          hubProofSig: assertStringField(raw, 'hubProofSig', 'auth_ack'),
+        }
+      }
+      const hubProofSig = assertOptionalStringField(raw, 'hubProofSig', 'auth_ack')
+      return {
+        ...base,
+        ok: false,
+        ...(hubProofSig !== undefined ? { hubProofSig } : {}),
+      }
+    }
+    case 'auth_epoch_sync': {
+      const minAuthEpoch = assertFiniteNumberField(raw, 'minAuthEpoch', 'auth_epoch_sync')
+      if (!Number.isSafeInteger(minAuthEpoch) || minAuthEpoch < 0) {
+        throw new TypeError('WireFrame "auth_epoch_sync" field "minAuthEpoch" must be a non-negative safe integer.')
+      }
+      const updatedAtMs = assertFiniteNumberField(raw, 'updatedAtMs', 'auth_epoch_sync')
+      const carrierEpoch = assertFiniteNumberField(raw, 'carrierEpoch', 'auth_epoch_sync')
+      if (!Number.isSafeInteger(carrierEpoch) || carrierEpoch < 1) {
+        throw new TypeError('WireFrame "auth_epoch_sync" field "carrierEpoch" must be a positive safe integer.')
+      }
+      return {
+        type: 'auth_epoch_sync',
+        minAuthEpoch,
+        updatedAtMs,
+        carrierEpoch,
       }
     }
     case 'mbb_stage': {
@@ -953,8 +1055,14 @@ function validateJsonWireFrame(raw: unknown): WireFrame {
       }
     }
     case 'wal_append': {
-      if (raw['entries'] !== undefined && !Array.isArray(raw['entries'])) {
-        throw new TypeError('WireFrame "wal_append" optional field "entries" must be an array.')
+      let entries: readonly SessionWalEntry[] | undefined
+      if (raw['entries'] !== undefined) {
+        if (!Array.isArray(raw['entries'])) {
+          throw new TypeError('WireFrame "wal_append" optional field "entries" must be an array.')
+        }
+        entries = raw['entries'].map((entry: unknown, idx: number) =>
+          parseSessionWalEntry(entry, `wal_append.entries[${idx}]`),
+        )
       }
       return {
         type: 'wal_append',
@@ -963,7 +1071,7 @@ function validateJsonWireFrame(raw: unknown): WireFrame {
         seq: assertFiniteNumberField(raw, 'seq', 'wal_append'),
         tsMs: assertFiniteNumberField(raw, 'tsMs', 'wal_append'),
         eventJson: assertStringField(raw, 'eventJson', 'wal_append'),
-        ...(raw['entries'] !== undefined ? { entries: raw['entries'] as readonly SessionWalEntry[] } : {}),
+        ...(entries !== undefined ? { entries } : {}),
       }
     }
     case 'wal_ack': {
@@ -1112,6 +1220,7 @@ export class LengthPrefixedFrameDecoder {
   readonly #highWaterMarkBytes: number
   readonly #maxBufferedBytes: number
   #chunks: Uint8Array[] = []
+  #headIndex = 0
   #headOffset = 0
   #totalBuffered = 0
   #pendingFrameLength: number | null = null
@@ -1192,6 +1301,7 @@ export class LengthPrefixedFrameDecoder {
   /** Discard all buffered partial state and reset the decoder to its initial idle state. */
   reset(): void {
     this.#chunks = []
+    this.#headIndex = 0
     this.#headOffset = 0
     this.#totalBuffered = 0
     this.#pendingFrameLength = null
@@ -1202,7 +1312,7 @@ export class LengthPrefixedFrameDecoder {
     const out = new Uint8Array(count)
     let written = 0
     while (written < count) {
-      const head = this.#chunks[0]
+      const head = this.#chunks[this.#headIndex]
       if (head === undefined) {
         throw new Error('LengthPrefixedFrameDecoder internal underflow.')
       }
@@ -1213,9 +1323,17 @@ export class LengthPrefixedFrameDecoder {
       this.#headOffset += take
       this.#totalBuffered -= take
       if (this.#headOffset >= head.byteLength) {
-        this.#chunks.shift()
+        this.#chunks[this.#headIndex] = EMPTY_CHUNK
+        this.#headIndex += 1
         this.#headOffset = 0
       }
+    }
+    if (this.#headIndex >= this.#chunks.length) {
+      this.#chunks = []
+      this.#headIndex = 0
+    } else if (this.#headIndex >= 64 && this.#headIndex * 2 >= this.#chunks.length) {
+      this.#chunks = this.#chunks.slice(this.#headIndex)
+      this.#headIndex = 0
     }
     return out
   }

@@ -34,6 +34,7 @@ import type { WorkingDirectoryHost } from '@deepseek-ai/dsh-working-directory/ty
 import { en, ja, es, fr, de, ru, pt, NS, zh, type ReferenceKey } from './locales.ts'
 import { registerReferenceMenu } from './context-menu.ts'
 import { registerSessionDrop } from './session-drop.ts'
+import { registerSessionJump } from './session-jump.ts'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
@@ -57,6 +58,14 @@ export function apply(ctx: ClientContext): void {
   const t = ctx.locale.bind(NS)
   ctx.inject(['contextMenus', 'conversation'], (menuCtx) => { registerReferenceMenu(menuCtx, t) })
   ctx.inject(['conversation'], (dropCtx) => { registerSessionDrop(dropCtx, t) })
+  let openSessionReference: ((ref: string) => boolean) | undefined
+  ctx.inject(['uiWorkspace'], (jumpCtx) => {
+    const handle = registerSessionJump(jumpCtx, t)
+    openSessionReference = handle.openComposerReference
+    jumpCtx.effect(() => () => {
+      if (openSessionReference === handle.openComposerReference) openSessionReference = undefined
+    }, 'ui-reference: session-jump openReference binding')
+  })
   const sessions = ctx.get('sessions') as ISessions
   const localDirectory = (id: MentionSessionId) => listedWorkingDirectory(sessions.list.getSnapshot(), id)
   const presence = createPathPresence((sessionId, path, signal) => {
@@ -121,15 +130,24 @@ export function apply(ctx: ClientContext): void {
       const now = Date.now()
       const home = ctx.remote.$host.home
       const listed = sessions.list.getSnapshot().byId
-      const sessionRows = sessionItems.map((candidate) => {
+      const sessionRows = sessionItems.map((candidate, index) => {
         const summary = listed[candidate.sessionId]
         const child = summary?.origin === 'subagent' && summary.parentId === session.sessionId
+        const activity = summary?.updatedAt ?? candidate.createdAt
+        let activityMs = 0
+        if (typeof activity === 'number') {
+          activityMs = activity
+        } else if (typeof activity === 'string') {
+          activityMs = Date.parse(activity) || 0
+        }
         return {
           child,
+          index,
+          activityMs,
           row: sessionCandidate(
             candidate,
             candidate.displayTitle ?? candidate.label,
-            summary?.updatedAt ?? candidate.createdAt,
+            activity,
             now,
             home,
             t(child ? 'section.subagents' : 'section.sessions'),
@@ -137,10 +155,14 @@ export function apply(ctx: ClientContext): void {
           ),
         }
       })
+      const byRecent = (
+        a: { readonly activityMs: number; readonly index: number },
+        b: { readonly activityMs: number; readonly index: number },
+      ): number => b.activityMs - a.activityMs || a.index - b.index
       return [
         ...fileItems.flatMap(candidate => fileCandidate(candidate, quoted === true, withLocation, t)),
-        ...sessionRows.filter(item => item.child).map(item => item.row),
-        ...sessionRows.filter(item => !item.child).map(item => item.row),
+        ...sessionRows.filter(item => item.child).sort(byRecent).map(item => item.row),
+        ...sessionRows.filter(item => !item.child).sort(byRecent).map(item => item.row),
       ]
     },
     header(_session: ClientSessionContext, req) {
@@ -185,6 +207,9 @@ export function apply(ctx: ClientContext): void {
       return undefined
     },
     openReference(session, { ref, appearance }) {
+      if (appearance === 'session') {
+        return openSessionReference?.(ref) ?? false
+      }
       if (appearance !== 'file') return false
       const path = mentionPath(ref)
       ctx.sidebarRight.openResource(fileAddressFor(session.sessionId, localDirectory(session.sessionId), path))

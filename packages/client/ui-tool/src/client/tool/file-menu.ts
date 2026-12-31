@@ -4,14 +4,9 @@ import type { ContextMenuTarget } from '@deepseek-ai/dsh-client-ui-context-menu/
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { listedWorkingDirectory, resolveWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
 import type { WorkingDirectoryHost } from '@deepseek-ai/dsh-working-directory/types'
+import type { ToolFileInjected } from '../contract/slots.ts'
 
-/** File paths are resolved when a gesture begins, not when the Slot is mounted. */
-export interface ToolFileInjected {
-  /** Resolve an argument from the live Session directory. @param path - Recorded path. @returns Host path. */
-  resolveFilePath: (path: string) => string
-  /** Read the active non-local execution host id at gesture time. */
-  resolveFileHost?: () => string | undefined
-}
+export type { ToolFileInjected } from '../contract/slots.ts'
 
 // Tool results record no host of their own, so file menus use the Session's current execution host.
 // TODO: Read the host from block.meta once tool results record it.

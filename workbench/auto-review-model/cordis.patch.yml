@@ -1,0 +1,10 @@
+- insert:
+    - id: auto-review-model
+      name: dsh-auto-review-model
+      config:
+        provider: ''
+        model: ''
+        reasoningEffort: ''
+        promptMode: default
+        prompt: ''
+        ruleMode: shadow

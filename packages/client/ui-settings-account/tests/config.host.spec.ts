@@ -9,7 +9,7 @@ it('hides the generated account form and releases its policy on disposal', async
   const release = vi.fn()
   const configure = vi.fn(() => release)
   ctx.provide('settings', { configure } as never)
-  const fiber = await ctx.plugin({ Config, apply })
+  const fiber = await ctx.use({ Config, apply })
   await ctx.fiber.await()
   expect(configure).toHaveBeenCalledWith({ auto: false }, fiber)
   await fiber.dispose()

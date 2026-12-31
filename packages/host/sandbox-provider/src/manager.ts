@@ -12,10 +12,10 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { chmod, mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { constants as fsConstants, existsSync } from 'node:fs'
+import { chmod, lstat, mkdir, open, readdir, rename, rm, unlink } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import {
   assertSafeHubOrigin,
@@ -180,11 +180,62 @@ function toSnapshot(entry: MutableSandboxEntry): SandboxInstanceRecord {
   }
 }
 
+function resolveDefaultArchiveDir(): string {
+  const envHome = process.env['DSH_HOME']?.trim()
+  if (envHome !== undefined && envHome.length > 0) {
+    return join(resolve(envHome), 'sandbox-archives')
+  }
+  return join(homedir(), '.dsh', 'sandbox-archives')
+}
+
+async function ensurePrivateDirectory(dirPath: string): Promise<void> {
+  await mkdir(dirPath, { recursive: true, mode: 0o700 })
+  const info = await lstat(dirPath)
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new SandboxProviderError(
+      SANDBOX_PROVIDER_ERROR_CODES.ARCHIVE_BARRIER_FAILED,
+      `Refusing to use symlink or non-directory archive path "${dirPath}".`,
+    )
+  }
+  if (process.platform !== 'win32') {
+    await chmod(dirPath, 0o700)
+  }
+}
+
 async function writeAtomicPrivateFile(filePath: string, content: string | Buffer): Promise<void> {
-  const tmpPath = `${filePath}.${randomBytes(6).toString('hex')}.tmp`
-  await writeFile(tmpPath, content, { mode: 0o600 })
-  await chmod(tmpPath, 0o600)
-  await rename(tmpPath, filePath)
+  try {
+    const destInfo = await lstat(filePath)
+    if (destInfo.isSymbolicLink()) {
+      throw new SandboxProviderError(
+        SANDBOX_PROVIDER_ERROR_CODES.ARCHIVE_BARRIER_FAILED,
+        `Refusing to overwrite symlink archive target "${filePath}".`,
+      )
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error
+    }
+  }
+
+  const tmpPath = `${filePath}.${randomBytes(8).toString('hex')}.tmp`
+  const handle = await open(tmpPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600)
+  try {
+    await handle.writeFile(content)
+  } catch (error) {
+    await handle.close().catch(() => undefined)
+    await unlink(tmpPath).catch(() => undefined)
+    throw error
+  }
+  await handle.close()
+  try {
+    if (process.platform !== 'win32') {
+      await chmod(tmpPath, 0o600)
+    }
+    await rename(tmpPath, filePath)
+  } catch (error) {
+    await unlink(tmpPath).catch(() => undefined)
+    throw error
+  }
 }
 
 function extractPatchFromRpcResult(value: unknown, workspacePath: string): ExportedSandboxPatch | null {
@@ -273,7 +324,7 @@ export class EphemeralSandboxManager implements SandboxProviderContract {
   constructor(options: EphemeralSandboxManagerOptions) {
     this.#daemonRegistry = options.daemonRegistry
     this.#hubUrl = options.hubUrl
-    this.#archiveDir = options.archiveDir ?? join(tmpdir(), 'dsh-sandbox-archives')
+    this.#archiveDir = options.archiveDir ?? resolveDefaultArchiveDir()
     this.#archiveTtlMs = options.archiveTtlMs ?? DEFAULT_ARCHIVE_TTL_MS
     this.#defaultIdleSleepMs = options.defaultIdleSleepMs ?? DEFAULT_SANDBOX_IDLE_SLEEP_MS
     this.#defaultTtlMs = options.defaultTtlMs ?? DEFAULT_SANDBOX_TTL_MS
@@ -1072,8 +1123,7 @@ export class EphemeralSandboxManager implements SandboxProviderContract {
     exported: ExportedSandboxPatch,
     reason: SandboxDestroyReason,
   ): Promise<SandboxPatchArchive> {
-    await mkdir(this.#archiveDir, { recursive: true, mode: 0o700 })
-    await chmod(this.#archiveDir, 0o700)
+    await ensurePrivateDirectory(this.#archiveDir)
 
     const archivedAtMs = this.#now()
     const expiresAtMs = archivedAtMs + this.#archiveTtlMs

@@ -8,10 +8,9 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import clsx from 'clsx'
 import {
-  FishLogo, IconAppsAddOutlineRegular, IconChevronDownOutlineRegular, IconChevronRightOutlineRegular,
-  IconNewChatOutlineMedium, IconNewChatOutlineRegular,
-  IconPanelLeftOutlineRegular, IconPinFillRegular, focusWithoutRing, isBehindModal, isDarwinDesktop, Menu, ShortcutKeys, Toast,
-  Tooltip, useModalLayer, writeClipboard,
+  Button, FishLogo, IconAppsAddOutlineRegular, IconNewChatOutlineMedium, IconNewChatOutlineRegular,
+  IconPanelLeftOutlineRegular, IconPinFillRegular, focusWithoutRing, isBehindModal, isDarwinDesktop, Menu, MenuItemButton,
+  ShortcutKeys, Toast, Tooltip, useModalLayer, writeClipboard,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { InjectFace, PropsRenderFactories, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {
@@ -80,11 +79,9 @@ function PanelRow({
       </Tooltip>
       {wide && canUnpin && <Tooltip label={unpinTooltip} side="bottom" align="end" delayMs={500} portal>
         <button type="button" className={css.panelUnpin} aria-label={unpinLabel} onClick={(event) => {
-          // Unpin moves focus to More before removing the row; when overflow is collapsed, fall back to the overflow toggle.
+          // Unpin moves focus to More before removing the row so focus never falls back to document.body.
           const navigation = event.currentTarget.closest('nav')
-          const more = navigation?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')
-            ?? navigation?.querySelector<HTMLButtonElement>('[data-panel-more], button[aria-expanded]')
-            ?? null
+          const more = navigation?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]') ?? null
           if (more !== null) focusWithoutRing(more)
           setPinned(id, false)
         }}>
@@ -95,28 +92,118 @@ function PanelRow({
   )
 }
 
+type OverflowPanelMenuRowProps =
+  Pick<SidebarPanelMetadata, 'id' | 'label'>
+  & Pick<PropsRuntime<'sidebar'>, 'usePanelInfo'>
+  & Pick<SidebarPanelActionsOwnerProps, 'onOpen' | 'onPinnedChange' | 'onDismiss'>
+  & PropsRenderFactories
+  & { readonly canUnpin: boolean; readonly unpinLabel: string; readonly unpinTooltip: string }
+
+/** Folded pinned panel rendered inside the unified More menu so there is never a nested More launcher. */
+function OverflowPanelMenuRow({
+  id, label, canUnpin, unpinLabel, unpinTooltip, usePanelInfo, onOpen, onPinnedChange, onDismiss, renderFactorySlot,
+}: OverflowPanelMenuRowProps) {
+  const active = usePanelInfo(info => info.activePanelId === id)
+  const trailing = useId()
+  const open = useCallback((): void => { onDismiss(); onOpen(id) }, [id, onDismiss, onOpen])
+  const unpin = useCallback((): void => { onDismiss(); onPinnedChange(id, false) }, [id, onDismiss, onPinnedChange])
+  return (
+    <div className={clsx(css.moreOverflowEntry, canUnpin && css.moreOverflowEntryUnpinnable)}>
+      <MenuItemButton
+        current={active}
+        icon={(
+          <span className={css.moreOverflowIcon} aria-hidden="true">
+            {renderFactorySlot('sidebar.panel.icon', { id, size: 16, active })}
+          </span>
+        )}
+        onSelect={open}
+      >
+        <span className={css.moreOverflowName}>
+          <span className={css.moreOverflowTitle}>{label}</span>
+          <span id={trailing} className={css.panelTrailing}>
+            {renderFactorySlot('sidebar.panel.trailing', { id, wide: true, active })}
+          </span>
+        </span>
+      </MenuItemButton>
+      {canUnpin && (
+        <span className={css.moreOverflowUnpinAnchor}>
+          <Tooltip label={unpinTooltip} side="bottom" align="end" delayMs={500} portal>
+            <Button
+              size="sm"
+              role="menuitem"
+              className={css.moreOverflowUnpinButton}
+              aria-label={unpinLabel}
+              onClick={unpin}
+            >
+              <IconPinFillRegular size={14} />
+            </Button>
+          </Tooltip>
+        </span>
+      )}
+    </div>
+  )
+}
+
 type PanelMoreMenuProps =
   Pick<SidebarSectionOwnerProps, 'wide'>
   & Omit<SidebarPanelActionsOwnerProps, 'onDismiss'>
+  & Pick<PropsRuntime<'sidebar'>, 'usePanelInfo'>
+  & Pick<SidebarRootComponentProps, 't'>
   & PropsRenderSlots<'sidebar.panellist.actions'>
-  & { readonly label: string }
+  & PropsRenderFactories
+  & {
+    readonly label: string
+    readonly overflowPanels: readonly SidebarPanelMetadata[]
+    readonly hasEntryActions: boolean
+  }
 
-/** The panel list's More launcher: a panel-row button whose menu rows come from `sidebar.panellist.actions`. */
-function PanelMoreMenu({ wide, label, entries, onOpen, onPinnedChange, renderSlot }: PanelMoreMenuProps) {
+/** The panel list's More launcher: one menu hosting folded overflow panels and `sidebar.panellist.actions`. */
+function PanelMoreMenu({
+  wide, label, entries, overflowPanels, hasEntryActions, t,
+  usePanelInfo, onOpen, onPinnedChange, renderSlot, renderFactorySlot,
+}: PanelMoreMenuProps) {
   const [open, setOpen] = useState(false)
   const onDismiss = useCallback((): void => { setOpen(false) }, [])
   return (
     <Menu open={open} onClose={onDismiss} portal autoFocus className={css.moreAnchor} listClassName={css.moreMenu}
       anchor={(
         <Tooltip label={label} delayMs={500} onlyWhenClipped={wide}>
-          <button type="button" className={css.panelRow} aria-label={label} aria-haspopup="menu" aria-expanded={open}
-            onClick={() => { setOpen(value => !value) }}>
+          <button
+            type="button"
+            className={css.panelRow}
+            data-panel-more={overflowPanels.length > 0 ? '' : undefined}
+            aria-label={label}
+            aria-haspopup="menu"
+            aria-expanded={open}
+            onClick={() => { setOpen(value => !value) }}
+          >
             <span className={css.panelGlyph} aria-hidden="true"><IconAppsAddOutlineRegular size={wide ? 16 : 18} /></span>
             {wide && <span className={clsx(css.panelTitle, css.wide)}>{label}</span>}
+            {wide && overflowPanels.length > 0 && (
+              <span className={css.panelMoreCount}>{overflowPanels.length}</span>
+            )}
           </button>
         </Tooltip>
       )}>
-      {renderSlot('sidebar.panellist.actions', { entries, onOpen, onPinnedChange, onDismiss })}
+      {overflowPanels.map(({ id, label: panelLabel }) => (
+        <OverflowPanelMenuRow
+          key={id}
+          id={id}
+          label={panelLabel}
+          canUnpin={hasEntryActions && id !== FIXED_PANEL_ID}
+          unpinLabel={t('panels.unpin', { name: panelLabel })}
+          unpinTooltip={t('panels.unpinTooltip')}
+          usePanelInfo={usePanelInfo}
+          onOpen={onOpen}
+          onPinnedChange={onPinnedChange}
+          onDismiss={onDismiss}
+          renderFactorySlot={renderFactorySlot}
+        />
+      ))}
+      {overflowPanels.length > 0 && hasEntryActions && (
+        <div className={css.moreMenuSeparator} role="separator" />
+      )}
+      {hasEntryActions && renderSlot('sidebar.panellist.actions', { entries, onOpen, onPinnedChange, onDismiss })}
     </Menu>
   )
 }
@@ -153,7 +240,6 @@ export function SidebarRoot({
   const hasEntryActions = useEntryActions(registered => registered)
   const hasSections = useSectionEntries(registered => registered)
   const trailingPanelIds = usePanelTrailingIds(ids => ids)
-  const [overflowOpen, setOverflowOpen] = useState(false)
   const shortcut = useShortcuts(rows => rows.find(row => row.id === 'sidebar.left.toggle'))
   const newShortcut = useShortcuts(rows => rows.find(row => row.id === 'session.new'))
   // A page whose access snapshot excludes starting a Session offers no New Session affordance.
@@ -304,7 +390,7 @@ export function SidebarRoot({
       aria-label={drawer ? t('navigation.label') : undefined}
       tabIndex={drawer ? -1 : undefined}
       className={clsx(
-        css.root, !wide && css.collapsed, !wide && animateRail.current && css.railIn,
+        css.root, windowsTitlebar && css.windowsTitlebar, !wide && css.collapsed, !wide && animateRail.current && css.railIn,
         !drawer && collapsed && wide && css.fading,
       )}
       style={wide ? { width: !drawer && collapsed ? lastWideWidth.current : width } : undefined}
@@ -441,45 +527,26 @@ export function SidebarRoot({
                 renderFactorySlot={renderFactorySlot}
               />
             )
-            const moreMenu = hasEntryActions ? (
+            const moreMenu = hasEntryActions || overflowPanels.length > 0 ? (
               <PanelMoreMenu
                 wide={wide}
                 label={t('panels.more')}
                 entries={panels.filter(({ id }) => id !== FIXED_PANEL_ID)
                   .map(({ id, label }) => ({ id, label, pinned: !unpinned.includes(id), active: id === activePanelId }))}
+                overflowPanels={overflowPanels}
+                hasEntryActions={hasEntryActions}
+                t={t}
+                usePanelInfo={usePanelInfo}
                 onOpen={openPanel}
                 onPinnedChange={setPinned}
                 renderSlot={renderSlot}
+                renderFactorySlot={renderFactorySlot}
               />
             ) : null
             return (
               <nav className={css.panelList} aria-label={t('panels.label')}>
                 {primaryPanels.map(renderPanel)}
-                {overflowPanels.length > 0 ? (
-                  <>
-                    <button
-                      type="button"
-                      className={clsx(css.panelRow, css.panelMoreToggle)}
-                      data-panel-more
-                      aria-expanded={overflowOpen}
-                      aria-label={t('panels.more')}
-                      onClick={() => { setOverflowOpen(value => !value) }}
-                    >
-                      <span className={css.panelGlyph} aria-hidden="true"><IconAppsAddOutlineRegular size={16} /></span>
-                      <span className={clsx(css.panelTitle, css.wide)}>{t('panels.more')}</span>
-                      <span className={css.panelMoreCount}>{overflowPanels.length}</span>
-                      <span className={css.panelMoreChevron} aria-hidden="true">
-                        {overflowOpen ? <IconChevronDownOutlineRegular size={12} /> : <IconChevronRightOutlineRegular size={12} />}
-                      </span>
-                    </button>
-                    {overflowOpen && (
-                      <div className={css.panelOverflow}>
-                        {overflowPanels.map(renderPanel)}
-                        {moreMenu}
-                      </div>
-                    )}
-                  </>
-                ) : moreMenu}
+                {moreMenu}
               </nav>
             )
           })()}

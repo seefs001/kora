@@ -76,7 +76,7 @@ describe.skipIf(!requiredArtifacts)('Goal Remote built LIB chain', () => {
       const routes = []
       const credentialRecords = new Map()
       const host = new Context()
-      await host.plugin(MemorySessionDataService)
+      await host.use(MemorySessionDataService)
       host.provide('webServer', {
         register(route) {
           routes.push(route)
@@ -94,13 +94,13 @@ describe.skipIf(!requiredArtifacts)('Goal Remote built LIB chain', () => {
           return next ?? current
         },
       })
-      await host.plugin({ inject: connectionHost.inject, apply: connectionHost.apply }).await()
-      await host.plugin(TypertRegistry)
-      await host.plugin(SessionProjectionRegistry)
-      await host.plugin(AgentRegistry)
-      await host.plugin(RemoteAccessService)
-      await host.plugin(TypertRemoteService)
-      await host.plugin(GoalService)
+      await host.use({ inject: connectionHost.inject, apply: connectionHost.apply }).await()
+      await host.use(TypertRegistry)
+      await host.use(SessionProjectionRegistry)
+      await host.use(AgentRegistry)
+      await host.use(RemoteAccessService)
+      await host.use(TypertRemoteService)
+      await host.use(GoalService)
       host.typert.register(TYPERT)
 
       const makeAgent = async rawId => {
@@ -166,7 +166,7 @@ describe.skipIf(!requiredArtifacts)('Goal Remote built LIB chain', () => {
         const sessionPlugin = await import(urls.sessionProvider)
         host.webServer.protocol = 'http:'
         host.webServer.register = (route) => { routes.push(route); return () => {} }
-        await host.plugin(sessionPlugin, { dataDir: authDir }).await()
+        await host.use(sessionPlugin, { dataDir: authDir }).await()
         const unauthorized = await fetch(origin + '/api')
         const unauthorizedStatus = unauthorized.status
         await unauthorized.text()
@@ -208,7 +208,7 @@ describe.skipIf(!requiredArtifacts)('Goal Remote built LIB chain', () => {
           const plugin = instantiate(id)
           // The connection Client face reads its recovery timing from its synced Config; an absent value uses the defaults.
           const config = id === '@deepseek-ai/dsh-client-connection' ? { recovery: { get: () => undefined } } : undefined
-          await client.plugin({ inject: plugin.inject, apply: plugin.apply }, config)
+          await client.use({ inject: plugin.inject, apply: plugin.apply }, config)
         }
         client.typert.contexts.registerClient('agent', {
           identity: candidate => 'builtAgentId' in candidate ? candidate.builtAgentId : undefined,

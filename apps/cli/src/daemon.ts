@@ -11,7 +11,7 @@
 
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { constants, existsSync } from 'node:fs'
+import { closeSync, constants, createReadStream, createWriteStream, existsSync, openSync } from 'node:fs'
 import {
   chmod,
   lstat,
@@ -66,6 +66,7 @@ import {
   type AuthHelloFrame,
   type DaemonCapsuleManifest,
   type DaemonDoctorCheck,
+  type DaemonPermission,
   type DaemonDoctorReport,
   type DerivedPairingSas,
   type MachineCapabilities,
@@ -112,6 +113,8 @@ interface StoredHubPin {
   readonly tags: readonly string[]
   readonly destroyEpoch?: number
   readonly revoked?: boolean
+  readonly permissionCeiling?: readonly DaemonPermission[]
+  readonly minAuthEpoch?: number
 }
 
 function printDaemonUsage(): void {
@@ -137,6 +140,8 @@ function printDaemonUsage(): void {
     '  --stdin-token                          Read pairing token safely from stdin',
     '  --name <label>                         Human-friendly machine label',
     '  --tags <a,b>                           Comma-separated machine tags',
+    '  --hub-pub <hex>                        Pinned Cloud Hub Ed25519 public key (64 hex chars)',
+    '  --allow-private-lan                    Explicitly allow RFC1918 private LAN Hub origins',
     '  --yes                                  Non-interactive SAS confirmation',
     '  --json                                 Emit structured JSON output',
     '  -h, --help                             Show this help',
@@ -337,6 +342,45 @@ async function readStdinToken(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8').trim()
 }
 
+async function promptCliSasConfirmation(questionText: string): Promise<boolean> {
+  if (stdin.isTTY) {
+    const rl = createInterface({ input: stdin, output: stdout })
+    try {
+      const answer = await rl.question(questionText)
+      const normalized = answer.trim().toLowerCase()
+      return normalized === 'y' || normalized === 'yes'
+    } finally {
+      rl.close()
+    }
+  }
+
+  let ttyReadFd: number | undefined
+  let ttyWriteFd: number | undefined
+  try {
+    ttyReadFd = openSync('/dev/tty', 'r')
+    ttyWriteFd = openSync('/dev/tty', 'w')
+  } catch (_err) {
+    if (ttyReadFd !== undefined) closeSync(ttyReadFd)
+    if (ttyWriteFd !== undefined) closeSync(ttyWriteFd)
+    throw new Error(
+      'Cannot interactively confirm pairing SAS without a TTY. Verify the SAS code against Cloud Hub Web UI and pass `--yes` explicitly for non-interactive pairing.',
+    )
+  }
+
+  const ttyIn = createReadStream('', { fd: ttyReadFd, autoClose: true })
+  const ttyOut = createWriteStream('', { fd: ttyWriteFd, autoClose: true })
+  const rl = createInterface({ input: ttyIn, output: ttyOut })
+  try {
+    const answer = await rl.question(questionText)
+    const normalized = answer.trim().toLowerCase()
+    return normalized === 'y' || normalized === 'yes'
+  } finally {
+    rl.close()
+    ttyIn.destroy()
+    ttyOut.end()
+  }
+}
+
 async function queryUnixJsonIpc(socketPath: string, payload: Record<string, unknown>): Promise<Record<string, unknown> | null> {
   return new Promise<Record<string, unknown> | null>((resolvePromise) => {
     const sock = createConnection(socketPath)
@@ -494,17 +538,19 @@ async function performPairingHandshake(options: {
           const done = initiator.readMessage2(bytes)
           session = done.session
           handshakeHashHex = done.handshakeHashHex
+          const carrierEpoch = 1
           const claimNonce = randomBytes(16).toString('base64url')
           const claimMac = computeClaimMac(options.credentialSecret, {
             tokenId: options.tokenId,
             machineId: options.identity.machineId,
             daemonPubHex: options.identity.ed25519PubHex,
             nonce: claimNonce,
+            handshakeHashHex,
           })
           const proofSig = signAuthHelloProof(options.identity.ed25519PrivateKeyPem, {
             handshakeHashHex,
             machineId: options.identity.machineId,
-            carrierEpoch: 1,
+            carrierEpoch,
           })
           const hello: AuthHelloFrame = {
             type: 'auth_hello',
@@ -552,6 +598,14 @@ async function performPairingHandshake(options: {
           fail(new Error('Hub identity or Ed25519 public key did not match signed pairing token pin.'))
           return
         }
+        if (frame.machineId !== options.identity.machineId) {
+          fail(new Error(`Machine ID mismatch in auth_ack: expected "${options.identity.machineId}", received "${frame.machineId}".`))
+          return
+        }
+        if (frame.carrierEpoch !== 1) {
+          fail(new Error(`Carrier epoch mismatch in auth_ack: expected 1, received ${String(frame.carrierEpoch)}.`))
+          return
+        }
         const okProof = verifyAuthAckProof(
           options.hubEd25519PubHex,
           { handshakeHashHex, machineId: frame.machineId, hubId: frame.hubId, carrierEpoch: frame.carrierEpoch },
@@ -592,8 +646,9 @@ async function handleJoinCommand(args: readonly string[], profileDir: string, js
     return 2
   }
 
+  const fromStdin = hasFlag(args, ['--stdin-token'])
   let rawToken = ''
-  if (hasFlag(args, ['--stdin-token'])) {
+  if (fromStdin) {
     rawToken = await readStdinToken()
   } else {
     const envVal = process.env[PAIRING_TOKEN_ENV_VAR]
@@ -609,8 +664,14 @@ async function handleJoinCommand(args: readonly string[], profileDir: string, js
   }
 
   const allowLoopback = hasFlag(args, ['--allow-loopback'])
-  const originOptions = { allowLoopback, allowTailscale: true, allowPrivateLan: true }
+  const allowPrivateLan = hasFlag(args, ['--allow-private-lan'])
+  const originOptions = { allowLoopback, allowTailscale: true, allowPrivateLan }
   const expectedHubPub = getFlagValue(args, ['--hub-pub'])
+  if (expectedHubPub === undefined) {
+    stderr.write(
+      'warning: --hub-pub was not provided; verify the SAS fingerprint carefully against Cloud Hub Web UI before trusting this pairing.\n',
+    )
+  }
 
   // Mandatory offline Ed25519 + expiry + SSRF verification BEFORE touching the network.
   const verified = parseAndVerifyPairingTokenOffline(rawToken, expectedHubPub, { originOptions })
@@ -654,21 +715,24 @@ async function handleJoinCommand(args: readonly string[], profileDir: string, js
   })
 
   const autoYes = hasFlag(args, ['--yes', '-y'])
-  if (verified.payload.requireTerminalFingerprintConfirm && !autoYes && stdin.isTTY) {
-    stdout.write(`Cloud Hub:       ${verified.hubOrigin} (${verified.payload.hubId})\n`)
-    stdout.write(`SAS Short Code:  ${sas.shortCode}\n`)
-    stdout.write(`Full SHA-256:    ${sas.fullSha256Hex}\n`)
-    const rl = createInterface({ input: stdin, output: stdout })
-    try {
-      const answer = await rl.question('Confirm this SAS matches your Cloud Hub Web UI [y/N]: ')
-      if (answer.trim().toLowerCase() !== 'y' && answer.trim().toLowerCase() !== 'yes') {
-        stderr.write('Pairing cancelled by operator.\n')
-        return 1
-      }
-    } finally {
-      rl.close()
+  const isEphemeralEnvBootstrap = !fromStdin && verified.payload.kind === 'ephemeral'
+  if (!autoYes && !isEphemeralEnvBootstrap) {
+    const outStream = jsonOutput ? stderr : stdout
+    outStream.write(`Cloud Hub:       ${verified.hubOrigin} (${verified.payload.hubId})\n`)
+    outStream.write(`SAS Short Code:  ${sas.shortCode}\n`)
+    outStream.write(`Full SHA-256:    ${sas.fullSha256Hex}\n`)
+    const confirmed = await promptCliSasConfirmation('Confirm this SAS matches your Cloud Hub Web UI [y/N]: ')
+    if (!confirmed) {
+      stderr.write('Pairing cancelled by operator.\n')
+      return 1
     }
   }
+
+  const ackMinAuthEpoch = ack.minAuthEpoch !== undefined
+    && Number.isSafeInteger(ack.minAuthEpoch)
+    && ack.minAuthEpoch >= 0
+    ? ack.minAuthEpoch
+    : undefined
 
   const hubPin: StoredHubPin = {
     v: 1,
@@ -683,6 +747,8 @@ async function handleJoinCommand(args: readonly string[], profileDir: string, js
     pairedAtMs: Date.now(),
     ...(label !== undefined ? { label } : {}),
     tags,
+    permissionCeiling: [...verified.payload.permissionCeiling],
+    ...(ackMinAuthEpoch !== undefined ? { minAuthEpoch: ackMinAuthEpoch } : {}),
     ...(destroyEpoch !== undefined ? { destroyEpoch } : {}),
   }
   const hubPinPath = join(profileDir, 'hub-pin.json')
@@ -1063,9 +1129,16 @@ export async function runDaemonCli(argv: readonly string[]): Promise<number> {
       case 'upgrade': {
         const manifestPath = getFlagValue(rest, ['--manifest'])
         const capsulePath = getFlagValue(rest, ['--capsule'])
-        const signerPub = getFlagValue(rest, ['--signer-pub'])
-        if (manifestPath === undefined || capsulePath === undefined) {
-          stderr.write('Usage: dsh daemon upgrade --manifest <manifest.json> --capsule <artifact> [--signer-pub <hex>]\n')
+        const signerPub = getFlagValue(rest, ['--signer-pub']) ?? process.env['DSH_RELEASE_SIGNER_PUB']
+        if (
+          manifestPath === undefined
+          || capsulePath === undefined
+          || signerPub === undefined
+          || signerPub.trim().length === 0
+        ) {
+          stderr.write(
+            'Usage: dsh daemon upgrade --manifest <manifest.json> --capsule <artifact> --signer-pub <hex> (or set DSH_RELEASE_SIGNER_PUB)\n',
+          )
           return 2
         }
         const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as DaemonCapsuleManifest
@@ -1075,7 +1148,7 @@ export async function runDaemonCli(argv: readonly string[]): Promise<number> {
           return 1
         }
         const signerHex = ed25519PublicKeyB64ToHex(manifest.releaseSignerPubB64)
-        if (signerPub !== undefined && signerHex.toLowerCase() !== signerPub.toLowerCase()) {
+        if (signerHex.toLowerCase() !== signerPub.trim().toLowerCase()) {
           stderr.write('error: capsule manifest signer key does not match --signer-pub.\n')
           return 1
         }

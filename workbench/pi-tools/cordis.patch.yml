@@ -1,0 +1,232 @@
+- insert:
+    - id: pi-tool-presentation
+      name: dsh-pi-tools
+      config:
+        presentationOnly: true
+    - id: preset-pi
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: pi
+        name: pi
+        description: Pi 编程工具、MoeJS codemode 与按需 MCP，保留 DSH 会话和权限边界。
+        order: 5
+        plugins:
+          - id: pi-progress-updates
+            name: '@deepseek-ai/dsh-progress-updates'
+            disabled: !!js "ctx.get('systemPrompt')?.getSectionOrder?.('BEHAVIOR_PROGRESS_UPDATES') == null"
+          - id: pi-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              interrupt: false
+          - id: pi-subagent
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent
+              modelSelection: true
+              modelDiscovery: true
+          - id: pi-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: pi-skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js |
+                    (() => {
+                      const path = process.getBuiltinModule('node:path')
+                      const anchor = process.env.DSH_INSTALL_DIR ? path.join(process.env.DSH_INSTALL_DIR, 'package.json') : process.argv[1]
+                      const require = process.getBuiltinModule('node:module').createRequire(process.getBuiltinModule('node:fs').realpathSync(anchor))
+                      return path.join(path.dirname(require.resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+                    })()
+          - id: pi-tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+            config:
+              catalogDescriptionMaxLength: 200
+          - id: pi-time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: pi-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: pi-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: pi-command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: pi-tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: pi-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: pi-present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: pi-document
+            name: '@deepseek-ai/dsh-tool-document'
+          - id: pi-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
+          - id: pi-plugin-market
+            name: '@deepseek-ai/dsh-plugin-market/tools'
+            disabled: !!js "!ctx.get('profileContext')"
+          - id: pi-tool-cordis
+            name: '@deepseek-ai/dsh-tool-cordis'
+            disabled: !!js "!ctx.get('cordisInspect')"
+          - id: pi-planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: pi-plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+
+                    Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+                    The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use timeline tools to track this planning phase: they track implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+
+                    Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+                    Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
+
+                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+          - id: pi-tools
+            name: dsh-pi-tools
+            isolate:
+              piMcpCalls: true
+            config:
+              mcpServers: ['*']
+              mcpExposure: codemode
+              globalExposure: codemode
+              scopedTools:
+                - cua_run_code
+                - subagent
+                - list_subagent_models
+                - send_message
+                - list_agents
+                - wait_agent
+                - ask_user_question
+                - skill
+                - job_list
+                - job_output
+                - job_kill
+                - schedule_create
+                - schedule_list
+                - schedule_view
+                - schedule_edit
+                - create_goal
+                - get_goal
+                - update_goal
+                - web_fetch
+                - web_search
+                - present
+                - document_render
+                - document_convert
+                - document_recalculate
+                - exit_plan_mode
+                - plugin_manager
+                - plugin_market
+                - cordis_inspect
+              # Host built-in file/search/shell tools replaced by Pi; all other global & plugin tools are auto-discovered.
+              excludedGlobalTools:
+                - read
+                - read_image
+                - write
+                - edit
+                - apply_patch
+                - str_replace_editor
+                - grep
+                - glob
+                - bash
+                - pwsh
+              # High-frequency global tools kept in top-level declarations; all other auto-discovered
+              # global plugin tools inherit globalExposure: codemode with live one-line summaries.
+              globalTools:
+                - spawn_agent
+                - interrupt_agent
+              # Scoped or opt-in tools deferred into codemode even when enabled.
+              codemodeTools:
+                - plugin_manager
+                - plugin_market
+                - cordis_inspect
+                - web_fetch
+                - list_subagent_models
+                - job_list
+                - job_output
+                - job_kill
+                - wait_agent
+                - board_read
+                - board_write
+                - roles
+                - session_groups
+                - model_favorites
+                - cheat_sheet
+                - paseo_hub
+                - paseo_hub_write
+                - list_providers
+                - read_agent_result
+              # Mounted and listed in the picker, but off until the session selects them.
+              optInTools:
+                - cua_run_code
+                - present
+                - plugin_manager
+                - plugin_market
+                - cordis_inspect
+                - schedule_create
+                - schedule_list
+                - schedule_view
+                - schedule_edit
+                - create_goal
+                - get_goal
+                - update_goal
+                - openai_image
+                - grok_image
+                - subagent_antigravity
+                - subagent_cursor
+                - subagent_acp_claude_code
+                - timeline_tree
+                - timeline_tasks
+                - timeline_pull
+                - timeline_read
+                - timeline_reply
+                - terminal_open
+                - terminal_send
+                - terminal_read
+                - terminal_signal
+                - terminal_close
+                - terminal_list
+                - user_terminal_list
+                - user_terminal_read
+                - board_read
+                - board_write
+                - roles
+                - session_groups
+                - model_favorites
+                - cheat_sheet
+                - paseo_hub
+                - paseo_hub_write
+                - list_providers
+                - read_agent_result
+          - id: pi-project-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: pi-compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: pi-compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  thresholdRatio: 0.85
+                  headroomTokens: 32768
+                  maxTokens: 65536
+                  minSummaryTokens: 8192
+                  retainTail: false
+                  summarizationProvider: !!js "process.env.DSH_PI_SUMMARY_PROVIDER ?? ''"
+                  summarizationModel: !!js "process.env.DSH_PI_SUMMARY_MODEL ?? ''"
+              - id: pi-command-compact
+                name: '@deepseek-ai/dsh-command-compact'

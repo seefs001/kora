@@ -73,6 +73,9 @@ export class LspBridgeManager {
     },
     ctx: ExecutionCallContext,
   ): Promise<LspServerStatus> {
+    if (ctx.policy !== undefined && ctx.policy.grantTier === 'read_only') {
+      throw new ExecutionWorldError('POLICY_DENIED', 'lsp.start is forbidden under read_only execution grant.')
+    }
     const existing = this.#servers.get(params.serverId)
     if (existing !== undefined && existing.alive) {
       return this.#toStatus(existing)

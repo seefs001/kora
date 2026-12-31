@@ -1,7 +1,7 @@
 {
   "name": "@deepseek-ai/dsh-session-lease",
   "description": "Cloud Hub dual-mode SessionLease manager (master_owned <-> handoff_pending <-> worker_leased <-> fencing), millisecond LlmProxyLease revocation, memory-only StepCredentialLease manager, and idempotent Append-Only Turn WAL",
-  "version": "0.4.0-rc.1",
+  "version": "0.4.1-alpha.1",
   "publishConfig": {
     "access": "public"
   },

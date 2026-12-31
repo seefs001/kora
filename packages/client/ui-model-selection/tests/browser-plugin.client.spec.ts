@@ -182,9 +182,9 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
     subagentAddress: (id: SessionId) => addressed.get(id),
   })
   ctx.provide('uiResponsive', {} as never)
-  const fiber = ctx.plugin({ inject: [...inject], apply })
+  const fiber = ctx.use({ inject: [...inject], apply })
   await fiber.await()
-  await ctx.plugin(function probe() {}).await()
+  await ctx.use(function probe() {}).await()
   const mint = (key: string, blank = false) => {
     const id = sid(key)
     const handle = createScope(ctx, id)
