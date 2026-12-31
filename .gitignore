@@ -6,6 +6,7 @@ apps/desktop/.env.macos
 apps/desktop/*.p12
 node_modules/
 lib/
+!workbench/*/lib/
 *.tsbuildinfo
 pnpm-debug.log
 .pnpm-store/
