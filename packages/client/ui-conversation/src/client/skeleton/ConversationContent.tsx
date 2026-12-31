@@ -329,7 +329,7 @@ export function ConversationContent(props: ConversationContentProps) {
   const composerBar = (
     <div className={clsx(css.composerStack, hero && css.composerHero, mobileHero && css.composerHeroMobile)}>
       {heroShellElement}
-      <div className={clsx(mobileHero && css.composerHeroBottom)}>
+      <div className={css.composerHeroBottom}>
         {heroWorkspaceRow}
         {zone !== undefined && renderSlot('conversation.input.dock', zone)}
         {inputBar}
