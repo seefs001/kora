@@ -1,8 +1,0 @@
-- insert:
-    - id: git-changes
-      name: dsh-git-changes
-      config:
-        provider: ''
-        model: ''
-        reasoningEffort: ''
-        allowCreateUpstream: false

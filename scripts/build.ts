@@ -34,7 +34,7 @@ import {
 } from './client-build-environment.ts'
 import { aggregateBuildArgs, aggregateCheckArgs, contractSteps, libraryBuildSteps } from './compile-referenced-projects.ts'
 import type { LibraryStep } from './compile-referenced-projects.ts'
-import { pnpmCommand } from './release/process.ts'
+import { pnpmCommand } from './process.ts'
 import { defaultParallelism, describeDefaultParallelism } from './parallelism.ts'
 import {
   COMPILER_SELECTOR,
@@ -176,18 +176,13 @@ export function buildGates(
   compiler: TypeScriptCompiler,
   environment: Readonly<Record<string, string | undefined>> = {},
   serial = false,
-  animator = false,
-  platform: NodeJS.Platform = process.platform,
+  _animator = false,
+  _platform: NodeJS.Platform = process.platform,
 ): Gate[] {
   const env = { ...environment }
   const gates: Gate[] = []
   if (scope === 'complete' || scope === 'artifacts') {
     gates.push(pnpmGate('native', 'native addon', ['run', 'build:native-system'], [], env))
-    if (platform === 'darwin' || platform === 'win32') {
-      // An explicit skip still publishes a selection so a previous build cannot supply a stale helper.
-      gates.push(pnpmGate('cua-helper', 'Computer Use helper', ['run', 'build:native-cua'], [], env))
-    }
-    if (animator) gates.push(pnpmGate('animator', 'Computer Use animator', ['--dir', ANIMATOR_PACKAGE, 'run', 'build:native'], [], env))
     for (const step of libraryBuildSteps(root, compiler, 'all')) {
       gates.push(libraryGate(step, step.id === 'host-src' ? ['native', ...step.needs] : step.needs, env))
     }
@@ -299,9 +294,7 @@ async function main(): Promise<number> {
   const clientEnvironment = resolveClientBuildEnvironment(repositoryEnvironment, profile ?? process.env[CLIENT_BUILD_PROFILE_SELECTOR])
   const environment = environmentOverlay(process.env, clientBuildProcessEnvironment(process.env, clientEnvironment))
   rmSync(resolve(root, CLIENT_BUILD_RECORD_PATH), { force: true })
-  const animator = animatorBuild(root, process.platform)
-  if (animator.warning !== undefined) console.warn(animator.warning)
-  const gates = buildGates(root, scope, compiler, environment, serial, animator.build)
+  const gates = buildGates(root, scope, compiler, environment, serial, false)
   const exitCode = await runAggregate(name, gates, workers(gates))
   if (exitCode !== 0) return exitCode
   if (stageDshDocs) {

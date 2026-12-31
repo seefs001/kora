@@ -21,9 +21,9 @@ import { execa } from 'execa'
 import yaml from 'js-yaml'
 import semver from 'semver'
 import { pnpmInvocation } from './pnpm-invocation.ts'
-import { capture, pnpmCommand } from './release/process.ts'
-import { releaseFamily, tarballName, type ReleaseFamily, type ReleaseMember } from './release/families.ts'
-import { packedManifest, tarballFiles } from './release/tarball.ts'
+import { capture, pnpmCommand } from './process.ts'
+import { releaseFamily, tarballName, type ReleaseFamily, type ReleaseMember } from './pack-families.ts'
+import { packedManifest, tarballFiles } from './pack-tarball.ts'
 
 /** Run directories a registry invocation owns, relative to the repository root. */
 export const REGISTRY_OUTPUT_ROOT = 'dist/test-bundles'

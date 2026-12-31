@@ -13,7 +13,10 @@ const DEFAULT_ACTIVITY_ORDER = 200
 /** Id of the built-in Environment section, which always shows first and cannot be moved. */
 export const ENVIRONMENT_SECTION_ID = 'environment'
 
-/** localStorage key of the section order the reader chose: section ids, first to last. */
+/**
+ * Host-synced preference key (with localStorage fallback when standalone) of
+ * the section order the reader chose: section ids, first to last.
+ */
 export const SECTION_ORDER_STORAGE_KEY = 'dsh.sessionPanel.sectionOrder'
 
 /**

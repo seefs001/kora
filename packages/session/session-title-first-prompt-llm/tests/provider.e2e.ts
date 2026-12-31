@@ -6,8 +6,20 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
-import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
+import { registerDeepSeekProvider, resolveAdapterOptions, type Options as DeepSeekOptions } from '@deepseek-ai/dsh-llm-deepseek'
+const testDeepSeekPlugin = {
+  name: 'test-llm-deepseek',
+  inject: ['llm'] as const,
+  apply(ctx: Context, config: DeepSeekOptions = {}) {
+    const resolved = resolveAdapterOptions(config)
+    const apiKey = process.env.DEEPSEEK_API_KEY ?? 'test-key'
+    registerDeepSeekProvider(ctx, 'deepseek-official', {
+      providerName: 'DeepSeek API',
+      options: () => resolved,
+      resolveAuth: async () => ({ headers: { 'x-api-key': apiKey }, credentialHeaders: { 'x-api-key': apiKey } }),
+    })
+  },
+}
 import { type SessionId } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionTitleService from '@deepseek-ai/dsh-session-title'
@@ -28,8 +40,7 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)('first-prompt title provider with
     const ctx = new Context()
     contexts.push(ctx)
     await ctx.use(LlmRuntime)
-    await ctx.use(DeepSeekAuth)
-    await ctx.use(LlmDeepSeek, { thinking: 'disabled' })
+    await ctx.use(testDeepSeekPlugin, { thinking: 'disabled' })
     await ctx.use(SessionStore)
     await ctx.use(PersistedSessionDataService)
     await ctx.use(SessionProjectionRegistry)

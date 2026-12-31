@@ -95,7 +95,7 @@ describe('reconcileInboxDisplay', () => {
 
     const queued = userMsg('q1', 'queued')
     const steer = userMsg('s1', 'steer')
-    const agentMsg = userMsg('sys1', 'agent', { source: { kind: 'agent-message' } })
+    const agentMsg = userMsg('sys1', 'agent', { source: { kind: 'model', provider: 'test', model: 'test' } })
     const seeded = reconcileInboxDisplay(EMPTY_INBOX_DISPLAY, {
       local: EMPTY_LOCAL,
       inbox: inboxOf({

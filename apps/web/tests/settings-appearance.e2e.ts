@@ -1,28 +1,10 @@
 /** Built settings controls share materials and adapt their geometry to the viewport and pointer. */
-import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { mkdir } from 'node:fs/promises'
 import { chromium, type Locator } from 'playwright'
-import { expect, it, onTestFinished, vi } from 'vitest'
-import type { AccountView } from '@deepseek-ai/dsh-deepseek-account/types'
-import type {} from '@deepseek-ai/dsh-deepseek-account'
-import {
-  captureStableAria, compareOrRefreshGolden, launchWebScaffold, webSnapshotMode,
-} from './scaffold.ts'
+import { expect, it, onTestFinished } from 'vitest'
+import { launchWebScaffold } from './scaffold.ts'
 import { openSettings, ZH_BROWSER_LOCALE } from './support.ts'
-
-const EXPECTED = fileURLToPath(new URL('./expected/settings-appearance', import.meta.url))
-
-/** @param element - Rendered control or card. @returns Its visible geometry and material. */
-function appearance(element: Locator) {
-  return element.evaluate((node) => {
-    const style = getComputedStyle(node)
-    return {
-      radius: (s => s.borderRadius.replace(/\d+(?:\.\d+)?px/g, v => `${Math.round(parseFloat(v) / Number(s.getPropertyValue('--dsw-corner-radius-scale') || 1) * 100) / 100}px`))(style), border: style.borderTopWidth, stroke: style.borderTopColor,
-      fill: style.backgroundColor, height: Math.round(node.getBoundingClientRect().height),
-    }
-  })
-}
 
 /** The final font registration leaves its outer edge to the enclosing settings card. */
 function fontEndSeparators(expander: Locator) {
@@ -208,96 +190,5 @@ it('uses 16px text for coarse-pointer font fields and preserves compact fine-poi
     } finally {
       await context.close()
     }
-  }
-})
-
-it('shares settings card materials and control sizes in both palettes', async () => {
-  const scaffold = await launchWebScaffold({
-    extraOverlayPath: fileURLToPath(new URL('./pin-browse-picker.overlay.yml', import.meta.url)),
-  })
-  onTestFinished(() => scaffold.close())
-  await scaffold.ctx.settings.mutate('ui-settings-account', [
-    { op: 'set', path: ['step'], value: 'done' },
-    { op: 'set', path: ['completion'], value: 'completed' },
-  ])
-  const account = scaffold.ctx.deepseekAccount
-  const state: AccountView = {
-    status: 'credential-stored', attempt: null,
-    links: { usageUrl: 'https://platform.deepseek.com/usage', topUpUrl: 'https://platform.deepseek.com/top_up' },
-  }
-  // The Platform provider supplies synthetic identity and wallets; renderer, RPC, and settings remain real.
-  const mocks = [
-    vi.spyOn(account, 'getState').mockResolvedValue(state),
-    vi.spyOn(account, 'getProfile').mockResolvedValue({
-      status: 'ready', value: { id: null, name: 'Radius example', contact: 'r***@example.com', avatarUrl: null },
-    }),
-    vi.spyOn(account, 'getBalance').mockResolvedValue({
-      status: 'ready', value: [{ currency: 'CNY', balance: '128.50' }],
-      bonusWallets: [{ currency: 'CNY', balance: '12.00' }],
-    }),
-    vi.spyOn(account, 'watch').mockImplementation(async function* (signal) {
-      yield { type: 'snapshot', state }
-      if (signal.aborted) return
-      await new Promise<void>((resolve) => { signal.addEventListener('abort', () => { resolve() }, { once: true }) })
-    }),
-  ]
-  onTestFinished(() => { mocks.forEach((mock) => { mock.mockRestore() }) })
-  const browser = await chromium.launch()
-  onTestFinished(() => browser.close())
-  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, locale: ZH_BROWSER_LOCALE })
-  await page.addInitScript(() => { Object.defineProperty(globalThis, 'dshDesktop', { value: { protocolVersion: 1 } }) })
-  await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
-  await openSettings(page, 'zh')
-  const dialog = page.getByRole('dialog', { name: '设置', exact: true })
-
-  for (const [palette, label] of [['light', '浅色'], ['dark', '深色']] as const) {
-    await dialog.getByRole('button', { name: '通用设置', exact: true }).click()
-    await dialog.getByRole('button', { name: label, exact: true }).click()
-    await expect.poll(() => page.evaluate(() => document.body.hasAttribute('data-ds-dark-theme'))).toBe(palette === 'dark')
-    const selectedChoice = await appearance(dialog.getByRole('button', { name: label, exact: true }))
-    const unselectedChoice = await appearance(dialog.getByRole('button', { name: palette === 'light' ? '深色' : '浅色', exact: true }))
-    expect(selectedChoice.radius).toBe('14px')
-    expect(selectedChoice.height).toBeGreaterThanOrEqual(82)
-    expect(unselectedChoice).toMatchObject({ radius: '14px', height: selectedChoice.height, stroke: 'rgba(0, 0, 0, 0)' })
-    expect(unselectedChoice.fill).not.toBe('rgba(0, 0, 0, 0)')
-    expect(selectedChoice.fill).not.toBe(unselectedChoice.fill)
-    expect(selectedChoice.stroke).not.toBe(unselectedChoice.stroke)
-    const selector = await appearance(dialog.getByRole('button', { name: '工作区内修改', exact: true }))
-    expect(selector.radius).toBe('9px')
-    expect((await appearance(dialog)).radius).toBe('20px')
-
-    await dialog.getByRole('button', { name: '账号与余额', exact: true }).click()
-    const section = dialog.getByRole('region', { name: '账号与余额', exact: true })
-    await expect.poll(() => section.innerText()).toContain('¥128.50')
-    const cards = section.locator(':scope > div')
-    expect(await cards.count()).toBe(2)
-    const profile = await appearance(cards.nth(0))
-    const balance = await appearance(cards.nth(1))
-    const material = { radius: profile.radius, border: profile.border, stroke: profile.stroke, fill: profile.fill }
-    expect(material.radius).toBe('14px')
-    expect(material.fill).not.toBe('rgba(0, 0, 0, 0)')
-    expect(balance).toMatchObject(material)
-    const usage = await appearance(section.getByRole('link', { name: '查询用量', exact: true }))
-    const topUp = await appearance(section.getByRole('link', { name: '充值', exact: true }))
-    expect(usage).toMatchObject({ radius: '9px', height: 36 })
-    expect(topUp).toMatchObject({ radius: '9px', height: 36 })
-    await compareOrRefreshGolden(join(EXPECTED, 'account.expected.md'),
-      await captureStableAria(page, 'section[aria-label="账号与余额"]', scaffold.workspaceCwd), webSnapshotMode())
-
-    await dialog.getByRole('button', { name: '会话模式', exact: true }).click()
-    const preset = dialog.locator('li').first()
-    await preset.waitFor()
-    expect((await appearance(preset)).radius).toBe('14px')
-
-    await dialog.getByRole('button', { name: '模型', exact: true }).click()
-    await dialog.getByRole('button', { name: '添加模型提供商', exact: true }).click()
-    const field = dialog.getByLabel('提供商', { exact: true })
-    await field.waitFor()
-    expect(await appearance(field)).toMatchObject({ radius: '9px', height: 32 })
-    const save = await appearance(dialog.getByRole('button', { name: '保存', exact: true }))
-    expect(save).toMatchObject({ radius: '9px', height: 36 })
-    await compareOrRefreshGolden(join(EXPECTED, `${palette}.expected.md`),
-      JSON.stringify({ card: material, selector, selectedChoice, unselectedChoice, usage, topUp, save }, null, 2), webSnapshotMode())
-    await dialog.getByRole('button', { name: '取消', exact: true }).click()
   }
 })

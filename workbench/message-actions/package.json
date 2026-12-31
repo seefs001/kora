@@ -31,7 +31,6 @@
     "lib",
     "locale",
     "icon.svg",
-    "cordis.patch.yml",
     "README.md"
   ],
   "engines": {
@@ -42,9 +41,6 @@
     "access": "public"
   },
   "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
     "client": {
       "platform": "web",
       "inject": [
@@ -55,8 +51,7 @@
     }
   },
   "scripts": {
-    "build": "node scripts/build-client.mjs",
-    "prepack": "pnpm run build"
+    "build": "node scripts/build-client.mjs"
   },
   "devDependencies": {
     "react-markdown": "10.1.0",

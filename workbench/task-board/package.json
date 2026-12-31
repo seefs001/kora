@@ -20,8 +20,7 @@
   },
   "type": "module",
   "scripts": {
-    "build": "node scripts/build-client.mjs",
-    "prepack": "npm run build"
+    "build": "node scripts/build-client.mjs"
   },
   "icon": "icon.svg",
   "main": "lib/index.js",
@@ -36,7 +35,6 @@
     "lib",
     "locale",
     "icon.svg",
-    "cordis.patch.yml",
     "README.md"
   ],
   "engines": {
@@ -47,9 +45,6 @@
     "access": "public"
   },
   "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
     "client": {
       "platform": "web",
       "inject": [

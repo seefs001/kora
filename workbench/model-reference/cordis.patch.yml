@@ -1,5 +1,0 @@
-- insert:
-    - id: model-reference
-      name: dsh-model-reference
-      config:
-        efforts: {}

@@ -67,10 +67,5 @@
     "unkeyed-sibling": {
       ".grid td .rule code + code": 1
     }
-  },
-  "website/.vitepress/theme/code-group.css": {
-    "unkeyed-sibling": {
-      ".vp-code-group input:focus-visible + label": 1
-    }
   }
 }

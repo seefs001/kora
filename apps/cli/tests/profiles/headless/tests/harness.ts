@@ -8,8 +8,20 @@ import * as BashEnvPlugin from '@deepseek-ai/dsh-shell-env'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import * as ToolBash from '@deepseek-ai/dsh-tool-bash'
 import * as ToolTodo from '@deepseek-ai/dsh-tool-todo'
-import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
-import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
+import { registerDeepSeekProvider, resolveAdapterOptions, type Options as DeepSeekOptions } from '@deepseek-ai/dsh-llm-deepseek'
+const testDeepSeekPlugin = {
+  name: 'test-llm-deepseek',
+  inject: ['llm'] as const,
+  apply(ctx: Context, config: DeepSeekOptions = {}) {
+    const resolved = resolveAdapterOptions(config)
+    const apiKey = process.env.DEEPSEEK_API_KEY ?? 'test-key'
+    registerDeepSeekProvider(ctx, 'deepseek-official', {
+      providerName: 'DeepSeek API',
+      options: () => resolved,
+      resolveAuth: async () => ({ headers: { 'x-api-key': apiKey }, credentialHeaders: { 'x-api-key': apiKey } }),
+    })
+  },
+}
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -71,8 +83,7 @@ export async function codingHarness(workdir: string, options: CodingHarnessOptio
     systemPrompt: { personaPrefix: options.personaPrefix ?? '' },
   })
   await ctx.use(AgentLoop, {})
-  await ctx.use(DeepSeekAuth)
-  await ctx.use(LlmDeepSeek, {
+  await ctx.use(testDeepSeekPlugin, {
     ...options.modelContextWindow === undefined && options.modelMaxTokens === undefined ? {} : {
       models: [{
         id: 'deepseek-v4-flash',

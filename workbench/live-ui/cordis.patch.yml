@@ -1,4 +1,0 @@
-- insert:
-    - id: live-ui
-      name: dsh-live-ui
-      config: {}

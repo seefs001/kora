@@ -3,7 +3,7 @@ import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-c
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SessionPanelDockable, SessionPanelPresentation, SessionPanelProbes, SessionPanelVisibility } from './slots.ts'
 
-/** localStorage key of the docking preference. */
+/** Host-synced preference key (with localStorage fallback when standalone) of the docking preference. */
 export const PINNED_STORAGE_KEY = 'dsh.sessionPanel.pinned'
 
 const NO_SESSIONS: SessionPanelDockable = new Map()

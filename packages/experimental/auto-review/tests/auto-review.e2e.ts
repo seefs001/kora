@@ -21,8 +21,20 @@ import { SandboxBashExecutor } from '@deepseek-ai/dsh-bash-sandbox'
 import * as FsObservationPolicy from '@deepseek-ai/dsh-fs-observation-policy'
 import { SandboxedFileSystem } from '@deepseek-ai/dsh-fs-sandbox'
 import { createUserMessage, isAgentLoopRequest, ToolCallId, type StreamChunk, type TokenUsage } from '@deepseek-ai/dsh-llm'
-import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
-import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
+import { registerDeepSeekProvider, resolveAdapterOptions, type Options as DeepSeekOptions } from '@deepseek-ai/dsh-llm-deepseek'
+const testDeepSeekPlugin = {
+  name: 'test-llm-deepseek',
+  inject: ['llm'] as const,
+  apply(ctx: Context, config: DeepSeekOptions = {}) {
+    const resolved = resolveAdapterOptions(config)
+    const apiKey = process.env.DEEPSEEK_API_KEY ?? 'test-key'
+    registerDeepSeekProvider(ctx, 'deepseek-official', {
+      providerName: 'DeepSeek API',
+      options: () => resolved,
+      resolveAuth: async () => ({ headers: { 'x-api-key': apiKey }, credentialHeaders: { 'x-api-key': apiKey } }),
+    })
+  },
+}
 import PermissionPresetService, { AUTO_PRESET } from '@deepseek-ai/dsh-permission-presets'
 import SandboxProvider, { type ConfinedArgv, type SandboxPolicy } from '@deepseek-ai/dsh-sandbox'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
@@ -93,8 +105,7 @@ async function* meter(source: AsyncIterable<StreamChunk>, usages: TokenUsage[]):
 async function mount(ctx: Context, workspace: string, dshHome: string): Promise<void> {
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: {}, tools: { mode: 'native' } })
   // No reasoning or output-budget override: the review follows each shipped model's defaults.
-  await ctx.use(DeepSeekAuth)
-  await ctx.use(LlmDeepSeek, { retryPolicy: { mode: 'normal', maxRetries: 0 } })
+  await ctx.use(testDeepSeekPlugin, { retryPolicy: { mode: 'normal', maxRetries: 0 } })
   await ctx.use(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspace })
   await ctx.use(UnusedSandbox)
   await ctx.use(SandboxedFileSystem, { cwd: workspace })

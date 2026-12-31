@@ -42,7 +42,7 @@ const FORBIDDEN_FILES: readonly { readonly path: string; readonly reason: string
   },
   {
     path: 'FORK_CHANGELOG.md',
-    reason: 'Manual FORK_CHANGELOG.md is retired; use scripts/report-fork-diff.ts',
+    reason: 'Manual FORK_CHANGELOG.md is retired',
   },
 ]
 
@@ -133,7 +133,6 @@ const FORBIDDEN_TELEMETRY_PATTERNS: readonly PatternRule[] = [
 ]
 
 const AUTH_SESSION_ENTRY = 'packages/host/authentication-session/src/index.ts'
-const WEBHOOK_GITHUB_ENTRY = 'packages/experimental/webhook-github/src/index.ts'
 const EXPECTED_AUTH_SESSION_ANONYMOUS_PATHS = ['/', '/auth/login', '/auth/login/totp', '/manifest.webmanifest'] as const
 
 const SKIP_DIRS = new Set([
@@ -161,7 +160,7 @@ const SKIP_GENERATED_DIR_PREFIXES = [
 ] as const
 
 const SCAN_ROOTS = ['packages', 'apps'] as const
-const EXTRA_MANIFEST_FILES = ['package.json', 'python/sdk-runtime/package.json'] as const
+const EXTRA_MANIFEST_FILES = ['package.json'] as const
 
 const CODE_OR_CONFIG_EXT = /\.(?:ts|tsx|js|mjs|cjs|json|yml|yaml)$/u
 const CODE_SOURCE_EXT = /\.(?:ts|tsx|js|mjs|cjs)$/u
@@ -259,22 +258,6 @@ function verifyAnonymousAllowlist(rel: string, text: string, failures: string[])
     return
   }
 
-  if (rel === WEBHOOK_GITHUB_ENTRY) {
-    if (hits.length !== 1) {
-      failures.push(
-        `${rel}: expected exactly 1 allowlisted auth: 'anonymous' signed webhook route, `
-        + `found ${String(hits.length)}`,
-      )
-    }
-    if (!text.includes('createGitHubWebhookHandler') || !text.includes('credentialRef(config.secretEnv)')) {
-      failures.push(
-        `${rel}: allowlisted auth: 'anonymous' route must retain HMAC signature verification `
-        + '(createGitHubWebhookHandler + credentialRef(config.secretEnv))',
-      )
-    }
-    return
-  }
-
   for (const hit of hits) {
     failures.push(`Unallowlisted auth: 'anonymous' found in ${rel}:${String(hit.line)}`)
   }
@@ -322,7 +305,6 @@ for (const extra of EXTRA_MANIFEST_FILES) {
 let scannedCodeFiles = 0
 let scannedDocFiles = 0
 let sawAuthSessionEntry = false
-let sawWebhookGitHubEntry = false
 
 for (const full of files) {
   const rel = relative(ROOT, full).replaceAll('\\', '/')
@@ -353,16 +335,12 @@ for (const full of files) {
 
   if (!isDoc && CODE_SOURCE_EXT.test(rel)) {
     if (rel === AUTH_SESSION_ENTRY) sawAuthSessionEntry = true
-    if (rel === WEBHOOK_GITHUB_ENTRY) sawWebhookGitHubEntry = true
     verifyAnonymousAllowlist(rel, text, failures)
   }
 }
 
 if (!sawAuthSessionEntry) {
   failures.push(`Missing required plugin entry: ${AUTH_SESSION_ENTRY}`)
-}
-if (!sawWebhookGitHubEntry) {
-  failures.push(`Allowlisted webhook adapter entry missing (update allowlist if retired): ${WEBHOOK_GITHUB_ENTRY}`)
 }
 
 // 3. Web bundle must mount host-authentication-session and omit legacy/desktop auth plugins.
@@ -424,16 +402,6 @@ if (!agentsMd.includes('## Fork policy: session-based authentication')) {
 }
 if (!agentsMd.includes('verify-fork')) {
   failures.push('AGENTS.md must reference pnpm run verify-fork')
-}
-
-const syncDocPath = join(ROOT, 'FORK_UPSTREAM_SYNC.md')
-if (!existsSync(syncDocPath)) {
-  failures.push('Missing required fork sync checklist: FORK_UPSTREAM_SYNC.md')
-} else {
-  const syncDoc = readFileSync(syncDocPath, 'utf8')
-  if (!syncDoc.includes('verify-fork')) {
-    failures.push('FORK_UPSTREAM_SYNC.md must reference pnpm run verify-fork')
-  }
 }
 
 // 7. Static node:fs guard across Hub workspace, orchestration, protocol, API, and tool packages.

@@ -30,7 +30,6 @@
     "lib",
     "locale",
     "icon.svg",
-    "cordis.patch.yml",
     "README.md"
   ],
   "engines": {
@@ -49,13 +48,12 @@
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-workspace"
       ]
-    },
-    "bundle": {
-      "patch": "./cordis.patch.yml"
     }
   },
   "dependencies": {
     "@computesdk/agent37": "0.1.33",
+    "@deepseek-ai/dsh-exec-host": "workspace:*",
+    "@deepseek-ai/dsh-util-text-detection": "workspace:*",
     "computesdk": "4.2.0"
   }
 }

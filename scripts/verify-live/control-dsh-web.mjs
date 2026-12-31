@@ -100,10 +100,11 @@ const CAPABILITY_PROBES = [
     bundleContains: 'dsh-quote-jump',
   },
   {
-    id: 'wb-open-in-default',
+    id: 'core-open-in-default',
     wave: 1,
-    form: 'plugin',
-    bootEntryId: 'dsh-open-in-default',
+    form: 'core-merged',
+    bootEntryId: '@deepseek-ai/dsh-client-ui-open-in-app',
+    bundleContains: 'SessionHeaderOpenInApp',
   },
   {
     id: 'core-session-jump',

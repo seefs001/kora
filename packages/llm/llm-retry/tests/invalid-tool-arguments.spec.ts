@@ -6,8 +6,20 @@ import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { createTestAgent, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
-import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
+import { registerDeepSeekProvider, resolveAdapterOptions, type Options as DeepSeekOptions } from '@deepseek-ai/dsh-llm-deepseek'
+const testDeepSeekPlugin = {
+  name: 'test-llm-deepseek',
+  inject: ['llm'] as const,
+  apply(ctx: Context, config: DeepSeekOptions = {}) {
+    const resolved = resolveAdapterOptions(config)
+    const apiKey = process.env.DEEPSEEK_API_KEY ?? 'test-key'
+    registerDeepSeekProvider(ctx, 'deepseek-official', {
+      providerName: 'DeepSeek API',
+      options: () => resolved,
+      resolveAuth: async () => ({ headers: { 'x-api-key': apiKey }, credentialHeaders: { 'x-api-key': apiKey } }),
+    })
+  },
+}
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -61,8 +73,7 @@ it('retries invalid DeepSeek tool arguments under the default retry codes and co
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx)
-  await ctx.use(DeepSeekAuth)
-  await ctx.use(LlmDeepSeek, {
+  await ctx.use(testDeepSeekPlugin, {
     baseURL: server.url,
     retryPolicy: { mode: 'normal', backoff: { initialDelayMs: 1, maxDelayMs: 1, jitterRatio: 0 } },
   })

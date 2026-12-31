@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { execa } from 'execa'
 import yaml from 'js-yaml'
 import { expect, onTestFinished } from 'vitest'
-import { pnpmCommand } from '../../../../scripts/release/process.ts'
+import { pnpmCommand } from '../../../../scripts/process.ts'
 import { packedWorkspaceClosure, type WorkspacePackage } from '../../../../packages/sandbox/sandbox-local/tests/packed-workspace-closure.ts'
 
 const root = fileURLToPath(new URL('../../../..', import.meta.url))

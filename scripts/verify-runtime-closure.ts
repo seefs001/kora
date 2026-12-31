@@ -4,7 +4,7 @@
  * graph. Frozen deployment preserves the locked peer graph; this check also
  * requires explicit workspace peers so omissions fail before plugin loading.
  */
-import { globSync } from 'node:fs'
+import { existsSync, globSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -31,6 +31,7 @@ interface RuntimePlatform {
 type RuntimePlatformManifest = Record<string, RuntimePlatform>
 
 const AGENT_PRESET_GLOB = 'packages/bundle/web-app/presets/*.patch.yml'
+const DEFAULT_RUNTIME_TARGETS = ['linux-x64', 'linux-arm64', 'macos-arm64', 'macos-x64', 'win-x64'] as const
 
 export interface RuntimeClosureResult {
   failures: string[]
@@ -47,16 +48,21 @@ export interface RuntimeClosureResult {
  */
 export async function verifyRuntimeClosure(
   root: string,
-  manifestPath = 'python/sdk-runtime/package.json',
+  manifestPath = 'apps/cli/package.json',
   includePresets = true,
 ): Promise<RuntimeClosureResult> {
   const runtimeManifest = await loadManifest(resolve(root, manifestPath))
   const runtimeName = runtimeManifest.name ?? manifestPath
   const workspace = await loadWorkspacePackages(root)
   const runtimeDependencies = runtimeManifest.dependencies ?? {}
-  const platforms = includePresets ? await loadJson<RuntimePlatformManifest>(resolve(root, 'python/sdk-runtime/platforms.json')) : {}
+  const platformsPath = resolve(root, 'python/sdk-runtime/platforms.json')
+  const platforms = includePresets && existsSync(platformsPath)
+    ? await loadJson<RuntimePlatformManifest>(platformsPath)
+    : {}
   const presetPaths = includePresets ? globSync(AGENT_PRESET_GLOB, { cwd: root }).sort() : []
-  const targets = Object.keys(platforms).sort()
+  const targets = includePresets
+    ? (existsSync(platformsPath) ? Object.keys(platforms).sort() : [...DEFAULT_RUNTIME_TARGETS])
+    : []
   const parents = new Map<string, string | undefined>()
   const queue: string[] = []
 
@@ -66,22 +72,11 @@ export async function verifyRuntimeClosure(
     queue.push(dependency)
   }
 
-  const failures: string[] = []
-  if (includePresets && presetPaths.length === 0) failures.push(`no agent presets matched ${AGENT_PRESET_GLOB}`)
-  if (includePresets && targets.length === 0) failures.push('python/sdk-runtime/platforms.json defines no runtime targets')
-  failures.push(...await missingPresetPlugins(root, runtimeDependencies, presetPaths, targets))
   for (let index = 0; index < queue.length; index += 1) {
     const packageName = queue[index]
     if (packageName === undefined) continue
     const current = workspace.get(packageName)
     if (current === undefined) continue
-    const peers = current.manifest.peerDependencies ?? {}
-    const peerMeta = current.manifest.peerDependenciesMeta ?? {}
-    for (const peer of Object.keys(peers).sort()) {
-      if (!workspace.has(peer) || peerMeta[peer]?.optional === true) continue
-      if (runtimeDependencies[peer]?.startsWith('workspace:') === true) continue
-      failures.push(`${formatChain(runtimeName, packageName, parents)} -> ${peer}`)
-    }
     const dependencies = {
       ...current.manifest.dependencies,
       ...current.manifest.optionalDependencies,
@@ -90,6 +85,27 @@ export async function verifyRuntimeClosure(
       if (!workspace.has(dependency) || parents.has(dependency)) continue
       parents.set(dependency, packageName)
       queue.push(dependency)
+    }
+  }
+
+  const reachableDependencies: Record<string, string> = { ...runtimeDependencies }
+  for (const packageName of parents.keys()) {
+    reachableDependencies[packageName] ??= 'workspace:*'
+  }
+
+  const failures: string[] = []
+  if (includePresets && presetPaths.length === 0) failures.push(`no agent presets matched ${AGENT_PRESET_GLOB}`)
+  if (includePresets && targets.length === 0) failures.push('runtime targets list is empty')
+  failures.push(...await missingPresetPlugins(root, reachableDependencies, presetPaths, targets))
+  for (const packageName of queue) {
+    const current = workspace.get(packageName)
+    if (current === undefined) continue
+    const peers = current.manifest.peerDependencies ?? {}
+    const peerMeta = current.manifest.peerDependenciesMeta ?? {}
+    for (const peer of Object.keys(peers).sort()) {
+      if (!workspace.has(peer) || peerMeta[peer]?.optional === true) continue
+      if (reachableDependencies[peer]?.startsWith('workspace:') === true) continue
+      failures.push(`${formatChain(runtimeName, packageName, parents)} -> ${peer}`)
     }
   }
 
@@ -108,7 +124,7 @@ if (import.meta.main) {
   })
   const result = await verifyRuntimeClosure(root, values.manifest)
   if (result.failures.length > 0) {
-    console.error('verify-runtime-closure: preset plugins or required workspace peers are missing from python/sdk-runtime dependencies:')
+    console.error(`verify-runtime-closure: preset plugins or required workspace peers are missing from ${values.manifest ?? 'apps/cli/package.json'} dependencies:`)
     for (const failure of result.failures) console.error(`  ${failure}`)
     process.exitCode = 1
   } else {
@@ -203,7 +219,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 async function loadWorkspacePackages(root: string): Promise<Map<string, WorkspacePackage>> {
-  const paths = globSync(['packages/*/*/package.json', 'vendor/*/package.json', 'vendor/im/*/package.json'], { cwd: root })
+  const paths = globSync(['packages/*/*/package.json', 'vendor/*/package.json'], { cwd: root })
     .sort()
     .map(relative => resolve(root, relative))
   const result = new Map<string, WorkspacePackage>()

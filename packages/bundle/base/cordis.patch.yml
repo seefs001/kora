@@ -93,8 +93,8 @@
     - id: agent-default-model
       name: '@deepseek-ai/dsh-agent-default-model'
       config:
-        provider: deepseek-official
-        model: deepseek-flash
+        provider: openai
+        model: gpt-5.4
 
     - id: jobs
       name: '@deepseek-ai/dsh-jobs-local'
@@ -119,15 +119,6 @@
     # managed document, which is never materialized into the process environment.
     - id: authorization
       name: '@deepseek-ai/dsh-authorization'
-
-    - id: deepseek-account
-      name: '@deepseek-ai/dsh-deepseek-account'
-      config:
-        desktopPlatform: !!js "ctx.get('profileContext')?.name === 'desktop' && ['darwin', 'win32', 'linux'].includes(process.platform) ? process.platform : null"
-
-    # DeepSeek model routes and web providers ask this service for the API key or the account sign-in of each request.
-    - id: deepseek-auth
-      name: '@deepseek-ai/dsh-deepseek-auth'
 
     - id: credentials
       name: '@deepseek-ai/dsh-credentials-local'
@@ -222,11 +213,6 @@
     - id: subprocess
       name: '@deepseek-ai/dsh-subprocess-local'
 
-    # CLI app plugins register their vendor CLI and account with this Service,
-    # which adds nothing to a composition until one registers.
-    - id: cli-account
-      name: '@deepseek-ai/dsh-cli-account'
-
     # Every shipped CLI mode starts with the same file-effect boundary.
     # The environment remains an explicit deployment override; otherwise fresh
     # sessions pin workspace-write + ask through the permission service below.
@@ -312,11 +298,6 @@
 
     - id: tool-skill
       name: '@deepseek-ai/dsh-tool-skill'
-
-    # CLI app plugins register their entry skill and its pinned upstream files
-    # with this Service, which downloads nothing until one registers.
-    - id: upstream-skills
-      name: '@deepseek-ai/dsh-upstream-skills'
 
     - id: commands
       name: '@deepseek-ai/dsh-commands'
@@ -483,14 +464,6 @@
       config:
         fetchProvider: http
 
-    - id: web-search-deepseek
-      name: '@deepseek-ai/dsh-web-search-deepseek'
-      config:
-        apiKeyEnv: DEEPSEEK_API_KEY
-
-    - id: web-deepseek-api
-      name: '@deepseek-ai/dsh-web-deepseek-api'
-
     - id: web-fetch-http
       name: '@deepseek-ai/dsh-web-fetch-http'
 
@@ -532,13 +505,3 @@
     # overlay can pin another workspace.
     - id: fs-sandbox
       name: '@deepseek-ai/dsh-fs-sandbox'
-
-    # The native DeepSeek adapter. No key or endpoint is inlined: both resolve per
-    # request from the `llm-deepseek:` settings section over this entry, with the
-    # key coming from the credential store below. Thinking defaults are a deployment
-    # choice.
-    - id: llm-deepseek
-      name: '@deepseek-ai/dsh-llm-deepseek-api-key'
-
-    - id: llm-deepseek-account
-      name: '@deepseek-ai/dsh-llm-deepseek-account'

@@ -31,7 +31,6 @@
     "lib",
     "locale",
     "icon.svg",
-    "cordis.patch.yml",
     "README.md"
   ],
   "engines": {
@@ -42,9 +41,6 @@
     "access": "public"
   },
   "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
     "client": {
       "platform": "web",
       "inject": [
@@ -55,5 +51,11 @@
         "@deepseek-ai/dsh-client-ui-workspace"
       ]
     }
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-mcp-client": "workspace:*",
+    "@deepseek-ai/dsh-util-text-secrets": "workspace:*",
+    "@deepseek-ai/schemastery": "workspace:~",
+    "ws": "^8.21.3"
   }
 }

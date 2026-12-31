@@ -29,8 +29,7 @@
   },
   "scripts": {
     "build:runner": "node build/runner.mjs",
-    "build:runner:all": "node build/runner.mjs --all",
-    "prepack": "node build/runner.mjs --check"
+    "build:runner:all": "node build/runner.mjs --all"
   },
   "files": [
     "lib",
@@ -40,7 +39,6 @@
     "locale",
     "skills",
     "icon.svg",
-    "cordis.patch.yml",
     "README.md"
   ],
   "publishConfig": {
@@ -56,9 +54,6 @@
     "dsh": ">=0.4.0-alpha.2"
   },
   "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
     "client": {
       "platform": "web",
       "inject": [

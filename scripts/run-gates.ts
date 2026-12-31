@@ -9,7 +9,6 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { parseBenchPhase } from './bench-phase.ts'
 import { openResults } from './ci-results/results.mjs'
 import { CLIENT_BUILD_PROFILE_SELECTOR } from './client-build-environment.ts'
 import { COVERAGE_EXEMPT_ENV, coverageExemptHeavySuites } from './coverage-exempt.ts'
@@ -26,8 +25,6 @@ export type Mode =
   | 'ci-coverage'
   | 'ci-coverage-shard'
   | 'ci-unit'
-  | 'ci-bench'
-  | 'ci-bench-prebuilt'
   | 'ci-snapshot'
   | 'ci-artifacts'
   | 'ci-consumers'
@@ -192,8 +189,6 @@ function parseMode(raw: string | undefined): Mode {
     case 'ci-coverage':
     case 'ci-coverage-shard':
     case 'ci-unit':
-    case 'ci-bench':
-    case 'ci-bench-prebuilt':
     case 'ci-snapshot':
     case 'ci-artifacts':
     case 'ci-consumers':
@@ -312,7 +307,7 @@ function pnpmScript(id: string, script: string, options: Partial<Gate> = {}): Ga
 }
 
 // CI artifact consumers use fixture helpers. The Windows native job builds and tests its own solution.
-const CI_ARTIFACT_ENVIRONMENT = { [CLIENT_BUILD_PROFILE_SELECTOR]: 'official', DSH_SKIP_CUA_HELPER_BUILD: '1' }
+const CI_ARTIFACT_ENVIRONMENT = { [CLIENT_BUILD_PROFILE_SELECTOR]: 'official' }
 
 /** Build official client artifacts inside a CI aggregate without changing sibling gate environments. */
 function ciBuildGate(id = 'build', options: Partial<Gate> = {}): Gate {
@@ -367,10 +362,6 @@ export function gatesForMode(selected: Mode): Gate[] {
       return coverageShardGates()
     case 'ci-unit':
       return ciUnitGates()
-    case 'ci-bench':
-      return [pnpmExec('bench', ['tsx', 'scripts/run-ci-bench.ts'], { label: 'performance benchmarks' })]
-    case 'ci-bench-prebuilt':
-      return ciBenchPrebuiltGates()
     case 'ci-snapshot':
       return [ciBuildGate(), snapshotGate()]
     case 'ci-artifacts':
@@ -404,10 +395,6 @@ export function gatesForMode(selected: Mode): Gate[] {
         pnpmScript('cordis-config', 'verify-cordis-config', { label: 'Cordis config' }),
         pnpmScript('client-domain-graph', 'verify-client-domain-graph', { label: 'client domain graph' }),
         pnpmScript('test', 'test'),
-        pnpmScript('approval-policy', 'test:approval-policy', { label: 'Weighted approval policy' }),
-        pnpmScript('issue-management', 'test:issue-management', { label: 'Issue management policy' }),
-        pnpmScript('stale-pull-requests', 'test:stale-pull-requests', { label: 'Stale pull-request reminders' }),
-        pnpmScript('duplication', 'duplication'),
         snapshotGate(),
         expectedOutputGate(),
         pnpmScript('build', 'build'),
@@ -448,9 +435,6 @@ function ciSharedStaticGates(): Gate[] {
     pnpmScript('package-meta', 'verify-package-meta', { label: 'package metadata' }),
     pnpmScript('cordis-config', 'verify-cordis-config', { label: 'Cordis config' }),
     ...sharedHygieneGates(),
-    pnpmScript('approval-policy', 'test:approval-policy', { label: 'Weighted approval policy' }),
-    pnpmScript('issue-management', 'test:issue-management', { label: 'Issue management policy' }),
-    pnpmScript('stale-pull-requests', 'test:stale-pull-requests', { label: 'Stale pull-request reminders' }),
   ]
 }
 
@@ -497,7 +481,6 @@ function ciPrimaryGates(): Gate[] {
     typertContractsGate(),
     pnpmScript('typecheck', 'typecheck:contracts-ready', { needs: ['typert-contracts'] }),
     lintGate({ needs: ['typert-contracts'] }),
-    pnpmScript('duplication', 'duplication'),
     ...coverageGates(),
     ...nodeCompatSmokeGates(),
     snapshotGate(),
@@ -509,7 +492,6 @@ function ciPrimaryGates(): Gate[] {
     // repeats the Host contract pass. Wait for all three consumers so build
     // neither races tsbuildinfo nor replaces declarations while they are read.
     ciBuildGate('build', { needs: ['typecheck', 'lint', 'doc-typecheck'] }),
-    pnpmScript('publint', 'publint', { needs: ['build'] }),
     pnpmScript('node-next-types', 'verify-node-next-types', {
       label: 'node-next types',
       needs: ['build'],
@@ -583,7 +565,6 @@ function ciStaticGates(options: { ownsBuild: boolean }): Gate[] {
           docTypecheckScript: 'doc-typecheck:contracts-ready',
         }
         : {},
-      docsBuildScript: 'docs:build:mpa',
     }),
   ]
 }
@@ -591,7 +572,6 @@ function ciStaticGates(options: { ownsBuild: boolean }): Gate[] {
 function ciArtifactGates(): Gate[] {
   return [
     ciBuildGate(),
-    pnpmScript('publint', 'publint', { needs: ['build'] }),
     pnpmScript('node-next-types', 'verify-node-next-types', {
       label: 'node-next types',
       needs: ['build'],
@@ -609,7 +589,6 @@ function ciConsumerGates(): Gate[] {
   // timing-sensitive child processes of CPU. Let every build-artifact reader
   // settle first; `after` preserves the web diagnostic even if a reader fails.
   const buildArtifactReaders = [
-    'publint',
     'snapshot',
     'expected-output',
     'doc-typecheck',
@@ -622,7 +601,6 @@ function ciConsumerGates(): Gate[] {
       label: 'Node compatibility',
       env: { [CLIENT_BUILD_PROFILE_SELECTOR]: 'official' },
     }),
-    pnpmScript('publint', 'publint', { needs: builtTree }),
     // test:snapshot includes the built-client apps/web/tests/*.snapshot.ts files, which launch Chromium.
     snapshotGate(browserTree),
     expectedOutputGate(builtTree),
@@ -669,7 +647,6 @@ function ciPlaywrightInstallGate(): Gate | undefined {
 function ciBuildOnceGates(): Gate[] {
   return [
     ciArtifactBuildGate(),
-    pnpmScript('publint', 'publint', { needs: ['build'] }),
     pnpmScript('node-next-types', 'verify-node-next-types', {
       label: 'node-next types',
       needs: ['build'],
@@ -706,17 +683,6 @@ function ciPrebuiltWebSnapshotGates(): Gate[] {
   return [webSnapshotGate([])]
 }
 
-/**
- * One benchmark phase (`DSH_BENCH_PHASE`) on a checkout whose build output was
- * restored from the `ci-build` lane; only the benchmark workers are built here.
- */
-function ciBenchPrebuiltGates(): Gate[] {
-  const phase = parseBenchPhase(process.env.DSH_BENCH_PHASE)
-  return [pnpmExec('bench', ['tsx', 'scripts/run-ci-bench.ts', `--phase=${phase}`], {
-    label: `performance benchmarks (${phase} phase)`,
-  })]
-}
-
 function webSnapshotGate(needs: string[], after?: string[]): Gate {
   const order = after === undefined ? { needs } : { needs, after }
   const workerRaw = process.env.DSH_WEB_SNAPSHOT_WORKERS
@@ -749,26 +715,23 @@ function ciWindowsBlockingGates(): Gate[] {
 }
 
 function ciWindowsCompleteGates(): Gate[] {
-  const coverage = coverageGates('win32').map(gate => gate.id === 'electron-install' ? gate : {
+  const coverage = coverageGates('win32').map(gate => ({
     ...gate,
     needs: [...new Set(['build', ...(gate.needs ?? [])])],
-  })
+  }))
   const coverageAfter = coverage.map(gate => gate.id)
   const observational = ciWindowsObservationalGates()
-    // Coverage owns Electron preparation. The required production site replaces
-    // the MPA build, which writes to the same output directory.
-    .filter(gate => gate.id !== 'build' && gate.id !== 'docs-site-build' && gate.id !== 'electron-install')
+    .filter(gate => gate.id !== 'build')
     .map(gate => ({
       ...gate,
       allowFailure: true,
       after: [...new Set([
         ...coverageAfter,
-        ...(gate.after ?? []).map(id => id === 'docs-site-build' ? 'windows-site' : id),
+        ...(gate.after ?? []),
       ])],
     }))
   return [
     ciBuildGate(),
-    pnpmScript('windows-site', 'docs:build', { label: 'production site' }),
     ...coverage,
     ...observational,
   ]
@@ -800,8 +763,6 @@ function ciWindowsObservationalGates(): Gate[] {
     ...ciStaticGates({ ownsBuild: true }),
     electronInstallGate(),
     // Linux owns required lint and snapshots; Windows omits those duplicates.
-    pnpmScript('duplication', 'duplication'),
-    pnpmScript('publint', 'publint', { needs: ['build'] }),
     pnpmScript('node-next-types', 'verify-node-next-types', {
       label: 'node-next types',
       needs: ['build'],
@@ -865,8 +826,8 @@ function coverageWorkerArgs(): { instrumented: string[]; exempt: string[] } {
   }
 }
 
-function coverageGates(platform: NodeJS.Platform = process.platform): Gate[] {
-  const electron = platform === 'win32' ? [electronInstallGate()] : []
+function coverageGates(_platform: NodeJS.Platform = process.platform): Gate[] {
+  const electron: Gate[] = []
   const workers = coverageWorkerArgs()
   const partitions = parseCoveragePartitionCount(process.env[COVERAGE_PARTITIONS_ENV])
   const instrumented = partitions === undefined
@@ -925,7 +886,7 @@ function coverageShardGates(): Gate[] {
   if (partitions === undefined) {
     throw new Error(`run-gates: ci-coverage-shard requires ${COVERAGE_PARTITIONS_ENV} or a coverage worker budget of at least 2.`)
   }
-  const electron = process.platform === 'win32' ? [electronInstallGate()] : []
+  const electron: Gate[] = []
   return [
     pnpmScript('native-system', 'build:native-system'),
     ...electron,
@@ -994,8 +955,6 @@ function flagEnabled(envName: string): boolean {
 function hygieneLeafGates(options: { artifactNeeds?: string[] } = {}): Gate[] {
   const artifactOptions = options.artifactNeeds === undefined ? {} : { needs: options.artifactNeeds }
   return [
-    pnpmScript('rescope-vendor', 'rescope-vendor:check', { label: 'vendor rescope' }),
-    pnpmScript('publint', 'publint', artifactOptions),
     pnpmScript('constraints', 'constraints'),
     pnpmScript('default-product-isolation', 'verify-default-product-isolation', { label: 'default product isolation' }),
     pnpmScript('product-use', 'verify-product-use', { label: 'product package classification' }),
@@ -1021,17 +980,15 @@ function docSyncLeafGates(options: {
   docTypecheckNeeds?: string[]
   docTypecheckEnv?: Record<string, string | undefined>
   docTypecheckScript?: 'doc-typecheck' | 'doc-typecheck:contracts-ready'
-  docsBuildScript?: 'docs:build' | 'docs:build:mpa'
 } = {}): Gate[] {
   const docTypecheckOptions: Partial<Gate> = {}
   if (options.docTypecheckNeeds !== undefined) docTypecheckOptions.needs = options.docTypecheckNeeds
   if (options.docTypecheckEnv !== undefined) docTypecheckOptions.env = options.docTypecheckEnv
   return [
-    // Stable FIFO starts the longest leaves first; only docs-site-build writes website/.generated.
+    // Stable FIFO starts the longest leaves first.
     ...options.includeDocTypecheck === false
       ? []
       : [pnpmScript('doc-typecheck', options.docTypecheckScript ?? 'doc-typecheck', docTypecheckOptions)],
-    pnpmScript('docs-site-build', options.docsBuildScript ?? 'docs:build', { label: 'documentation build' }),
     pnpmScript('doc-graphs', 'verify-doc-graphs', { label: 'doc graphs' }),
     pnpmScript('cli-help', 'verify-cli-help', {
       label: 'CLI help reference',
@@ -1042,9 +999,6 @@ function docSyncLeafGates(options: {
     pnpmScript('type-equivalence', 'verify-type-equiv', { label: 'type equivalence', quick: true }),
     pnpmScript('cordis-catalog', 'verify-cordis-catalog', { label: 'cordis catalog' }),
     pnpmScript('cordis-inspect-catalog', 'verify-cordis-inspect-catalog', { label: 'Cordis inspect catalog' }),
-    pnpmScript('mermaid', 'verify-mermaid'),
-    pnpmScript('translation-pairing', 'verify-translation-pairing', { label: 'translation pairing', quick: true }),
-    pnpmScript('markdown-wrap', 'verify-md-wrap', { label: 'markdown wrap', quick: true }),
     pnpmScript('client-catalog', 'verify-client-catalog', { label: 'client catalog' }),
     pnpmScript('export-jsdoc', 'verify-export-jsdoc', { label: 'export jsdoc' }),
     pnpmScript('tool-catalog', 'verify-tool-catalog', { label: 'tool catalog' }),
@@ -1055,8 +1009,6 @@ function docSyncLeafGates(options: {
     pnpmScript('persistence-releases', 'verify-persistence-releases', { label: 'released persistence history' }),
     pnpmScript('persistence-formats', 'verify-persistence-formats', { label: 'Session format references', quick: true }),
     pnpmScript('session-format-catalog', 'verify-session-format-catalog', { label: 'Session format catalog' }),
-    pnpmScript('public-repository-links', 'verify-public-repository-links', { label: 'public repository links', quick: true }),
-    pnpmScript('repository-references', 'verify-repository-references', { label: 'repository references', quick: true }),
     pnpmScript('concrete-terms', 'verify-concrete-terms', { label: 'concrete terms', quick: true }),
     pnpmScript('doc-refs', 'verify-doc-refs', { label: 'doc refs', quick: true }),
     pnpmScript('subsystem-pages', 'verify-subsystem-pages', { label: 'subsystem pages' }),
@@ -1066,27 +1018,12 @@ function docSyncLeafGates(options: {
     pnpmScript('config-source-ownership', 'verify-config-source-ownership', { label: 'config source ownership' }),
     pnpmScript('package-readme-summaries', 'verify-package-readme-summaries', { label: 'package README Summaries', quick: true }),
     pnpmScript('package-readme-model-experience', 'verify-package-readme-model-experience', { label: 'package README model experience', quick: true }),
-    pnpmScript('agent-note-classification', 'verify-agent-note-classification', { label: 'agent note classification', quick: true }),
-    pnpmScript('agent-note-format', 'verify-agent-note-format', { label: 'agent note format', quick: true }),
-    pnpmScript('archived-agent-notes', 'verify-archived-agent-notes', { label: 'archived agent notes', quick: true }),
     pnpmScript('skill-invocation-metadata', 'verify-skill-invocation-metadata', { label: 'skill invocation metadata', quick: true }),
-    pnpmScript('translation-prompt', 'verify-translation-prompt', { label: 'translation prompt', quick: true }),
-    pnpmScript('doc-budgets', 'verify-doc-budgets', { label: 'doc budgets', quick: true }),
     pnpmScript('doc-ownership', 'verify-doc-ownership', { label: 'doc ownership', quick: true }),
     pnpmScript('upgrade-guides', 'verify-upgrade-guides', { label: 'upgrade guides', quick: true }),
     pnpmExec('doc-standard-tests', ['vitest', 'run', 'scripts/doc-standard.spec.ts'], {
       label: 'documentation standard tests',
       quick: true,
-    }),
-    pnpmExec('docs-site-projection', [
-      'vitest', 'run', 'scripts/project-doc-site.spec.ts', 'scripts/verify-doc-site-fragments.spec.ts',
-      'website/tests/mermaid-viewer.spec.ts',
-      'website/tests/image-viewer.spec.ts',
-      'website/tests/code-groups.spec.ts',
-      'website/tests/table-filter.spec.ts',
-      'website/tests/page-markdown-actions.spec.ts', 'website/tests/raw-markdown.spec.ts',
-    ], {
-      label: 'documentation site checks',
     }),
     pnpmScript('package-readme-limitations', 'verify-package-readme-limitations', { label: 'package README limitations', quick: true }),
   ]

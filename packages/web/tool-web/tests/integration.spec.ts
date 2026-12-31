@@ -15,9 +15,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { AddressInfo } from 'node:net'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { agentEvents, type Agent, type ModelSelection } from '@deepseek-ai/dsh-agent'
-import { DSH_LAUNCH_ENVIRONMENT_KEY, createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -26,7 +24,6 @@ import ToolRuntime, { type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import WebRuntime from '@deepseek-ai/dsh-web'
 import * as WebFetchLocal from '@deepseek-ai/dsh-web-fetch-http'
-import * as WebDeepSeekApi from '@deepseek-ai/dsh-web-deepseek-api'
 import * as ToolWeb from '@deepseek-ai/dsh-tool-web'
 import * as TimeoutPolicy from '@deepseek-ai/dsh-tool-call-timeout-policy'
 
@@ -63,13 +60,30 @@ beforeEach(async () => {
   await ctx.use(NativeToolRegistry)
   await ctx.use(AgentRegistry)
   await ctx.use(WebRuntime, {
-    searchProvider: WebDeepSeekApi.DEEPSEEK_SEARCH_API_PROVIDER_ID,
+    searchProvider: 'test-search',
     fetchProvider: WebFetchLocal.LOCAL_FETCH_PROVIDER_ID,
   })
   await ctx.use(WebFetchLocal, {})
-  ctx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, createLaunchEnvironmentSnapshot([{ source: 'process', values: { DEEPSEEK_API_KEY: 'search-key' } }]))
-  await ctx.use(DeepSeekAuth)
-  await ctx.use(WebDeepSeekApi, { searchBaseURL: SEARCH_API_BASE, sendOriginalQuestion: false })
+  ctx.web.registerSearchProvider({
+    id: 'test-search',
+    available: () => true,
+    async search(request, signal) {
+      const response = await fetch(`${SEARCH_API_BASE}/search`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer search-key', 'content-type': 'application/json' },
+        body: JSON.stringify({ query: request.query }),
+        ...signal === undefined ? {} : { signal },
+      })
+      const data = await response.json() as { results: { url: string; title: string; snippet: string; date: string | null }[] }
+      return {
+        sources: data.results.map(item => ({
+          url: item.url, title: item.title, snippet: item.snippet,
+          ...item.date === null ? {} : { publishedAt: item.date },
+        })),
+        truncated: false,
+      }
+    },
+  })
   // The shipped deployment shape: the tool-call budget is declared by tool-web
   // config (default 30s, attached as ToolDefinition.timeoutMs) and enforced by
   // the zero-config timeout-policy plugin, set above the provider backstop so the

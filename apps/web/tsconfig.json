@@ -24,7 +24,6 @@
   ],
   "references": [
     { "path": "../../packages/experimental/auto-review/tsconfig.client.json" },
-    { "path": "../../packages/experimental/webworker-runtime/tsconfig.client.json" },
     {
       "path": "../../packages/client/store"
     },

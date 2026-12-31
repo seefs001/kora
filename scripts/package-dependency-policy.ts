@@ -46,15 +46,7 @@ const CONFIGURATION_ONLY_DEV_DEPENDENCIES = {
  * Python runtime deploy resolve them from node_modules, so they stay in devDependencies; an entry
  * presumes the package's tsdown configuration keeps inlining it.
  */
-const BUNDLED_HOST_IMPORTS = {
-  '@deepseek-ai/dsh-experimental-liveshare': [
-    'mdast-util-from-markdown',
-    'mdast-util-gfm',
-    'mdast-util-math',
-    'micromark-extension-gfm',
-    'micromark-extension-math',
-  ],
-} as const satisfies Readonly<Record<string, readonly string[]>>
+const BUNDLED_HOST_IMPORTS = {} as const satisfies Readonly<Record<string, readonly string[]>>
 
 /** Workspace packages whose complete runtime surface is safe across duplicate installations. */
 const DUPLICATE_SAFE_PACKAGES: readonly string[] = [
@@ -88,12 +80,6 @@ const SAFE_HOST_DEPENDENCY_EXPORTS = {
   // Only read the caller's Context or make structural calls on the caller's launch snapshot; the fallback creates a
   // plain object on the spot, and neither function checks class identity or keeps module state.
   '@deepseek-ai/dsh-launch-environment': ['launchEnvironmentOf', 'launchedThroughSsh'],
-  // The Liveshare wire codec and identity helpers are stateless functions over caller-owned values.
-  '@deepseek-ai/dsh-experimental-liveshare-protocol': [
-    'LIVESHARE_CAPABILITIES', 'LIVESHARE_PROTOCOL_VERSION', 'parseRelayFrame', 'parseShareAccessState',
-    'parseTunnelWorkerCommand', 'parseTunnelWorkerEvent', 'rawText', 'sendFrame', 'unsupportedFrameRefusal',
-    'viewerRequestFields', 'identityFromKey', 'identityKeyOf',
-  ],
   // The shipped profile templates are plain data; a consumer reads their bundle names only.
   '@deepseek-ai/dsh-official-bundles': ['PROFILE_TEMPLATES'],
   // Brand constructors, message factories, a stream assembler and a failure code: all stateless over caller-owned values.
@@ -142,8 +128,6 @@ const PEER_REQUIRED_HOST_EXPORTS = {
   '@deepseek-ai/dsh-credentials': ['credentialKey'],
   // The two login issuers share the directory's display fields and requested browser hints.
   '@deepseek-ai/dsh-device-hub/identity': ['newDeviceId', 'readBrowserDeviceDetails', 'BROWSER_DEVICE_HINTS'],
-  // The controller shares the installed translator's error identity and provider migration rules.
-  '@deepseek-ai/dsh-experimental-translator': ['default', 'TranslationError'],
   // Stateless; a safe classification would turn the forge panel's forge peer into a dependency.
   '@deepseek-ai/dsh-experimental-forge': ['changeRequestKey'],
   // `instanceof` checks need the worktree service's own class instance.
@@ -153,12 +137,6 @@ const PEER_REQUIRED_HOST_EXPORTS = {
   '@deepseek-ai/dsh-host-webserver': ['isLoopbackHost', 'normalizeBindAddress'],
   // A fixed preset name; the injected permission-presets service remains a peer.
   '@deepseek-ai/dsh-permission-presets': ['AUTO_PRESET'],
-  // A server saved from the Connectors form must match the installed MCP manager's server row schema.
-  '@deepseek-ai/dsh-mcp-manager/server': ['Config'],
-  // The IM bot page maps connector failures with `instanceof ImConnectorError`; Status is a stateless constant of the
-  // IM core peer the connector already requires.
-  '@deepseek-ai/dsh-im-connector': ['ImConnectorError'],
-  '@deepseek-ai/cordis-plugin-im-core': ['Status'],
   // The forge panel matches ctx.fs failures with `instanceof FsError`.
   '@deepseek-ai/dsh-fs': ['FsError'],
   '@deepseek-ai/dsh-scope': ['carrierKeyOf', 'createScope', 'scopeChainOf', 'scopeOf', 'scopeParentOf', 'scopeTarget'],
@@ -174,8 +152,6 @@ const PEER_REQUIRED_HOST_EXPORTS = {
   // The DeepSeek chat importer validates its seed with the installed Session log validation before storing it.
   '@deepseek-ai/dsh-session-store': ['appendPluginRecord', 'pluginRecordOf', 'validateSessionLog'],
   '@deepseek-ai/dsh-session-persistence': ['SessionPersistenceNotFoundError'],
-  // The side conversation's fork matches a missing source with `instanceof` against the installed query's error class.
-  '@deepseek-ai/dsh-session-query': ['SessionQueryError'],
   // Imported titles follow the installed title service's normalization.
   '@deepseek-ai/dsh-session-title': ['normalizeSessionTitle'],
   // Error classes have instance identity; CUA and Liveshare throw the registry's own copy so `instanceof` against it matches.

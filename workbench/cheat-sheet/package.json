@@ -31,7 +31,6 @@
     "lib",
     "locale",
     "icon.svg",
-    "cordis.patch.yml",
     "README.md"
   ],
   "engines": {
@@ -42,9 +41,6 @@
     "access": "public"
   },
   "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
     "client": {
       "platform": "web",
       "inject": [

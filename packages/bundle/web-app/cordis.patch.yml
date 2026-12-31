@@ -72,11 +72,6 @@
     - id: ui-open-in-app
       name: '@deepseek-ai/dsh-client-ui-open-in-app'
 
-    # Renderer shared-texture bridge: the Client half provides ctx.sharedTexture where
-    # Desktop's product preload exposes textures; other documents get no service.
-    - id: shared-texture
-      name: '@deepseek-ai/dsh-shared-texture'
-
     - id: workspace
       name: '@deepseek-ai/dsh-workspace'
 
@@ -138,9 +133,6 @@
 
     # Configuration-surface reads and writes over Typert Remote. Each method
     # reports an actionable error when its settings-domain provider is absent.
-    - id: ui-settings-account
-      name: '@deepseek-ai/dsh-client-ui-settings-account'
-
     - id: settings-controller
       name: '@deepseek-ai/dsh-api-settings-controller'
 
@@ -151,11 +143,6 @@
     - id: mcp-manager
       name: '@deepseek-ai/dsh-mcp-manager'
       inject: [credentials]
-
-    # MCP connector accounts on the Plugins page; connectors register their
-    # OAuth server with `ctx.mcpAccounts`.
-    - id: mcp-account
-      name: '@deepseek-ai/dsh-mcp-account'
 
     # Workspace commands and reconnect-safe projection over Typert Remote.
     # Desktop names the directory its Windows installer replaces on every
@@ -326,28 +313,6 @@
       name: '@deepseek-ai/dsh-client-ui-sidebar-right'
 
 
-    - id: office-kit
-      name: '@deepseek-ai/dsh-office-kit'
-      config:
-        outputDirectory: !!js dshHomePath('office-kit', 'outputs')
-
-    # Every profile uses the packaged Office skills. Desktop supplies their Python
-    # environment through the primary runtime named by DSH_PRIMARY_RUNTIME and
-    # selects `workspace-dependencies`. A Desktop profile launched without a
-    # nonempty value disables workspace-dependencies and, like the other
-    # profiles, selects `user` to direct the model to the user's Python.
-    - id: workspace-dependencies
-      name: '@deepseek-ai/dsh-tool-workspace-dependencies'
-      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop' || !process.env.DSH_PRIMARY_RUNTIME"
-      config:
-        source: !!js process.env.DSH_PRIMARY_RUNTIME
-        root: !!js dshHomePath('dsh-runtimes', 'dsh-primary-runtime')
-
-    - id: skill-office
-      name: '@deepseek-ai/dsh-skill-office'
-      config:
-        pythonEnvironment: !!js "ctx.get('profileContext')?.name === 'desktop' && process.env.DSH_PRIMARY_RUNTIME ? 'workspace-dependencies' : 'user'"
-
     # Reusable read-only CodeMirror code viewer Factory (`code.viewer`), consumed
     # by document previews and other surfaces.
     - id: ui-code-viewer
@@ -403,9 +368,6 @@
 
     # Connector account sections on the Plugins page; CLI app plugins and MCP
     # connectors register their accounts with `ctx.connectorAccounts`.
-    - id: ui-connector-account
-      name: '@deepseek-ai/dsh-client-ui-connector-account'
-
     - id: ui-conversation
       name: '@deepseek-ai/dsh-client-ui-conversation'
 
@@ -419,9 +381,6 @@
       name: '@deepseek-ai/dsh-client-ui-chat'
 
     # Official occupants for the sidebar brand slots and the home whale frame layer.
-    - id: ui-brand-official
-      name: '@deepseek-ai/dsh-client-ui-brand-official'
-
     - id: ui-attachment
       name: '@deepseek-ai/dsh-client-ui-attachment'
 
@@ -456,15 +415,6 @@
       name: '@deepseek-ai/dsh-action-cards'
     - id: client-ui-action-cards
       name: '@deepseek-ai/dsh-client-ui-action-cards'
-    - id: creation-recommendations
-      name: '@deepseek-ai/dsh-creation-recommendations'
-    - id: client-ui-creation-recommendations
-      name: '@deepseek-ai/dsh-client-ui-creation-recommendations'
-    - id: plugin-recommendations
-      name: '@deepseek-ai/dsh-plugin-recommendations'
-    - id: client-ui-plugin-recommendations
-      name: '@deepseek-ai/dsh-client-ui-plugin-recommendations'
-
 
     - id: ui-workspace
       name: '@deepseek-ai/dsh-client-ui-workspace'
@@ -546,15 +496,6 @@
     # plugin draft.
     - id: entry-customization
       name: '@deepseek-ai/dsh-client-ui-entry-customization'
-
-    # DeepSeek chat import: the owner-only upload route and the General
-    # settings row that opens the import dialog. An archive is staged in the
-    # cache directory while it is imported; a patch that replaces this config
-    # restates the directory, or archives go to the system temporary directory.
-    - id: deepseek-chat-import
-      name: '@deepseek-ai/dsh-deepseek-chat-import'
-      config:
-        stagingDirectory: !!js dshHomePath('cache', 'deepseek-chat-import')
 
     # The official settings pages: one companion package per host-plane
     # namespace, each registering its page into the Plugins page while the

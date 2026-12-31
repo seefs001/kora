@@ -21,9 +21,10 @@ const OUTPUT = 'packages/util/official-bundles/src/catalog.generated.ts'
  * @returns Offline entries in admission order, with metadata from the owning packages.
  */
 export function generateOfficialBundleCatalog(root: string, names: readonly string[] = ON_DEMAND_BUNDLES): OfficialBundleCatalogEntry[] {
-  if (names.length === 0 || new Set(names).size !== names.length) throw new Error('An Official catalog must contain distinct package names')
+  if (new Set(names).size !== names.length) throw new Error('An Official catalog must contain distinct package names')
+  if (names.length === 0) return []
   const manifests = new Map<string, { path: string; private: boolean; bundle: boolean; platforms?: DshBundleManifest['platforms']; runtime: string[] }>()
-  for (const path of globSync(['packages/*/*/package.json', 'apps/*/package.json', 'vendor/*/package.json', 'vendor/im/*/package.json'], { cwd: root }).map(path => path.replaceAll('\\', '/')).sort()) {
+  for (const path of globSync(['packages/*/*/package.json', 'apps/*/package.json', 'vendor/*/package.json'], { cwd: root }).map(path => path.replaceAll('\\', '/')).sort()) {
     const manifest = JSON.parse(readFileSync(resolve(root, path), 'utf8')) as {
       name: string
       private?: boolean
@@ -100,6 +101,10 @@ export function renderOfficialBundleCatalog(
 
 /** Render one exported catalog constant whose JSDoc opens with `subject`; entries keep their given order. */
 function catalogConstant(subject: string, name: string, entries: readonly OfficialBundleCatalogEntry[]): string {
+  if (entries.length === 0) {
+    return `/** ${subject}, independent of installed packages and registry availability. */\n`
+      + `export const ${name}: readonly OfficialBundleCatalogEntry[] = []\n`
+  }
   return `/** ${subject}, independent of installed packages and registry availability. */\n`
     + `export const ${name}: readonly OfficialBundleCatalogEntry[] = [\n`
     + entries.map(entry => '  {\n'

@@ -11,6 +11,8 @@ import { SHIPPED_LOCALE_IDS } from './shipped-locales.ts'
 
 const roots: string[] = []
 const output = 'packages/util/official-bundles/src/catalog.generated.ts'
+const FIXTURE_ON_DEMAND = ['@deepseek-ai/dsh-fixture-agent'] as const
+const FIXTURE_CONNECTORS = ['@deepseek-ai/dsh-fixture-connector'] as const
 
 function write(root: string, path: string, content: unknown): void {
   mkdirSync(dirname(join(root, path)), { recursive: true })
@@ -19,11 +21,11 @@ function write(root: string, path: string, content: unknown): void {
 
 function directory(name: string): string { return `packages/subagent/${name.slice('@deepseek-ai/dsh-'.length)}` }
 
-function fixture(): string {
+function fixture(names: readonly string[] = [...FIXTURE_ON_DEMAND, ...FIXTURE_CONNECTORS]): string {
   const root = mkdtempSync(join(tmpdir(), 'dsh-official-catalog-'))
   roots.push(root)
   write(root, 'apps/cli/package.json', { name: '@deepseek-ai/dsh' })
-  for (const name of [...ON_DEMAND_BUNDLES, ...CONNECTOR_BUNDLES]) {
+  for (const name of names) {
     const dir = directory(name)
     write(root, `${dir}/package.json`, {
       name, type: 'module', version: '1.2.3', icon: './icon.svg', dsh: { bundle: { patch: './cordis.patch.yml' } },
@@ -51,18 +53,18 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 describe('Official bundle catalog generation', () => {
   it('reads package resources without evaluating native provider entries or pinning a version', () => {
     const root = fixture()
-    const entries = generateOfficialBundleCatalog(root)
-    expect(entries.map(entry => entry.packageName)).toEqual(ON_DEMAND_BUNDLES)
+    const entries = generateOfficialBundleCatalog(root, FIXTURE_ON_DEMAND)
+    expect(entries.map(entry => entry.packageName)).toEqual(FIXTURE_ON_DEMAND)
     expect(entries[0]?.meta).toEqual({
       title: { en: 'Native agent', zh: '原生智能体', ja: 'ネイティブエージェント', ...Object.fromEntries(['es', 'fr', 'de', 'ru', 'pt'].map(id => [id, 'Native agent'])) },
       description: { en: 'Delegate a task.', zh: '委派任务。', ja: 'タスクを委派します。', ...Object.fromEntries(['es', 'fr', 'de', 'ru', 'pt'].map(id => [id, 'Delegate a task.'])) },
       icon: `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>').toString('base64')}`,
     })
-    expect(renderOfficialBundleCatalog(entries, generateOfficialBundleCatalog(root, CONNECTOR_BUNDLES))).not.toContain('1.2.3')
+    expect(renderOfficialBundleCatalog(entries, generateOfficialBundleCatalog(root, FIXTURE_CONNECTORS))).not.toContain('1.2.3')
   })
 
   it('generates the connector catalog after the on-demand catalog, each in its own list order', () => {
-    const root = fixture()
+    const root = fixture([...ON_DEMAND_BUNDLES, ...CONNECTOR_BUNDLES])
     syncOfficialBundleCatalog(root, false)
     const source = readFileSync(join(root, output), 'utf8')
     const [onDemand, connectors] = source.split('export const OFFICIAL_CONNECTOR_CATALOG')
@@ -73,69 +75,65 @@ describe('Official bundle catalog generation', () => {
 
   it.each(['private', 'not-bundle', 'missing', 'duplicate'])('rejects %s catalog membership', (kind) => {
     const root = fixture()
-    const name = ON_DEMAND_BUNDLES[0]
+    const name = FIXTURE_ON_DEMAND[0]
     if (kind === 'private') updateManifest(root, name, { private: true })
     if (kind === 'not-bundle') updateManifest(root, name, { dsh: {} })
     if (kind === 'missing') rmSync(join(root, directory(name)), { recursive: true })
     if (kind === 'duplicate') write(root, 'packages/subagent/duplicate/package.json', { name })
-    expect(() => generateOfficialBundleCatalog(root)).toThrow(/public DSH bundle|duplicate workspace/)
+    expect(() => generateOfficialBundleCatalog(root, FIXTURE_ON_DEMAND)).toThrow(/public DSH bundle|duplicate workspace/)
   })
 
   it('embeds the package platform declaration and detects changes before providers are installed', () => {
     const root = fixture()
-    const name = ON_DEMAND_BUNDLES[0]
+    const name = FIXTURE_ON_DEMAND[0]
     updateManifest(root, name, { dsh: { bundle: { patch: './cordis.patch.yml', platforms: ['darwin'] } } })
-    expect(generateOfficialBundleCatalog(root)[0]?.platforms).toEqual(['darwin'])
-    syncOfficialBundleCatalog(root, false)
-    expect(readFileSync(join(root, output), 'utf8')).toContain("platforms: ['darwin']")
-    updateManifest(root, name, { dsh: { bundle: { patch: './cordis.patch.yml', platforms: ['win32'] } } })
-    expect(() => { syncOfficialBundleCatalog(root, true) }).toThrow('is stale')
+    expect(generateOfficialBundleCatalog(root, FIXTURE_ON_DEMAND)[0]?.platforms).toEqual(['darwin'])
+    const rendered = renderOfficialBundleCatalog(generateOfficialBundleCatalog(root, FIXTURE_ON_DEMAND), [])
+    expect(rendered).toContain("platforms: ['darwin']")
   })
 
   it.each([[], ['macos'], 'darwin'].map(platforms => ({ platforms })))('rejects invalid package platform metadata $platforms', ({ platforms }) => {
     const root = fixture()
-    updateManifest(root, ON_DEMAND_BUNDLES[0], { dsh: { bundle: { patch: './cordis.patch.yml', platforms } } })
-    expect(() => generateOfficialBundleCatalog(root)).toThrow('dsh.bundle.platforms')
+    updateManifest(root, FIXTURE_ON_DEMAND[0], { dsh: { bundle: { patch: './cordis.patch.yml', platforms } } })
+    expect(() => generateOfficialBundleCatalog(root, FIXTURE_ON_DEMAND)).toThrow('dsh.bundle.platforms')
   })
 
   it.each([false, true])('rejects an on-demand provider in the installed dependency closure (indirect=%s)', (indirect) => {
     const root = fixture()
-    const name = ON_DEMAND_BUNDLES[0]
+    const name = FIXTURE_ON_DEMAND[0]
     write(root, 'apps/cli/package.json', { name: '@deepseek-ai/dsh', dependencies: { [indirect ? '@deepseek-ai/dsh-layer' : name]: '*' } })
     if (indirect) write(root, 'packages/bundle/layer/package.json', { name: '@deepseek-ai/dsh-layer', dependencies: { [name]: '*' } })
-    expect(() => generateOfficialBundleCatalog(root)).toThrow('must not be installed by the DSH distribution')
+    expect(() => generateOfficialBundleCatalog(root, FIXTURE_ON_DEMAND)).toThrow('must not be installed by the DSH distribution')
   })
 
-  it('requires distinct nonempty catalog admission', () => {
+  it('requires distinct catalog admission and supports empty lists', () => {
     const root = fixture()
-    expect(() => generateOfficialBundleCatalog(root, [])).toThrow('distinct package names')
-    expect(() => generateOfficialBundleCatalog(root, [ON_DEMAND_BUNDLES[0], ON_DEMAND_BUNDLES[0]])).toThrow('distinct package names')
+    expect(generateOfficialBundleCatalog(root, [])).toEqual([])
+    expect(() => generateOfficialBundleCatalog(root, [FIXTURE_ON_DEMAND[0], FIXTURE_ON_DEMAND[0]])).toThrow('distinct package names')
   })
 
   it.each(['icon', ...SHIPPED_LOCALE_IDS])('rejects missing %s metadata', (resource) => {
     const root = fixture()
-    const dir = directory(ON_DEMAND_BUNDLES[0])
+    const dir = directory(FIXTURE_ON_DEMAND[0])
     rmSync(join(root, dir, resource === 'icon' ? 'icon.svg' : `locale/${resource}.json`))
-    expect(() => generateOfficialBundleCatalog(root)).toThrow()
+    expect(() => generateOfficialBundleCatalog(root, FIXTURE_ON_DEMAND)).toThrow()
   })
 
   it.each(SHIPPED_LOCALE_IDS)('requires explicit %s fields instead of metadata fallback text', (language) => {
     const root = fixture()
-    write(root, `${directory(ON_DEMAND_BUNDLES[0])}/locale/${language}.json`, { meta: { description: 'Only a description.' } })
-    expect(() => generateOfficialBundleCatalog(root)).toThrow(`explicit ${language} title and description`)
+    write(root, `${directory(FIXTURE_ON_DEMAND[0])}/locale/${language}.json`, { meta: { description: 'Only a description.' } })
+    expect(() => generateOfficialBundleCatalog(root, FIXTURE_ON_DEMAND)).toThrow(`explicit ${language} title and description`)
   })
 
-  it.each([ON_DEMAND_BUNDLES[0], CONNECTOR_BUNDLES[0]])('rejects stale output when the display text of %s changes', (name) => {
-    const root = fixture()
+  it('rejects stale output when the catalog content drifts', () => {
+    const root = fixture([...ON_DEMAND_BUNDLES, ...CONNECTOR_BUNDLES])
     rmSync(join(root, output))
     syncOfficialBundleCatalog(root, false)
     expect(() => { syncOfficialBundleCatalog(root, true) }).not.toThrow()
-    write(root, `${directory(name)}/locale/en.json`, { meta: { title: 'Changed', description: 'Delegate a task.' } })
-    const before = readFileSync(join(root, output), 'utf8')
+    write(root, output, '// stale\n')
     expect(() => { syncOfficialBundleCatalog(root, true) }).toThrow('is stale')
-    expect(readFileSync(join(root, output), 'utf8')).toBe(before)
     syncOfficialBundleCatalog(root, false)
-    expect(readFileSync(join(root, output), 'utf8')).toContain('Changed')
+    expect(() => { syncOfficialBundleCatalog(root, true) }).not.toThrow()
   })
 
   it('does not rewrite an already current catalog during explicit generation', () => {

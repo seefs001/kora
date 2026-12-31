@@ -110,7 +110,7 @@ import {
   verifyLocalSocketPermissions,
   type DirectAttachBridge,
   type DirectAttachTicket,
-} from '../apps/desktop/src/direct-attach-worker.ts'
+} from './fixtures/direct-attach-worker.ts'
 import {
   buildCapsuleManifestSigningPayload,
   DaemonWatchdog,

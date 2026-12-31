@@ -4,13 +4,9 @@
  */
 import { describe, expect, it } from 'vitest'
 import { AttachmentId, ImageVariantId } from '../packages/attachment/attachment/src/brand.ts'
-import { BrowserUseProviderName } from '../packages/browser-use/browser-use/src/brand.ts'
 import { RpcId } from '../packages/client/connection/src/rpc.ts'
 import { CompactionId } from '../packages/compaction/compaction/src/brand.ts'
-import { ComputerUseProviderName } from '../packages/computer-use/computer-use/src/brand.ts'
 import { SessionId } from '../packages/core/session/src/types.ts'
-import { OfficeKitGeneration, OfficeKitKey, OfficeSourceKey } from '../packages/document/office-kit/src/identity.ts'
-import { WebhookDeliveryId, WebhookRuleId, WebhookSourceId } from '../packages/experimental/webhook/src/brand.ts'
 import {
   ApprovalRequestId as CordisApprovalRequestId,
   CordisDynamicPackageId,
@@ -31,7 +27,6 @@ import {
   ReasoningEffortId,
   ToolCallId,
 } from '../packages/llm/llm/src/brand.ts'
-import { LspProviderId } from '../packages/lsp/lsp/src/brand.ts'
 import { ScheduleId } from '../packages/schedule/schedule/src/domain.ts'
 import { SessionSearchCursor } from '../packages/session-query/session-query/src/cursor.ts'
 import { SessionPersistenceRevision } from '../packages/session/session-persistence/src/revision.ts'
@@ -46,17 +41,9 @@ describe('External compatibility API: retained string constructors', () => {
   it.each<[string, (value: string) => string]>([
     ['attachment.AttachmentId', AttachmentId],
     ['attachment.ImageVariantId', ImageVariantId],
-    ['browser-use.BrowserUseProviderName', BrowserUseProviderName],
     ['client-connection.RpcId', RpcId],
     ['compaction.CompactionId', CompactionId],
-    ['computer-use.ComputerUseProviderName', ComputerUseProviderName],
     ['session.SessionId', SessionId],
-    ['office-kit.OfficeKitGeneration', OfficeKitGeneration],
-    ['office-kit.OfficeKitKey', OfficeKitKey],
-    ['office-kit.OfficeSourceKey', OfficeSourceKey],
-    ['webhook.WebhookDeliveryId', WebhookDeliveryId],
-    ['webhook.WebhookRuleId', WebhookRuleId],
-    ['webhook.WebhookSourceId', WebhookSourceId],
     ['cordis-host-runner.ApprovalRequestId', CordisApprovalRequestId],
     ['cordis-host-runner.CordisDynamicPackageId', CordisDynamicPackageId],
     ['cordis-host-runner.CordisDynamicPluginId', CordisDynamicPluginId],
@@ -76,7 +63,6 @@ describe('External compatibility API: retained string constructors', () => {
     ['llm.ProviderRequestId', ProviderRequestId],
     ['llm.ReasoningEffortId', ReasoningEffortId],
     ['llm.ToolCallId', ToolCallId],
-    ['lsp.LspProviderId', LspProviderId],
     ['schedule.ScheduleId', ScheduleId],
     ['session-query.SessionSearchCursor', SessionSearchCursor],
     ['session-persistence.SessionPersistenceRevision', SessionPersistenceRevision],

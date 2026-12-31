@@ -124,11 +124,8 @@ async function main(): Promise<void> {
     verifyReleaseVersions(root)
 
     // 2. Current official artifacts, so the run never serves an earlier build.
-    await runStep(root, ['run', 'build:official'], abort.signal, 'build:official', { DSH_SKIP_CUA_HELPER_BUILD: '1' })
+    await runStep(root, ['run', 'build:official'], abort.signal, 'build:official')
     verifyBuiltBundles({ entries, packages })
-    if (selection.members.some(member => member.name === '@deepseek-ai/dsh-cua-macos')) {
-      await runStep(root, ['--dir', 'packages/computer-use/cua-macos', 'run', 'build:native'], abort.signal, 'CUA native build')
-    }
 
     // 3. One immutable, run-owned directory; a later run never overwrites these bytes.
     const buildId = runId()

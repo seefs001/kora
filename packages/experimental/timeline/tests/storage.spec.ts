@@ -105,9 +105,8 @@ describe('public Timeline storage', () => {
     const owner = new Peer(f.ctx, { principal: { kind: 'owner' } })
     const viewer = new Peer(f.ctx, {
       principal: {
-        kind: 'share-viewer',
-        shareId: 'test-share',
-        actor: { providerId: 'test', tenantId: 'test', subjectId: 'reader' },
+        kind: 'test-guest',
+        guest: 'reader',
       },
     })
     const handle = vi.fn<(_channel: string, _rpc: ConnectionRpcHandler) => void>()

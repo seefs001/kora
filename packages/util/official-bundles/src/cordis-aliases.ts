@@ -15,11 +15,6 @@ export const CORDIS_PACKAGE_ALIASES: ReadonlyMap<string, string> = new Map([
   ['@cordisjs/include', '@deepseek-ai/cordis-plugin-include'],
   ['@cordisjs/group', '@deepseek-ai/cordis-plugin-group'],
   ['@cordisjs/timer', '@deepseek-ai/cordis-plugin-timer'],
-  ['@cordisjs/hmr', '@deepseek-ai/cordis-plugin-hmr'],
-  ['@cordisjs/http', '@deepseek-ai/cordis-plugin-http'],
-  ['@cordisjs/logger-console', '@deepseek-ai/cordis-plugin-logger-console'],
-  ['@cordisjs/element', '@deepseek-ai/cordis-element'],
-  ['@cordisjs/fetch-file', '@deepseek-ai/cordis-fetch-file'],
 ])
 
 const PARTNERS: ReadonlyMap<string, string> = new Map([

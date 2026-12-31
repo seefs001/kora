@@ -109,9 +109,6 @@
 - id: present
   disabled: true
 
-- id: tool-document
-  disabled: true
-
 - id: tool-cordis
   disabled: true
 

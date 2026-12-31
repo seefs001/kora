@@ -14,8 +14,20 @@ import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
-import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
+import { registerDeepSeekProvider, resolveAdapterOptions, type Options as DeepSeekOptions } from '@deepseek-ai/dsh-llm-deepseek'
+const testDeepSeekPlugin = {
+  name: 'test-llm-deepseek',
+  inject: ['llm'] as const,
+  apply(ctx: Context, config: DeepSeekOptions = {}) {
+    const resolved = resolveAdapterOptions(config)
+    const apiKey = process.env.DEEPSEEK_API_KEY ?? 'test-key'
+    registerDeepSeekProvider(ctx, 'deepseek-official', {
+      providerName: 'DeepSeek API',
+      options: () => resolved,
+      resolveAuth: async () => ({ headers: { 'x-api-key': apiKey }, credentialHeaders: { 'x-api-key': apiKey } }),
+    })
+  },
+}
 import { brandString } from '@deepseek-ai/dsh-brand'
 
 /**
@@ -56,8 +68,7 @@ async function loopHarness(): Promise<Context> {
   await created.use(NativeToolRegistry)
   await created.use(AgentRegistry)
   await created.use(AgentLoop, {})
-  await created.use(DeepSeekAuth)
-  await created.use(LlmDeepSeek)
+  await created.use(testDeepSeekPlugin)
   created.tools.register(defineContentToolFixture({
     name: 'lookup',
     description: 'Look up the stored value for a key.',

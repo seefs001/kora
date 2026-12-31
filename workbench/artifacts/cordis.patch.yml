@@ -1,4 +1,0 @@
-- insert:
-    - id: artifacts
-      name: dsh-artifacts
-      config: {}

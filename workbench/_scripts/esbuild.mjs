@@ -24,7 +24,6 @@ export function resolveEsbuildPath() {
   const anchors = [
     join(REPO_ROOT, 'package.json'),
     join(REPO_ROOT, 'packages/boot/hmr/package.json'),
-    join(REPO_ROOT, 'vendor/hmr/package.json'),
     join(REPO_ROOT, 'node_modules/.pnpm/node_modules/_anchor.cjs'),
   ]
   for (const anchor of anchors) {

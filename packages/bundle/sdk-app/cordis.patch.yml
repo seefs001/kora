@@ -40,10 +40,6 @@
 - insert:
     - id: action-cards
       name: '@deepseek-ai/dsh-action-cards'
-    - id: creation-recommendations
-      name: '@deepseek-ai/dsh-creation-recommendations'
-    - id: plugin-recommendations
-      name: '@deepseek-ai/dsh-plugin-recommendations'
 
 # DSH_PRIMARY_RUNTIME names the primary runtime; the packaged launcher fills it
 # from its download cache when unset, and an empty value opts out. Each row can
@@ -52,25 +48,11 @@
 # `workspace-dependencies` and use its Python environment; without one they
 # select `user` and direct the model to the user's Python.
 - insert:
-    - id: office-kit
-      name: '@deepseek-ai/dsh-office-kit'
-      config:
-        outputDirectory: !!js dshHomePath('office-kit', 'outputs')
-
-    # The Office tools stay registered without Kit; calls report the service's unavailable error.
-    - id: tool-document
-      name: '@deepseek-ai/dsh-tool-document'
-
     - id: workspace-dependencies
       name: '@deepseek-ai/dsh-tool-workspace-dependencies'
       disabled: !!js "!process.env.DSH_PRIMARY_RUNTIME"
       config:
         source: !!js "process.getBuiltinModule('node:path').resolve(process.env.DSH_PRIMARY_RUNTIME ?? '')"
-
-    - id: skill-office
-      name: '@deepseek-ai/dsh-skill-office'
-      config:
-        pythonEnvironment: !!js "process.env.DSH_PRIMARY_RUNTIME ? 'workspace-dependencies' : 'user'"
 
 # The skill catalog lists dsh-doc, as Agent Mode and Legacy mode do on Desktop.
 # Its instructions load only when the model calls `skill`. The

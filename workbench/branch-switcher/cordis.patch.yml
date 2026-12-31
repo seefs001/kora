@@ -1,4 +1,0 @@
-- insert:
-    - id: branch-switcher
-      name: dsh-branch-switcher
-      config: {}

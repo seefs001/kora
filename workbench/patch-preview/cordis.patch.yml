@@ -1,4 +1,0 @@
-- insert:
-    - id: patch-preview
-      name: dsh-patch-preview
-      config: {}

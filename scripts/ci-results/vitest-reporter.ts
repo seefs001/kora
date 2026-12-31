@@ -5,6 +5,12 @@
  */
 import { isAbsolute } from 'node:path'
 import type { Reporter, SerializedError, TestCase, TestModule, TestRunEndReason } from 'vitest/node'
+
+declare module 'vitest' {
+  interface TaskMeta {
+    measurements?: readonly Record<string, unknown>[]
+  }
+}
 import { openResults, repositoryFile, resultsDirectory } from './results.mjs'
 
 const errorTypes = new Set(['AssertionError', 'TimeoutError', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'Error'])

@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { startMessagesFixture } from '../../../../packages/subagent/subagent-claude-code/tests/messages-fixture.ts'
-import { startResponsesFixture } from '../../../../packages/subagent/subagent-codex/tests/responses-fixture.ts'
+import { startMessagesFixture } from './messages-fixture.ts'
+import { startResponsesFixture } from './responses-fixture.ts'
 import type { workspace } from './workspace.ts'
 
 /** External providers that create a delegated run in the released app. */

@@ -20,8 +20,20 @@ import { LocalBashExecutor } from '@deepseek-ai/dsh-bash-local'
 import * as BashEnvPlugin from '@deepseek-ai/dsh-shell-env'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import * as ToolBash from '@deepseek-ai/dsh-tool-bash'
-import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
-import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
+import { registerDeepSeekProvider, resolveAdapterOptions, type Options as DeepSeekOptions } from '@deepseek-ai/dsh-llm-deepseek'
+const testDeepSeekPlugin = {
+  name: 'test-llm-deepseek',
+  inject: ['llm'] as const,
+  apply(ctx: Context, config: DeepSeekOptions = {}) {
+    const resolved = resolveAdapterOptions(config)
+    const apiKey = process.env.DEEPSEEK_API_KEY ?? 'test-key'
+    registerDeepSeekProvider(ctx, 'deepseek-official', {
+      providerName: 'DeepSeek API',
+      options: () => resolved,
+      resolveAuth: async () => ({ headers: { 'x-api-key': apiKey }, credentialHeaders: { 'x-api-key': apiKey } }),
+    })
+  },
+}
 import NodeRuntime, { type Config as NodeRuntimeConfig } from '@deepseek-ai/dsh-ptc-runtime-node'
 import Sandbox from '@deepseek-ai/dsh-sandbox-local'
 import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy'
@@ -68,8 +80,7 @@ async function ptcModeHarness(cwd: string): Promise<Context> {
     tools: { mode: 'ptc' },
   })
   await harness.use(AgentLoop, {})
-  await harness.use(DeepSeekAuth)
-  await harness.use(LlmDeepSeek)
+  await harness.use(testDeepSeekPlugin)
   if (harness.get('subprocess') === undefined) await harness.use(LocalSubprocessRuntime)
   await harness.use(BashEnvPlugin)
   await harness.use(LocalBashExecutor, { cwd, timeoutMs: 30_000 })
@@ -89,8 +100,7 @@ async function workspacePtcModeHarness(): Promise<Context> {
   await harness.use(ToolFs)
   await harness.use(AgentInstructions, { maxBytes: 65536 })
   await harness.use(AgentLoop, {})
-  await harness.use(DeepSeekAuth)
-  await harness.use(LlmDeepSeek, { models: [{ id: 'deepseek-v4-flash' }] })
+  await harness.use(testDeepSeekPlugin, { models: [{ id: 'deepseek-v4-flash' }] })
   await mountRuntime(harness, SCOPED_REPL)
   return harness
 }

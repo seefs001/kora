@@ -28,8 +28,6 @@ import type {} from '@deepseek-ai/dsh-schedule'
 import type {} from '@deepseek-ai/dsh-mcp-manager'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent'
-import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
-import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import type {
   ApprovalRequestParams,
   CommandExecution,
@@ -147,8 +145,6 @@ export class HarnessSdkJsonRpcServer {
   private model = 'deepseek-official'
   private reasoningEffort: ReasoningEffortId | undefined
   private maxTokens: number | undefined
-  private llmFiber: Pick<Fiber, 'dispose'> | undefined
-  private authFiber: Pick<Fiber, 'dispose'> | undefined
   private readonly sessions = new Map<string, SessionRecord>()
   private readonly sessionCreations = new Map<string, Promise<SessionRecord>>()
   private readonly commandTasks = new Set<Promise<CommandExecution | undefined>>()
@@ -304,18 +300,7 @@ export class HarnessSdkJsonRpcServer {
       ? undefined
       : brandString<ReasoningEffortId>(params.reasoningEffort)
     if (!this.hasAdapterFor(provider)) {
-      if (provider !== 'deepseek-official') throw new Error(`no adapter registered for provider "${provider}"`)
-      // The route requires the DeepSeek authentication service; a composition without one gets it with the fallback route.
-      if (this.ctx.get('deepseekAuth') === undefined) this.authFiber = await this.ctx.use(DeepSeekAuth)
-      try {
-        this.llmFiber = await this.ctx.use(LlmDeepSeek)
-      } catch (error: unknown) {
-        // Without the route nothing here uses the authentication service this call mounted.
-        const mounted = this.authFiber
-        this.authFiber = undefined
-        await mounted?.dispose()
-        throw error
-      }
+      throw new Error(`no adapter registered for provider "${provider}"`)
     }
     // Adapter presence was read from this service above; a successful fallback mount also requires it.
     const llm = this.ctx.get('llm') as LlmRuntime
@@ -622,13 +607,7 @@ export class HarnessSdkJsonRpcServer {
     const teardownResults = await Promise.allSettled([
       this.goalLifetime.dispose(),
       ...records.map(rec => Promise.resolve().then(() => rec.handle.dispose())),
-      ...(this.llmFiber === undefined ? [] : [Promise.resolve().then(async () => {
-        // The route requires the authentication service, so the route goes first; its failure does not keep the service.
-        try { await this.llmFiber?.dispose() } finally { await this.authFiber?.dispose() }
-      })]),
     ])
-    this.llmFiber = undefined
-    this.authFiber = undefined
     failures.push(...teardownResults
       .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
       .map(result => result.reason as unknown))

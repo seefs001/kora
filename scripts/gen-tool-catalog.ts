@@ -8,12 +8,11 @@
 
 import { globSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, resolve } from 'node:path'
-import { Context, Service } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type OfficeKit from '@deepseek-ai/dsh-office-kit'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { type Session, type SessionId } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
@@ -41,8 +40,6 @@ import type { ImageAttachmentLimits, ImageAttachmentRef, SaveImageAttachment, St
 import UserQuestionService from '@deepseek-ai/dsh-user-questions'
 import PlanModeController from '@deepseek-ai/dsh-plan-mode'
 import WebRuntime from '@deepseek-ai/dsh-web'
-import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
-import * as WebDeepSeekApi from '@deepseek-ai/dsh-web-deepseek-api'
 import * as WebFetchLocal from '@deepseek-ai/dsh-web-fetch-http'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import type { SubagentProvider } from '@deepseek-ai/dsh-subagent'
@@ -56,12 +53,8 @@ import * as ToolPwsh from '@deepseek-ai/dsh-tool-pwsh'
 import * as ToolBashPersistent from '@deepseek-ai/dsh-tool-bash-persistent'
 import * as ToolPwshPersistent from '@deepseek-ai/dsh-tool-pwsh-persistent'
 import CordisHostRunner from '@deepseek-ai/dsh-cordis-host-runner'
-import ComputerUseRegistry from '@deepseek-ai/dsh-computer-use'
-import { CuaConfig, installCua } from '@deepseek-ai/dsh-cua'
-import * as ToolCua from '@deepseek-ai/dsh-tool-cua'
 import * as ToolCordis from '@deepseek-ai/dsh-tool-cordis'
 import * as ToolPresent from '@deepseek-ai/dsh-tool-present'
-import * as ToolDocument from '@deepseek-ai/dsh-tool-document'
 import * as ToolFs from '@deepseek-ai/dsh-tool-fs'
 import * as ToolFsSearch from '@deepseek-ai/dsh-tool-fs-search'
 import * as ToolStrReplaceEditor from '@deepseek-ai/dsh-tool-str-replace-editor'
@@ -71,20 +64,11 @@ import * as ExecHostPolicy from '@deepseek-ai/dsh-exec-host-policy'
 import ExecHostRegistry from '@deepseek-ai/dsh-exec-host'
 import * as TerminalPanel from '@deepseek-ai/dsh-terminal-panel'
 import * as ToolGoal from '@deepseek-ai/dsh-tool-goal'
-import { Config as ImConfig } from '@deepseek-ai/dsh-im/src/config.ts'
-import type { ImToolHost } from '@deepseek-ai/dsh-im/src/tools.ts'
-import { applyTools as applyImTools } from '@deepseek-ai/dsh-im/src/tools.ts'
 import * as ToolSchedule from '@deepseek-ai/dsh-tool-schedule'
 import ScheduleService from '@deepseek-ai/dsh-schedule'
-import Lsp from '@deepseek-ai/dsh-lsp'
-import * as ToolLsp from '@deepseek-ai/dsh-tool-lsp'
 import * as ToolSkill from '@deepseek-ai/dsh-tool-skill'
 import * as ToolSessionQuery from '@deepseek-ai/dsh-tool-session-query'
-import * as ToolSessionList from '@deepseek-ai/dsh-tool-session-list'
-import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
 import * as ToolJobs from '@deepseek-ai/dsh-tool-jobs'
-import BrowserUseRegistry from '@deepseek-ai/dsh-browser-use'
-import * as StagehandBrowserTools from '@deepseek-ai/dsh-experimental-browser-use-stagehand-native'
 import TeamService from '@deepseek-ai/dsh-agent-team'
 import * as ToolTeam from '@deepseek-ai/dsh-tool-agent-team'
 import * as ToolTodo from '@deepseek-ai/dsh-tool-todo'
@@ -95,7 +79,6 @@ import * as PluginMarketTools from '@deepseek-ai/dsh-plugin-market/tools'
 import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy'
 import McpResources from '@deepseek-ai/dsh-mcp-resources'
 import * as ToolSubagent from '@deepseek-ai/dsh-tool-subagent'
-import * as ToolSubagentOar from '@deepseek-ai/dsh-experimental-tool-subagent-oar'
 import * as ToolWeb from '@deepseek-ai/dsh-tool-web'
 import * as ToolWorkspaceDependencies from '@deepseek-ai/dsh-tool-workspace-dependencies'
 import { githubSlug } from './verify-md-links.ts'
@@ -138,13 +121,6 @@ class CatalogSessionPersistence extends SessionPersistence {
   list = unavailableCatalogPersistence
   capabilities = unavailableCatalogPersistence
   reserveDeletion = unavailableCatalogPersistence
-}
-
-/** Schema collection does not read Workspace records or open their durable domain. */
-class CatalogWorkspaceRegistry extends WorkspaceRegistry {
-  static override inject = []
-
-  protected override async [Service.init](): Promise<void> {}
 }
 
 /** Storage operations are unreachable during schema collection. */
@@ -219,20 +195,6 @@ export interface ToolPackage {
  */
 const TOOL_PACKAGES: ToolPackage[] = [
   {
-    pkg: '@deepseek-ai/dsh-im',
-    dir: 'im',
-    source: 'packages/experimental/im/src/tools.ts',
-    requires: ['ctx.tools', 'ctx.im', 'ctx.systemPrompt', 'ctx.fs + ctx.workingDirectory (im_send_file)'],
-    writes: ['tool/call', 'IM send receipts for publication', 'tool/result'],
-    mount(ctx) {
-      // The catalog reads schemas without executing IM operations or prompt callbacks:
-      // `applyTools` is the service's own registration entry, so no ImService boot is needed.
-      applyImTools(ctx, {} as ImToolHost, ImConfig())
-      return Promise.resolve()
-    },
-    note: 'Read messages, history pages, and the media of the chats the caller may use, explicitly publish markdown messages, replies, or files, and read one image or one file of a message. `tools.readOnly` registers only the reads. Assistant output remains private unless the session streams replies; uncertain sends are never automatically repeated.',
-  },
-  {
     pkg: '@deepseek-ai/dsh-tool-session-control',
     dir: 'tool-session-control',
     source: 'packages/session/tool-session-control/src/index.ts',
@@ -281,20 +243,6 @@ const TOOL_PACKAGES: ToolPackage[] = [
       await ctx.use(McpResources)
       ctx.mcpResources.register('catalog', {
         request: () => Promise.reject(new Error('gen-tool-catalog: MCP requests are unreachable during schema harvest')),
-      })
-    },
-  },
-  {
-    pkg: '@deepseek-ai/dsh-experimental-browser-use-stagehand-native',
-    dir: 'browser-use-stagehand-native',
-    source: 'packages/experimental/browser-use-stagehand-native/src/index.ts',
-    requires: ['ctx.browserUse', 'ctx.agents', 'ctx.tools', 'ctx.systemPrompt'],
-    writes: ['tool/call', 'tool/result'],
-    async mount(ctx) {
-      await ctx.use(BrowserUseRegistry)
-      await ctx.use(AgentRegistry)
-      await ctx.use(StagehandBrowserTools, {
-        mode: 'launch', model: { modelName: 'openai/gpt-5.4-mini', apiKey: 'catalog-placeholder' },
       })
     },
   },
@@ -357,53 +305,6 @@ const TOOL_PACKAGES: ToolPackage[] = [
     },
     note:
       'The bash tool is the model-facing consumer of the bash executor seam. With a job registry composed every call registers with the generic `ctx.jobs` runtime as it starts, collected/stopped through the `job_*` tools from `@deepseek-ai/dsh-tool-jobs`; without one, or with `enableRunInBackground: false`, the tool registers a foreground-only schema without the `run_in_background` parameter.',
-  },
-  {
-    pkg: '@deepseek-ai/dsh-tool-cua',
-    dir: 'tool-cua',
-    source: 'packages/computer-use/cua/src/tool-registration.ts',
-    requires: ['ctx.tools', 'ctx.systemPrompt', 'ctx.cuaTools'],
-    writes: ['tool/call', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch', 'tool/result'],
-    shippedNames: ['cua'],
-    async mount(ctx) {
-      await ctx.use(AgentRegistry)
-      await ctx.use(LocalSubprocessRuntime)
-      await ctx.use(LocalSandboxProvider)
-      await ctx.use(SandboxPolicy)
-      await ctx.use(ComputerUseRegistry)
-      // The standalone schema is independent of the platform. No native process runs during collection.
-      await ctx.use({
-        inject: ['computerUse', 'tools', 'systemPrompt', 'subprocess', 'agents'],
-        apply(owner: Context) {
-          installCua(owner, CuaConfig({}), {
-            helperPath: process.execPath,
-            createChannel() { throw new Error('Native calls are unreachable during schema collection') },
-            permissionParameters: () => ({}),
-            getGuidance: () => '',
-            capabilities: {
-              platform: 'macos', methods: ['getCapabilities'], appLevelAccessibility: true,
-              keyboard: ['app'], browser: false, coordinateSpace: 'screenshot-pixels',
-            },
-          })
-        },
-      })
-      await ctx.use(ToolCua)
-    },
-    note: 'The exposedTool setting defaults to cua_run_code. Select cua for direct calls or tools.cua in PTC. Omit the plugin or set disabled: true on its row to turn off both forms.',
-  },
-  {
-    pkg: '@deepseek-ai/dsh-tool-document',
-    dir: 'tool-document',
-    source: 'packages/document/tool-document/src/index.ts',
-    requires: ['ctx.workingDirectory', 'ctx.tools', 'ctx.fs', 'ctx.agents', 'ctx.officeKit', 'ctx.attachments and ctx.llm for document_render'],
-    writes: ['tool/call', 'tool/result with rendered image attachments', 'temporary converted files in the Office kit output store'],
-    async mount(ctx) {
-      // Schema harvest never renders or converts a document.
-      ctx.provide('officeKit', {} as OfficeKit)
-      await ctx.use(AgentRegistry)
-      await ctx.use(ToolDocument)
-    },
-    note: 'Declared to an Agent from the step after it successfully loads an Office skill, and kept while the previous request header declares an Office tool. Admitted calls fail with the Office service\'s unavailable error when LibreOffice Kit is not installed.',
   },
   {
     pkg: '@deepseek-ai/dsh-tool-present',
@@ -600,20 +501,6 @@ const TOOL_PACKAGES: ToolPackage[] = [
       + 'Delegated subagents cannot call these tools.',
   },
   {
-    pkg: '@deepseek-ai/dsh-tool-lsp',
-    dir: 'tool-lsp',
-    source: 'packages/lsp/tool-lsp/src/index.ts',
-    requires: ['ctx.workingDirectory', 'ctx.tools', 'ctx.lsp', 'ctx.systemPrompt'],
-    writes: ['tool/call', 'tool/result'],
-    async mount(ctx) {
-      // The tool registers from the seam alone; the schema does not depend on any provider.
-      await ctx.use(Lsp)
-      await ctx.use(ToolLsp)
-    },
-    note:
-      'The lsp tool keeps provider selection and language-server subprocesses behind ctx.lsp, so its model-visible schema stays stable across providers. Requires a registered provider (e.g. `@deepseek-ai/dsh-lsp-stdio`) at runtime; without one, a query returns the structured `LSP_UNAVAILABLE` error rather than changing the schema.',
-  },
-  {
     pkg: '@deepseek-ai/dsh-tool-skill',
     dir: 'tool-skill',
     source: 'packages/skill/tool-skill/src/index.ts',
@@ -630,20 +517,6 @@ const TOOL_PACKAGES: ToolPackage[] = [
     },
   },
   {
-    pkg: '@deepseek-ai/dsh-tool-session-list',
-    dir: 'tool-session-list',
-    source: 'packages/session-query/tool-session-list/src/index.ts',
-    requires: ['ctx.tools', 'ctx.sessions', 'ctx.sessionQuery', 'ctx.workspaceRegistry', 'ctx.sessionProjections'],
-    writes: ['tool/call', 'tool/result'],
-    async mount(ctx) {
-      await ctx.use(SessionStore)
-      await ctx.use(SqliteSessionQueryEngine, { path: ':memory:' })
-      await ctx.use(CatalogWorkspaceRegistry)
-      await ctx.use(ToolSessionList)
-    },
-    note: 'Opt-in access to all Workspace and Session list metadata in the mounted runtime. Cold titles and activity use the optional projection cache; absent values become null titles and creation-time recency. No Agent is activated.',
-  },
-  {
     pkg: '@deepseek-ai/dsh-tool-session-query',
     dir: 'tool-session-query',
     source: 'packages/experimental/tool-session-query/src/index.ts',
@@ -657,20 +530,6 @@ const TOOL_PACKAGES: ToolPackage[] = [
     },
     note:
       'The two search tools call ctx.sessionSearch and the three trace and read tools call ctx.sessionQuery; all five authorize every result from the immutable calling agent session. The package is opt-in; compositions that need enforced deadlines or bounded inline output also mount the generic timeout or spill policies.',
-  },
-  {
-    pkg: '@deepseek-ai/dsh-experimental-tool-subagent-oar',
-    dir: 'tool-subagent-oar',
-    source: 'packages/experimental/tool-subagent-oar/src/index.ts',
-    requires: ['ctx.tools', 'ctx.subagents'],
-    writes: ['tool/call', 'tool/result', 'parent subagent catalog and completion notices'],
-    async mount(ctx) {
-      await ctx.use(SubagentRuntime)
-      await ctx.use(ToolSubagentOar, {
-        providers: { codex: 'oar-codex', claude: 'oar-claude' },
-      })
-    },
-    note: 'The subagent_oar tool selects among configured aliases for external providers. This catalog shows Codex and Claude Code aliases; each deployment chooses its providers. Native model and permission settings belong to the selected provider configuration.',
   },
   {
     pkg: '@deepseek-ai/dsh-tool-subagent',
@@ -824,8 +683,6 @@ const TOOL_PACKAGES: ToolPackage[] = [
       // provider starts only beside the authentication service.
       await ctx.use(AgentRegistry)
       await ctx.use(WebRuntime)
-      await ctx.use(DeepSeekAuth)
-      await ctx.use(WebDeepSeekApi)
       await ctx.use(WebFetchLocal)
       await ctx.use(ToolWeb)
     },

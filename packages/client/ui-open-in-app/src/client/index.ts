@@ -10,6 +10,8 @@ import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 
 import type { ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
+import type { SyncedConfig } from '@deepseek-ai/dsh-client-config/types'
+import type { OpenInAppConfig } from '../index.ts'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
@@ -23,7 +25,7 @@ import type {} from '@deepseek-ai/dsh-api-workspace-files/remote'
 import { OPEN_IN_APP_ICON_PREFIX_ROUTE } from '@deepseek-ai/dsh-host-open-in-app/shared'
 import { OpenInAppController } from './controller.ts'
 import { registerSessionOpenWith } from './session-open-with.ts'
-import { OpenInAppAction, type OpenInAppActionInjected } from './OpenInAppAction.tsx'
+import { OpenInAppAction, SessionHeaderOpenInApp, type OpenInAppActionInjected, type SessionHeaderOpenInAppInjected } from './OpenInAppAction.tsx'
 import { OpenInAppPathController } from './open-path.ts'
 import { OpenPathAction, type OpenPathInjected } from './OpenPathAction.tsx'
 import { FileRouteAction } from './FileRouteAction.tsx'
@@ -39,7 +41,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   }
 }
 
-export type { OpenInAppActionInjected, OpenInAppActionProps } from './OpenInAppAction.tsx'
+export type { OpenInAppActionInjected, OpenInAppActionProps, SessionHeaderOpenInAppInjected } from './OpenInAppAction.tsx'
 export type { OpenInAppPathAction, OpenInAppPathRemote } from './open-path.ts'
 export type { OpenInAppOutcome, OpenInAppPathFailure } from './outcome.ts'
 export type { OpenPathActionProps, OpenPathInjected } from './OpenPathAction.tsx'
@@ -53,7 +55,7 @@ export const inject = ['contextMenus', 'sidebarRight', 'sidebarRightTabs', 'sess
  * document preview path controls.
  * @param ctx - client root context.
  */
-export function apply(ctx: ClientContext): void {
+export function apply(ctx: ClientContext, config?: SyncedConfig<OpenInAppConfig>): void {
   const controller = new OpenInAppController()
   void controller.load()
   const paths = new OpenInAppPathController(ctx.remote)
@@ -118,6 +120,39 @@ export function apply(ctx: ClientContext): void {
     name: 'sidebar.right.tab.files.actions',
     id: 'open-in-app', locale: NS, inject: directoryInjected,
   }, OpenInAppAction))
+  const headerInjected = (): SessionHeaderOpenInAppInjected => {
+    const list = ctx.sessions.list.getSnapshot()
+    const session = Object.values(list.byId).find(row => (row.retainedBy.mainView ?? 0) > 0)
+    const fallbackPath = session === undefined ? '' : (listedWorkingDirectory(list, session.id) ?? '')
+    return { ...directoryInjected(), fallbackPath }
+  }
+  if (config !== undefined) {
+    ctx.effect(() => {
+      let disposeHeader: (() => void) | undefined
+      const sync = () => {
+        const enabled = config.sessionHeader.get() === true
+        if (enabled && disposeHeader === undefined) {
+          disposeHeader = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+            name: 'conversation.session.header.utilities',
+            id: 'open-in-app',
+            order: 15,
+            locale: NS,
+            inject: headerInjected,
+          }, SessionHeaderOpenInApp))
+        } else if (!enabled && disposeHeader !== undefined) {
+          disposeHeader()
+          disposeHeader = undefined
+        }
+      }
+      sync()
+      const unsubscribe = config.sessionHeader.subscribe(sync)
+      return () => {
+        unsubscribe()
+        disposeHeader?.()
+        disposeHeader = undefined
+      }
+    }, 'open-in-app: session header opener')
+  }
   const applications: OpenPathInjected['applications'] = (path, signal) => paths.applications(path, signal)
   const pathInjected = (): OpenPathInjected => ({
     hooks: { openInAppDesktop: paths.desktop },

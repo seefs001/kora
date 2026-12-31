@@ -58,7 +58,6 @@
     "@deepseek-ai/dsh-time-context": "workspace:*",
     "@deepseek-ai/dsh-tool-ask-user": "workspace:*",
     "@deepseek-ai/dsh-tool-cordis": "workspace:*",
-    "@deepseek-ai/dsh-tool-document": "workspace:*",
     "@deepseek-ai/dsh-tool-goal": "workspace:*",
     "@deepseek-ai/dsh-tool-jobs": "workspace:*",
     "@deepseek-ai/dsh-tool-present": "workspace:*",
@@ -99,7 +98,6 @@
     "dsh-side-chat": "workspace:*",
     "dsh-task-board": "workspace:*",
     "dsh-web-access": "workspace:*",
-    "dsh-workspace-manager": "workspace:*",
-    "dsh-open-in-default": "workspace:*"
+    "dsh-workspace-manager": "workspace:*"
   }
 }
