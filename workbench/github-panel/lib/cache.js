@@ -1622,9 +1622,36 @@ export function createGitHubDiskCache() {
     return mentionsPath
   }
 
+  async function invalidatePrScope(target, number) {
+    const repoDir = resolveRepoCacheDir(target)
+    if (!repoDir) return
+    const num = normalizeNumber(number)
+    const paths = [
+      resolveRepoOverviewPath(target),
+      resolvePrsOpenPath(target),
+    ]
+    if (num) {
+      paths.push(
+        resolvePrDetailPath(target, num),
+        resolvePrDiffPath(target, num),
+        resolvePrReviewsPath(target, num),
+        resolvePrChecksPath(target, num),
+        resolvePrLogsDir(target, num),
+      )
+    }
+    await enqueueRepo(repoDir, async () => {
+      await Promise.all(
+        paths
+          .filter(p => typeof p === 'string' && isWithinDir(repoDir, p))
+          .map(p => rm(p, { recursive: true, force: true }).catch(() => {})),
+      )
+    })
+  }
+
   return {
     writeSchema,
     ensureRepoIndex,
+    invalidatePrScope,
     writeOwnerRepos,
     readCachedOwnerRepos,
     writeOverview,

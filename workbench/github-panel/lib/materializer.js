@@ -94,8 +94,34 @@ export function createGitHubMaterializer({
   loaders,
   lifetimeSignal,
   logger,
+  ghAuthMonitor = null,
+  getCooldownSnapshot = null,
 }) {
   const inflight = new Map()
+
+  function getActiveCooldown() {
+    const raw = typeof getCooldownSnapshot === 'function'
+      ? getCooldownSnapshot()
+      : ghAuthMonitor?.getSnapshot?.()?.cooldown
+    return raw?.active ? raw : null
+  }
+
+  function makeCooldownError(cooldown) {
+    const untilMs = typeof cooldown?.untilMs === 'number' ? cooldown.untilMs : 0
+    const remainingSec = Math.max(
+      1,
+      untilMs > 0
+        ? Math.ceil(Math.max(0, untilMs - Date.now()) / 1000)
+        : (typeof cooldown?.remainingSec === 'number' && cooldown.remainingSec > 0 ? Math.ceil(cooldown.remainingSec) : 1),
+    )
+    const message = `1Password authorization was recently cancelled; cooling down (${remainingSec}s)`
+    const err = new Error(message)
+    err.code = 'GH_AUTH_COOLDOWN'
+    err.authState = 'cooldown'
+    err.cooldownSeconds = remainingSec
+    err.stderr = message
+    return err
+  }
 
   function makeSharedSignal() {
     const signals = [AbortSignal.timeout(MATERIALIZE_TIMEOUT_MS)]
@@ -119,6 +145,14 @@ export function createGitHubMaterializer({
   }
 
   async function runWithStaleFallback(key, fallbackPath, host, route, callerSignal, task) {
+    const activeCooldown = getActiveCooldown()
+    if (activeCooldown) {
+      if (await pathExists(fallbackPath)) {
+        logger?.debug?.(`github-panel: serving stale cache at ${fallbackPath} during gh auth cooldown`)
+        return { ok: true, stale: true }
+      }
+      return { ok: false, reason: formatDenyReason(makeCooldownError(activeCooldown), host, route) }
+    }
     try {
       await dedupeRun(key, callerSignal, task)
       return { ok: true }

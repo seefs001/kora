@@ -21,6 +21,59 @@ const LS_TOOLS = new Set(['ls', 'list_dir'])
 const FIND_TOOLS = new Set(['find', 'find_by_name', 'glob'])
 const GREP_TOOLS = new Set(['grep', 'grep_search'])
 const BASH_TOOLS = new Set(['bash', 'run_command'])
+const CODEMODE_TOOL_RE = /^(?:.*__)?(?:dsh_)?codemode$/i
+const MAX_CODEMODE_INTENTS = 24
+
+const TAIL_COLON_RE = /^(.*):(?:tail=|-)(0*[1-9]\d*)$/u
+const CONFLICTS_RE = /^(.*):conflicts$/iu
+const RANGE_LIST_RE = /^(.*):(\d+(?:-\d*)?(?:,\d+(?:-\d*)?)*)$/u
+const JSON_QUERY_RE = /^(.*)(?:\?|:)(\$(?:\.[A-Za-z0-9_$-]+|\[\d+\]|\[\*\])*)$/u
+
+function isWindowsDrivePrefix(base) {
+  return /^[A-Za-z]$/u.test(base)
+}
+
+function isValidLineRangeSpec(spec) {
+  const parts = spec.split(',')
+  if (parts.length === 0) return false
+  for (const part of parts) {
+    const dash = part.indexOf('-')
+    if (dash === -1) {
+      const n = Number(part)
+      if (!Number.isInteger(n) || n < 1) return false
+      continue
+    }
+    const start = Number(part.slice(0, dash))
+    const rawEnd = part.slice(dash + 1)
+    if (!Number.isInteger(start) || start < 1) return false
+    if (rawEnd === '') continue
+    const end = Number(rawEnd)
+    if (!Number.isInteger(end) || end < start) return false
+  }
+  return true
+}
+
+export function stripReadInlineSelector(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath) return rawPath
+  const jsonMatch = JSON_QUERY_RE.exec(rawPath)
+  if (jsonMatch && jsonMatch[1] && !isWindowsDrivePrefix(jsonMatch[1])) {
+    return jsonMatch[1]
+  }
+  const conflictMatch = CONFLICTS_RE.exec(rawPath)
+  if (conflictMatch && conflictMatch[1] && !isWindowsDrivePrefix(conflictMatch[1])) {
+    return conflictMatch[1]
+  }
+  const tailMatch = TAIL_COLON_RE.exec(rawPath)
+  if (tailMatch && tailMatch[1] && !isWindowsDrivePrefix(tailMatch[1])) {
+    const count = Number(tailMatch[2])
+    if (Number.isInteger(count) && count > 0) return tailMatch[1]
+  }
+  const rangeMatch = RANGE_LIST_RE.exec(rawPath)
+  if (rangeMatch && rangeMatch[1] && !isWindowsDrivePrefix(rangeMatch[1])) {
+    if (isValidLineRangeSpec(rangeMatch[2])) return rangeMatch[1]
+  }
+  return rawPath
+}
 
 const SHELL_GREP_CMDS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'ag'])
 const SHELL_PATTERN_FLAGS = new Set(['-e', '--regexp'])
@@ -125,8 +178,7 @@ function extractRelativeSegments(rawPath, roRoot) {
   return parts
 }
 
-export function parseGitHubFsPath(rawPath, roRoot, allowedHosts) {
-  const segments = extractRelativeSegments(rawPath, roRoot)
+function parseGitHubFsSegments(segments, allowedHosts) {
   if (segments === null) return null
   if (segments.length === 0) return { kind: 'root' }
   if (segments.length === 1 && segments[0] === '_SCHEMA.md') return { kind: 'schema' }
@@ -234,6 +286,14 @@ export function parseGitHubFsPath(rawPath, roRoot, allowedHosts) {
   }
 
   return null
+}
+
+export function parseGitHubFsPath(rawPath, roRoot, allowedHosts) {
+  const direct = parseGitHubFsSegments(extractRelativeSegments(rawPath, roRoot), allowedHosts)
+  if (direct !== null) return direct
+  const stripped = stripReadInlineSelector(rawPath)
+  if (typeof stripped !== 'string' || stripped === rawPath) return null
+  return parseGitHubFsSegments(extractRelativeSegments(stripped, roRoot), allowedHosts)
 }
 
 function resolveCandidatePath(raw, cwd) {
@@ -468,6 +528,30 @@ function dedupeIntents(intents) {
   return out
 }
 
+function extractCodemodeStringCandidates(code) {
+  const bindings = new Map()
+  const assignRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(['"`])([^'"`\r\n]{1,512})\2/g
+  for (const m of code.matchAll(assignRe)) {
+    if (!m[3].includes('${')) bindings.set(m[1], m[3])
+  }
+  const candidates = []
+  const literalRe = /(['"`])([^'"`\r\n]{1,1024})\1/g
+  for (const m of code.matchAll(literalRe)) {
+    let raw = m[2]
+    if (m[1] === '`' && raw.includes('${')) {
+      let unresolved = false
+      raw = raw.replace(/\$\{\s*([A-Za-z_$][\w$]*)\s*\}/g, (_, name) => {
+        if (bindings.has(name)) return bindings.get(name)
+        unresolved = true
+        return ''
+      })
+      if (unresolved || raw.includes('${')) continue
+    }
+    if (raw) candidates.push(raw)
+  }
+  return candidates
+}
+
 export function extractReadIntents(toolName, args, cwd, roRoot) {
   if (typeof toolName !== 'string' || !toolName || typeof roRoot !== 'string' || !roRoot) return []
   const normalizedRoot = path.resolve(roRoot)
@@ -475,9 +559,33 @@ export function extractReadIntents(toolName, args, cwd, roRoot) {
 
   if (READ_TOOLS.has(toolName)) {
     const raw = readStringArg(args, ['file_path', 'path', 'filePath', 'Path'])
-    const resolved = resolveCandidatePath(raw, resolvedCwd)
+    const stripped = stripReadInlineSelector(raw)
+    const resolved = resolveCandidatePath(stripped, resolvedCwd)
     if (!resolved || !isWithinDir(normalizedRoot, resolved)) return []
     return [{ op: 'read', path: resolved }]
+  }
+
+  if (CODEMODE_TOOL_RE.test(toolName)) {
+    const code = typeof args === 'string'
+      ? args
+      : readStringArg(args, ['code', 'script', 'source'])
+    if (!code) return []
+    const rootPosix = normalizedRoot.replaceAll('\\', '/')
+    if (!code.includes('ro/github') && !code.includes(normalizedRoot) && !code.includes(rootPosix)) {
+      return []
+    }
+    const intents = []
+    for (const candidate of extractCodemodeStringCandidates(code)) {
+      if (!candidate.includes('ro/github') && !candidate.includes(normalizedRoot) && !candidate.includes(rootPosix)) {
+        continue
+      }
+      const stripped = stripReadInlineSelector(candidate.trim())
+      const resolved = resolveCandidatePath(stripped, resolvedCwd)
+      if (!resolved || !isWithinDir(normalizedRoot, resolved) || resolved === normalizedRoot) continue
+      intents.push({ op: 'read', path: resolved })
+      if (intents.length >= MAX_CODEMODE_INTENTS) break
+    }
+    return dedupeIntents(intents)
   }
 
   if (LS_TOOLS.has(toolName)) {

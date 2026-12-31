@@ -4,14 +4,19 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { Button, Switch } = require('@deepseek-ai/dsh-client-ui-primitives')
+    const { Button, SegmentedControl, Switch } = require('@deepseek-ai/dsh-client-ui-primitives')
 
     const PAGE_DICTS = {
       en: {
         cfgTitle: 'GitHub',
-        cfgHint: 'Configure allowed hosts and owner-approved PR write safety.',
+        cfgHint: 'Configure allowed hosts, chat preview behavior, and owner-approved PR write safety.',
         cfgHosts: 'Allowed hosts',
         cfgFormat: 'Enter one hostname per line, or separate them with commas.',
+        cfgChatPreviewTitle: 'Chat link previews',
+        cfgChatPreviewHint: 'Show compact cards for GitHub Issues, PRs, and security advisories mentioned in chat. Auto skips network requests during 1Password cooldown.',
+        cfgChatModeAuto: 'Auto',
+        cfgChatModeCached: 'Cached only',
+        cfgChatModeOff: 'Off',
         cfgWriteTitle: 'Owner-approved PR write actions',
         cfgWriteHint: 'Allow PR comment, review, merge, and rerun actions only after explicit owner approval (never exposed as LLM tools). Turn off as a hard circuit breaker.',
         cfgAccounts: 'Expected GitHub account per host',
@@ -24,9 +29,14 @@ window.__ModuleLoader__.load({
       },
       zh: {
         cfgTitle: 'GitHub',
-        cfgHint: '配置允许的 GitHub 主机及受主人审批保护的 PR 写操作安全项。',
+        cfgHint: '配置允许的 GitHub 主机、对话内预览模式及受主人审批保护的 PR 写操作安全项。',
         cfgHosts: '允许的主机',
         cfgFormat: '每行填写一个主机名，或用逗号分隔。',
+        cfgChatPreviewTitle: '对话内 GitHub 预览卡片',
+        cfgChatPreviewHint: '在对话中为 GitHub Issue、PR 与安全公告展示紧凑预览卡。选择“自动”时在 1Password 冷却期内不会弹窗。',
+        cfgChatModeAuto: '自动',
+        cfgChatModeCached: '仅缓存',
+        cfgChatModeOff: '关闭',
         cfgWriteTitle: '允许主人审批的 PR 写操作',
         cfgWriteHint: '仅在主人显式点击确认后允许执行 PR 评论、审阅、合入与重跑 CI（绝不暴露为模型工具）；关闭可作为硬断路器。',
         cfgAccounts: '按主机锁定预期 GitHub 账号',
@@ -38,6 +48,8 @@ window.__ModuleLoader__.load({
         cfgInvalid: '无法确认配置响应。',
       },
     }
+
+    const normalizePreviewMode = raw => (raw === 'cached' || raw === 'off' ? raw : 'auto')
 
     const formatAccountsMap = map => {
       if (!map || typeof map !== 'object' || Array.isArray(map)) return ''
@@ -68,6 +80,7 @@ window.__ModuleLoader__.load({
       const [text, setText] = React.useState('')
       const [accountsText, setAccountsText] = React.useState('')
       const [enableWrite, setEnableWrite] = React.useState(true)
+      const [chatPreviewMode, setChatPreviewMode] = React.useState('auto')
       const [savedSnap, setSavedSnap] = React.useState(null)
       const [attempt, setAttempt] = React.useState(0)
       const [loading, setLoading] = React.useState(true)
@@ -78,6 +91,7 @@ window.__ModuleLoader__.load({
         hosts.join('\n') !== savedSnap.hosts
         || enableWrite !== savedSnap.enableWrite
         || normAccountsStr !== savedSnap.accounts
+        || chatPreviewMode !== savedSnap.chatPreviewMode
       )
       const [busy, setBusy] = React.useState(false)
       const [status, setStatus] = React.useState({ tone: '', text: '' })
@@ -92,6 +106,7 @@ window.__ModuleLoader__.load({
           hosts: values.join('\n'),
           enableWrite: json.value.enableWriteActions !== false,
           accounts: formatAccountsMap(json.value.expectedAccountByHost),
+          chatPreviewMode: normalizePreviewMode(json.value.chatPreviewMode),
         }
       }
 
@@ -106,6 +121,7 @@ window.__ModuleLoader__.load({
             setText(saved.hosts)
             setEnableWrite(saved.enableWrite)
             setAccountsText(saved.accounts)
+            setChatPreviewMode(saved.chatPreviewMode)
           })
           .catch(() => { if (active) setSavedSnap(null) })
           .finally(() => { if (active) setLoading(false) })
@@ -124,6 +140,7 @@ window.__ModuleLoader__.load({
               hosts,
               enableWriteActions: enableWrite,
               expectedAccountByHost,
+              chatPreviewMode,
             }),
           })
           const saved = await readConfig(res)
@@ -131,6 +148,10 @@ window.__ModuleLoader__.load({
           setText(saved.hosts)
           setEnableWrite(saved.enableWrite)
           setAccountsText(saved.accounts)
+          setChatPreviewMode(saved.chatPreviewMode)
+          if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('dsh-github-panel:config-changed', { detail: { chatPreviewMode: saved.chatPreviewMode } }))
+          }
           setStatus({ tone: 'ok', text: t('cfgSaved') })
         } catch (err) {
           setStatus({ tone: 'err', text: t('cfgFailed') + (err instanceof Error ? err.message : String(err)) })
@@ -138,6 +159,12 @@ window.__ModuleLoader__.load({
           setBusy(false)
         }
       }
+
+      const previewOptions = [
+        { value: 'auto', label: t('cfgChatModeAuto') },
+        { value: 'cached', label: t('cfgChatModeCached') },
+        { value: 'off', label: t('cfgChatModeOff') },
+      ]
 
       return h('div', { className: 'ghp-cfg' },
         h('header', { className: 'ghp-cfg-header' },
@@ -158,6 +185,29 @@ window.__ModuleLoader__.load({
               t('cfgLoadFailed'), ' ',
               h(Button, { size: 'sm', variant: 'outline', onClick: () => setAttempt(n => n + 1) }, t('retry'))),
             status.text && h('span', { className: status.tone === 'err' ? 'ghp-cfg-err' : 'ghp-cfg-ok', role: status.tone === 'err' ? 'alert' : 'status' }, status.text))),
+        h('section', { className: 'ghp-cfg-group' },
+          h('div', { className: 'ghp-cfg-card' },
+            h('div', { className: 'ghp-cfg-row' },
+              h('div', { className: 'ghp-cfg-row-copy' },
+                h('div', { className: 'ghp-cfg-row-title' }, t('cfgChatPreviewTitle')),
+                h('div', { className: 'ghp-cfg-hint' }, t('cfgChatPreviewHint'))),
+              SegmentedControl
+                ? h(SegmentedControl, {
+                    id: 'ghp-cfg-chat-preview',
+                    value: chatPreviewMode,
+                    options: previewOptions,
+                    label: t('cfgChatPreviewTitle'),
+                    disabled: savedSnap === null || busy,
+                    onChange: next => { setChatPreviewMode(normalizePreviewMode(next)); setStatus({ tone: '', text: '' }) },
+                  })
+                : h('div', { className: 'ghp-cfg-seg', role: 'group', 'aria-label': t('cfgChatPreviewTitle') },
+                    previewOptions.map(opt => h(Button, {
+                      key: opt.value,
+                      size: 'sm',
+                      variant: chatPreviewMode === opt.value ? 'primary' : 'outline',
+                      disabled: savedSnap === null || busy,
+                      onClick: () => { setChatPreviewMode(opt.value); setStatus({ tone: '', text: '' }) },
+                    }, opt.label)))))),
         h('section', { className: 'ghp-cfg-group' },
           h('div', { className: 'ghp-cfg-card' },
             h('div', { className: 'ghp-cfg-row' },

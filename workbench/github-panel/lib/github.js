@@ -166,7 +166,48 @@ export async function resolveCliExecutable(command, options = {}) {
   return resolved
 }
 
+let ghCooldownProvider = null
+
+function isGhCommand(command) {
+  return typeof command === 'string' && /(?:^|[\\/])gh(?:\.exe)?$/i.test(command.trim())
+}
+
+export function setGhCooldownProvider(provider) {
+  const fn = typeof provider === 'function' ? provider : null
+  ghCooldownProvider = fn
+  return () => {
+    if (ghCooldownProvider === fn) ghCooldownProvider = null
+  }
+}
+
+export function assertGhNotInCooldown(deps = {}) {
+  const provider = typeof deps?.getCooldownSnapshot === 'function'
+    ? deps.getCooldownSnapshot
+    : ghCooldownProvider
+  if (!provider) return
+  const snap = provider()
+  const cooldown = snap && typeof snap === 'object' && 'cooldown' in snap ? snap.cooldown : snap
+  if (!cooldown?.active) return
+  const untilMs = typeof cooldown.untilMs === 'number' ? cooldown.untilMs : 0
+  const remainingSec = Math.max(
+    1,
+    untilMs > 0
+      ? Math.ceil(Math.max(0, untilMs - Date.now()) / 1000)
+      : (typeof cooldown.remainingSec === 'number' && cooldown.remainingSec > 0 ? Math.ceil(cooldown.remainingSec) : 1),
+  )
+  const message = `1Password authorization was recently cancelled; cooling down (${remainingSec}s)`
+  const err = new Error(message)
+  err.code = 'GH_AUTH_COOLDOWN'
+  err.authState = 'cooldown'
+  err.cooldownSeconds = remainingSec
+  err.stderr = message
+  throw err
+}
+
 export async function execResolvedCli(command, args, execOptions = {}, deps = {}) {
+  if (isGhCommand(command)) {
+    assertGhNotInCooldown(deps)
+  }
   const {
     execFile: execFileFn = execFileAsync,
     resolveExecutable = resolveCliExecutable,

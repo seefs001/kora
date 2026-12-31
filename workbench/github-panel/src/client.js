@@ -4,14 +4,13 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const {
-      Button, CodeBlock, HoverCard, HoverCardGroup, Menu, StateDot, Tooltip, writeClipboard,
-      IconCheckCircleOutlineRegular, IconChecklistOutlineRegular, IconChevronDownOutlineRegular,
+      Button, CodeBlock, DisclosureRow, HoverCard, HoverCardGroup, InspectButton, Menu, ReferenceChip, StateDot, Tag, TextShimmer, Tooltip, writeClipboard,
+      IconBranchOutlineRegular, IconCheckCircleOutlineRegular, IconChecklistOutlineRegular, IconChevronDownOutlineRegular,
       IconCloseOutlineRegular, IconCopyOutlineRegular, IconEllipsisOutlineRegular,
       IconEyeOffOutlineRegular, IconGoalOutlineRegular, IconLinkOutlineRegular, IconPinOutlineRegular,
       IconPlusOutlineRegular, IconRefreshOutlineRegular, IconRightUpOutlineRegular,
       IconSparkleRegular, IconWarningTriangleOutlineRegular,
     } = require('@deepseek-ai/dsh-client-ui-primitives')
-
     async function copyToClipboard(text) {
       if (typeof writeClipboard === 'function') {
         try { return (await writeClipboard(text)) !== false } catch {}
@@ -40,7 +39,49 @@ window.__ModuleLoader__.load({
         if (typeof HTMLElement !== 'undefined' && active instanceof HTMLElement) active.focus({ preventScroll: true })
       }
     }
-
+    const GHSA_P = 'GHSA-[2-9cfghjmpqrvwx]{4}-[2-9cfghjmpqrvwx]{4}-[2-9cfghjmpqrvwx]{4}'
+    const CHAT_PRECHECK_RE = new RegExp(`https?://[^\\s/]+/[^\\s]+/(?:issues|pull|security/advisories)/|https?://[^\\s/]+/advisories/GHSA-|\\b${GHSA_P}\\b|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9]\\d*`, 'i')
+    const USER_GH_RE = new RegExp(`https?://[a-z0-9.-]+/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:issues|pull)/([1-9]\\d{0,9})(?![0-9A-Za-z_-])|https?://[a-z0-9.-]+/(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/security/)?advisories/(${GHSA_P})(?![A-Za-z0-9_-])|(${GHSA_P})(?![A-Za-z0-9_-])|([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}#[1-9]\\d{0,9})(?![0-9A-Za-z_-])`, 'gi')
+    const isInsideFence = (text, pos) => {
+      let fence = null, idx = 0
+      while (idx < pos) {
+        const nl = text.indexOf('\n', idx), end = nl < 0 ? text.length : nl
+        if (end >= pos) break
+        const tr = text.slice(idx, end).trimStart()
+        if (!fence) { const o = /^(`{3,}|~{3,})/.exec(tr); if (o) fence = { ch: o[1][0], len: o[1].length } }
+        else if (new RegExp(`^${fence.ch}{${fence.len},}\\s*$`).test(tr)) fence = null
+        idx = end + 1
+      }
+      return Boolean(fence)
+    }
+    const userGitHubRule = {
+      id: 'github-chat-ref', order: 45,
+      match(text, from) {
+        USER_GH_RE.lastIndex = from
+        for (let m = USER_GH_RE.exec(text); m; m = USER_GH_RE.exec(text)) {
+          if (isInsideFence(text, m.index)) continue
+          if (m[4] && m.index > 0 && /[A-Za-z0-9_./:-]/.test(text[m.index - 1])) continue
+          if (m[5] && m.index > 0 && /[A-Za-z0-9_./:@-]/.test(text[m.index - 1])) continue
+          const label = m[1] ? `${m[1]}#${m[2]}` : (m[3] || m[4] ? `GHSA-${(m[3] || m[4]).slice(5).toLowerCase()}` : m[5])
+          return { id: 'github-chat-ref', start: m.index, end: m.index + m[0].length, data: { label, raw: m[0] } }
+        }
+        return undefined
+      },
+    }
+    const turnHasChatGitHubRef = (snap, turnNum) => {
+      const keys = snap?.locations?.getTurn?.(turnNum)
+      if (!Array.isArray(keys)) return false
+      for (const k of keys) {
+        const n = snap.nodes?.get?.(k)
+        if (!n?.data) continue
+        if (n.kind === 'user') {
+          const c = n.data.content
+          if (typeof c === 'string' && CHAT_PRECHECK_RE.test(c)) return true
+          if (Array.isArray(c) && c.some(p => p?.type === 'text' && typeof p.text === 'string' && CHAT_PRECHECK_RE.test(p.text))) return true
+        } else if (n.kind === 'assistant-step' && Array.isArray(n.data.blocks) && n.data.blocks.some(b => b?.kind === 'text' && typeof b.text === 'string' && CHAT_PRECHECK_RE.test(b.text))) return true
+      }
+      return false
+    }
     const NS = 'githubPanel'
     const SECTION_ID = 'github'
     const CHANNEL_NAME = 'dsh-github-panel'
@@ -51,8 +92,6 @@ window.__ModuleLoader__.load({
     const PR_FOLD_LIMIT = 3
     const ISSUE_FOLD_LIMIT = 3
     const PROGRESS_SEP = '\u2002·\u2002'
-
-
     const DICTS = {
       en: {
         sectionTitle: 'GitHub',
@@ -265,7 +304,6 @@ window.__ModuleLoader__.load({
         boardTaskFailed: '创建看板任务失败',
       },
     }
-
     const IconGitHub = ({ size = 16, className }) => h('svg', {
       width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
       strokeWidth: 1, strokeLinecap: 'round', strokeLinejoin: 'round', className, 'aria-hidden': true,
@@ -273,7 +311,6 @@ window.__ModuleLoader__.load({
       vectorEffect: 'non-scaling-stroke',
       d: 'M6 14.5v-2.6c-1.3.4-2.3.1-3-1.1-.4-.7-.7-.9-1.2-1.1M10 14.5v-2.7c0-.7-.2-1.2-.6-1.6 2-.2 4.4-.9 4.4-4.1 0-1-.3-1.8-1-2.5.2-.7.2-1.5-.1-2.2-.9 0-2 .5-2.8 1A8 8 0 0 0 6 2.4c-.8-.5-1.9-1-2.8-1-.3.7-.3 1.5-.1 2.2-.7.7-1 1.5-1 2.5 0 3.2 2.4 3.9 4.4 4.1-.4.4-.5 1-.5 1.7',
     }))
-
     const IconPullRequest = ({ size = 14, merged = false, className }) => h('svg', {
       width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
       strokeWidth: 1, strokeLinecap: 'round', strokeLinejoin: 'round', className, 'aria-hidden': true,
@@ -284,7 +321,6 @@ window.__ModuleLoader__.load({
     merged
       ? h('path', { d: 'M4.5 5v6M4.5 5.2c0 2.8 7 2.3 7 5.8' })
       : h('path', { d: 'M4.5 5v6M11.5 11V6.5a2 2 0 0 0-2-2H8M9.5 3 8 4.5 9.5 6' }))
-
     const IconIssue = ({ size = 14, closed = false, className }) => closed
       ? h(IconCheckCircleOutlineRegular, { size, className })
       : h('svg', {
@@ -293,19 +329,16 @@ window.__ModuleLoader__.load({
       },
       h('circle', { cx: 8, cy: 8, r: 5.75 }),
       h('circle', { cx: 8, cy: 8, r: 1.25, fill: 'currentColor', stroke: 'none' }))
-
     const IconTag = ({ size = 14, className }) => h('svg', {
       width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
       strokeWidth: 1, strokeLinecap: 'round', strokeLinejoin: 'round', className, 'aria-hidden': true,
     },
     h('path', { d: 'M2.75 8.2V3.75a1 1 0 0 1 1-1H8.2l5.05 5.05a1 1 0 0 1 0 1.4l-4.05 4.05a1 1 0 0 1-1.4 0L2.75 8.2z' }),
     h('circle', { cx: 5.75, cy: 5.75, r: 0.9, fill: 'currentColor', stroke: 'none' }))
-
     function normalizeUrlForMatch(raw) {
       if (typeof raw !== 'string') return ''
       return raw.trim().replace(/[?#].*$/, '').replace(/\/+$/, '').toLowerCase()
     }
-
     function fmt(template, vars = {}) {
       let out = String(template ?? '')
       for (const [key, value] of Object.entries(vars)) {
@@ -313,7 +346,6 @@ window.__ModuleLoader__.load({
       }
       return out
     }
-
     function formatAgo(iso, t) {
       if (!iso) return ''
       const ms = Date.parse(iso)
@@ -327,20 +359,17 @@ window.__ModuleLoader__.load({
       const days = Math.floor(hours / 24)
       return fmt(t('daysAgo'), { n: days })
     }
-
     function formatCount(n) {
       if (typeof n !== 'number' || !Number.isFinite(n)) return ''
       if (n >= 10_000) return `${(n / 1000).toFixed(0)}k`
       if (n >= 1_000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`
       return String(n)
     }
-
     function splitRepoName(fullName) {
       const idx = fullName.indexOf('/')
       if (idx <= 0 || idx === fullName.length - 1) return { owner: '', name: fullName }
       return { owner: fullName.slice(0, idx), name: fullName.slice(idx + 1) }
     }
-
     function dotStateForCheck(state) {
       const s = String(state || '').toUpperCase()
       if (s === 'SUCCESS') return 'done'
@@ -348,24 +377,20 @@ window.__ModuleLoader__.load({
       if (s === 'PENDING' || s === 'EXPECTED') return 'ongoing'
       return 'idle'
     }
-
     function prDotState(pr) {
       if (pr.state === 'MERGED') return 'done'
       if (pr.state === 'CLOSED' || pr.isDraft) return 'idle'
       if (pr.checksState) return dotStateForCheck(pr.checksState)
       return 'done'
     }
-
     function prIconClassFor(pr) {
       if (pr.state === 'MERGED') return 'ghp-icon-merged'
       if (pr.state === 'CLOSED') return 'ghp-icon-closed'
       return pr.isDraft ? 'ghp-icon-draft' : 'ghp-icon-open'
     }
-
     function issueIconClassFor(issue) {
       return issue.state === 'CLOSED' ? 'ghp-icon-closed' : 'ghp-icon-open'
     }
-
     function labelForCheck(state, t) {
       const s = String(state || '').toUpperCase()
       if (s === 'SUCCESS') return t('statusSuccess')
@@ -373,7 +398,6 @@ window.__ModuleLoader__.load({
       if (s === 'PENDING' || s === 'EXPECTED') return t('statusRunning')
       return state
     }
-
     function itemStatusInfo(item, t) {
       if (item.kind === 'pr') {
         if (item.state === 'MERGED') return { state: 'done', label: t('merged') }
@@ -385,23 +409,19 @@ window.__ModuleLoader__.load({
       if (item.state === 'CLOSED') return { state: 'idle', label: t('closed') }
       return { state: 'done', label: t('open') }
     }
-
     function openExternal(url) {
       if (typeof url !== 'string' || !/^https?:\/\//.test(url)) return
       window.open(url, '_blank', 'noopener,noreferrer')
     }
-
     const EMPTY_OVERVIEW = Object.freeze({ loading: false, loaded: false, data: null, error: null, fetchedAt: 0 })
     const noopOverviewSubscribe = () => () => {}
     const getEmptyOverview = () => EMPTY_OVERVIEW
-
     function createStoreRegistry() {
       const stores = new Map()
       let channel = null
       try {
         if (typeof BroadcastChannel === 'function') channel = new BroadcastChannel(CHANNEL_NAME)
       } catch {}
-
       function ensureStore(sessionId) {
         let store = stores.get(sessionId)
         if (store) return store
@@ -412,7 +432,6 @@ window.__ModuleLoader__.load({
         let gen = 0
         let linkRevision = 0
         let refreshLinksAfterLoad = false
-
         const emit = () => { for (const fn of listeners) fn() }
         const set = patch => {
           snapshot = { ...snapshot, ...patch }
@@ -450,7 +469,6 @@ window.__ModuleLoader__.load({
           }
           return value
         }
-
         async function fetchOverview(force = false, cwdHint) {
           if (cwdHint !== undefined) lastCwdKey = cwdHint
           if (inflight && !force) return inflight
@@ -491,7 +509,6 @@ window.__ModuleLoader__.load({
           inflight = promise
           return promise
         }
-
         store = {
           subscribe: fn => {
             listeners.add(fn)
@@ -530,7 +547,6 @@ window.__ModuleLoader__.load({
         }
         return store
       }
-
       const onChannelMessage = event => {
         const msg = event?.data
         const store = stores.get(msg?.sessionId)
@@ -538,7 +554,6 @@ window.__ModuleLoader__.load({
         if (msg?.type === 'refresh') void store?.refresh(false)
       }
       channel?.addEventListener('message', onChannelMessage)
-
       return {
         ensureStore,
         refreshSession(sessionId) {
@@ -564,9 +579,7 @@ window.__ModuleLoader__.load({
         },
       }
     }
-
     const DEFER_ENSURE_MS = 350
-
     function useOverview(registry, sessionId, cwdHint, activityKey, passive = false) {
       const store = React.useMemo(
         () => (sessionId ? registry.ensureStore(sessionId) : null),
@@ -593,12 +606,9 @@ window.__ModuleLoader__.load({
           if (timer !== null) clearTimeout(timer)
         }
       }, [store, cwdHint, passive])
-
       void activityKey
-
       return { snap, store }
     }
-
     function useActivityKey(useConversation, useSession) {
       const useReadConversation = typeof useConversation === 'function' ? useConversation : () => 0
       const nodeCount = useReadConversation(conv => {
@@ -609,7 +619,6 @@ window.__ModuleLoader__.load({
       const running = Boolean(useReadSession(s => s?.running))
       return `${nodeCount}:${running ? 1 : 0}`
     }
-
     function RowMenu({ label, entries, open, onOpenChange }) {
       const items = entries.map(entry => entry.separator ? { type: 'separator', id: entry.id } : entry.item)
       const onSelect = id => {
@@ -637,7 +646,6 @@ window.__ModuleLoader__.load({
         onSelect,
       })
     }
-
     function PanelRow({
       icon, content, detail, detailClass, meta, actions, menuLabel, menuEntries,
       onClick, hoverContent, busy = false, rowVariant = '',
@@ -646,7 +654,6 @@ window.__ModuleLoader__.load({
       const [onTrailing, setOnTrailing] = React.useState(false)
       const hasInlineActions = Boolean(actions)
       const hasMenu = Array.isArray(menuEntries) && menuEntries.length > 0
-
       const rowEl = h('div', {
         'data-session-panel-row': '',
         'data-ghp-row': rowVariant || '',
@@ -682,7 +689,6 @@ window.__ModuleLoader__.load({
         open: menuOpen,
         onOpenChange: setMenuOpen,
       })))
-
       if (!hoverContent) return rowEl
       return h(HoverCard, {
         grouped: true,
@@ -694,10 +700,8 @@ window.__ModuleLoader__.load({
         content: hoverContent,
       })
     }
-
     const mi = (id, label, Icon, run) => ({ item: { id, label, icon: h(Icon, { size: 14 }) }, run })
     const mSep = id => ({ separator: true, id })
-
     function TipIconBtn({ label, icon, onClick, className = 'ghp-icon-btn', disabled, expanded, stop = true }) {
       return h(Tooltip, { label, side: 'bottom', align: 'end', delayMs: 500, portal: true },
         h('button', {
@@ -712,13 +716,11 @@ window.__ModuleLoader__.load({
           },
         }, icon))
     }
-
     function itemIconEl(item) {
       return item.kind === 'pr'
         ? h(IconPullRequest, { size: 14, merged: item.state === 'MERGED', className: prIconClassFor(item) })
         : h(IconIssue, { size: 14, closed: item.state === 'CLOSED', className: issueIconClassFor(item) })
     }
-
     function GroupHeader({ title, count, open, onToggle, externalLabel, onExternal, action }) {
       return h('div', { className: 'ghp-subhead' },
         h('button', {
@@ -740,14 +742,12 @@ window.__ModuleLoader__.load({
           onClick: onExternal,
         }))
     }
-
     function itemRefKey(item, remote, fullName) {
       if (item?.refKey) return item.refKey
       const host = item?.host || remote?.host || 'github.com'
       const repo = item?.fullName || fullName || ''
       return `item:${host}/${repo}#${item?.number}`
     }
-
     function toRefPayload(item, kind, remote, fullName) {
       const host = item.host || remote?.host || 'github.com'
       const repoFull = item.fullName || fullName || ''
@@ -764,15 +764,12 @@ window.__ModuleLoader__.load({
         },
       }
     }
-
     function mentionKeyOf(item) {
       return `${item.kind}:${item.fullName}:${item.number}`
     }
-
     const HIDDEN_MAP_KEY = 'dsh-github-panel:hidden-by-session.v1'
     const MAX_HIDDEN_SESSIONS = 64
     const prefStore = () => globalThis.__DSH_CLIENT_PREFS_API__ ?? (typeof localStorage !== 'undefined' ? localStorage : null)
-
     function readHiddenMap() {
       try {
         const parsed = JSON.parse(prefStore()?.getItem(HIDDEN_MAP_KEY) ?? '{}')
@@ -781,7 +778,6 @@ window.__ModuleLoader__.load({
         return {}
       }
     }
-
     function writeHiddenMap(map) {
       try {
         const keys = Object.keys(map)
@@ -795,7 +791,6 @@ window.__ModuleLoader__.load({
         prefStore()?.setItem(HIDDEN_MAP_KEY, JSON.stringify(trimmed))
       } catch {}
     }
-
     function readHiddenMentions(sessionId) {
       if (!sessionId) return new Set()
       const map = readHiddenMap()
@@ -819,7 +814,6 @@ window.__ModuleLoader__.load({
         return new Set()
       }
     }
-
     function writeHiddenMentions(sessionId, set) {
       if (!sessionId) return
       const map = readHiddenMap()
@@ -828,12 +822,10 @@ window.__ModuleLoader__.load({
       if (list.length > 0) map[sessionId] = list
       writeHiddenMap(map)
     }
-
     function citeTextForMention(item) {
       if (item.kind === 'pr') return `PR ${item.fullName}#${item.number}: ${item.title} (${item.url})`
       return `Issue ${item.fullName}#${item.number}: ${item.title} (${item.url})`
     }
-
     function agentPromptFor(kind, item, defaultFullName, t) {
       if (!item?.url) return null
       const repoRef = item.fullName || defaultFullName || ''
@@ -848,7 +840,6 @@ window.__ModuleLoader__.load({
         text: fmt(t('promptIssue'), { ref: `${repoRef}#${item.number}`, title: item.title, url: item.url }),
       }
     }
-
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
@@ -856,8 +847,9 @@ window.__ModuleLoader__.load({
           ctx.effect(() => ctx.locale.register(NS, lang, dict), `github-panel: ${lang}`)
         }
         const translate = ctx.locale.bind(NS)
-
         const registry = createStoreRegistry()
+        const inputActionsMap = new Map()
+        const getInputActions = sid => (sid ? inputActionsMap.get(sid) ?? null : null)
         let actionsApi = null
         let actionsPromise = null
         let pickerSessionId = null
@@ -874,17 +866,14 @@ window.__ModuleLoader__.load({
           registry.dispose()
           actionsApi?.clearHighlight?.()
         }, 'github-panel: store registry')
-
         const notify = (text, ok = true) => {
           try { ctx.get('contextMenus')?.notify?.(text, ok) } catch {}
         }
-
         const getTaskBoardBridge = () => {
           const host = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : null)
           const b = host?.[Symbol.for('dsh-plugins.task-board-bridge.v1')]
           return b && b.version === 1 && typeof b.operate === 'function' ? b : null
         }
-
         const findBoardTaskForUrl = url => {
           const target = normalizeUrlForMatch(url)
           if (!target) return null
@@ -900,7 +889,6 @@ window.__ModuleLoader__.load({
           }
           return null
         }
-
         const taskName = task => [task.ident, task.title].filter(Boolean).join(' · ')
         let pendingSource = null
         const sourceListeners = new Set()
@@ -929,22 +917,21 @@ window.__ModuleLoader__.load({
             return false
           }
         }
-        let subscribedNav
-        let unsubscribeNav
-        const panelNav = () => {
-          const nav = globalThis[Symbol.for('dsh-plugins.panel-nav.v1')]
-          if (nav?.subscribe && subscribedNav !== nav) {
-            unsubscribeNav?.()
-            unsubscribeNav = nav.subscribe('github-panel', returnToGitHub)
-            subscribedNav = nav
-          }
-          return nav
-        }
-        ctx.effect(() => {
-          panelNav()
-          return () => unsubscribeNav?.()
-        }, 'github-panel: task return')
-
+        const panelNav = () => ({
+          navigate(panelId, params = null) {
+            const layout = ctx.get('layout')
+            if (typeof layout?.navigatePanel !== 'function') return { handled: false }
+            void layout.navigatePanel(panelId, params && typeof params === 'object' ? { params } : undefined)
+            return { handled: true }
+          },
+        })
+        ctx.inject?.(['layout'], scope => {
+          if (typeof scope.layout?.registerPanelNavigator !== 'function') return
+          scope.effect(() => scope.layout.registerPanelNavigator('github-panel', target => {
+            const ok = returnToGitHub({ target: target?.params ?? null })
+            return { handled: Boolean(ok) }
+          }), 'github-panel: task return')
+        })
         const initActions = mod => {
           if (!actionsApi && typeof mod?.createActions === 'function') {
             actionsApi = mod.createActions({
@@ -976,7 +963,6 @@ window.__ModuleLoader__.load({
           }
           return actionsPromise ?? Promise.resolve(null)
         }
-
         async function handleBoardTask(source, item, expectedId, cwdHint, t, dismissOverlay) {
           const api = await loadActions().catch(() => null)
           if (!api?.handleBoardTask) {
@@ -985,7 +971,6 @@ window.__ModuleLoader__.load({
           }
           return await api.handleBoardTask(source, item, expectedId, cwdHint, t, dismissOverlay)
         }
-
         async function jumpToMention(sessionId, item, occurrenceIndex, dismissOverlay, t) {
           const api = await loadActions().catch(() => null)
           if (!api?.jumpToMention) {
@@ -994,12 +979,10 @@ window.__ModuleLoader__.load({
           }
           return await api.jumpToMention(sessionId, item, occurrenceIndex, dismissOverlay, t)
         }
-
         async function copyText(text, t) {
           const ok = await copyToClipboard(text)
           notify(t(ok ? 'copied' : 'copyFailed'), ok)
         }
-
         function insertReference(inputActions, text, t) {
           if (!inputActions) return
           const span = inputActions.captureInsertion()
@@ -1007,7 +990,6 @@ window.__ModuleLoader__.load({
           const ok = inputActions.insertText(`${lead}${text} `, { ...span, start: span.end })
           notify(t(ok ? 'cited' : 'citeBusy'), ok)
         }
-
         let drawerViews = null
         let drawerPromise = null
         const drawerListeners = new Set()
@@ -1063,13 +1045,11 @@ window.__ModuleLoader__.load({
           }, [active, views])
           return { views, failed }
         }
-
         function LazyChecksDrawer(props) {
           const { views, failed } = useDrawerViews(true)
           if (views) return h(views.ChecksDrawer, props)
           return h('div', { className: 'ghp-quiet', role: 'status' }, failed ? props.t('checksFailed') : props.t('checksLoading'))
         }
-
         let pageMod = null
         let pagePromise = null
         const pageListeners = new Set()
@@ -1101,12 +1081,16 @@ window.__ModuleLoader__.load({
           }, [attempt, mod])
           return { mod, failed, retry: () => setAttempt(n => n + 1) }
         }
-
         function GitHubSection({ sessionId, useProjection, useConversation, useSession, inputActions, dismissOverlay, renderFactorySlot, t }) {
           const useReadProjection = typeof useProjection === 'function' ? useProjection : () => undefined
           const cwd = useReadProjection('workingDirectory')
           const activityKey = useActivityKey(useConversation, useSession)
           const { snap, store } = useOverview(registry, sessionId, cwd, activityKey)
+          React.useEffect(() => {
+            if (!sessionId || !inputActions) return undefined
+            inputActionsMap.set(sessionId, inputActions)
+            return () => { if (inputActionsMap.get(sessionId) === inputActions) inputActionsMap.delete(sessionId) }
+          }, [sessionId, inputActions])
           const [linkedOpen, setLinkedOpen] = React.useState(true)
           const [mentionsOpen, setMentionsOpen] = React.useState(true)
           const [prsOpen, setPrsOpen] = React.useState(true)
@@ -1118,7 +1102,6 @@ window.__ModuleLoader__.load({
           const mentionCursorRef = React.useRef(new Map())
           const [checksKey, setChecksKey] = React.useState(null)
           const [, setBoardTick] = React.useState(0)
-
           React.useEffect(() => {
             let unsub = null
             let cancelled = false
@@ -1136,12 +1119,10 @@ window.__ModuleLoader__.load({
             if (!unsub && typeof queueMicrotask === 'function') queueMicrotask(() => { if (!unsub) attach() })
             return () => { cancelled = true; unsub?.() }
           }, [])
-
           const openPicker = () => {
             dismissOverlay?.()
             setPickerSession(sessionId)
           }
-
           React.useEffect(() => {
             setHiddenKeys(readHiddenMentions(sessionId))
             setIssuesOpenChoice(null)
@@ -1149,7 +1130,6 @@ window.__ModuleLoader__.load({
             if (pickerSessionId && pickerSessionId !== sessionId) setPickerSession(null)
             mentionCursorRef.current.clear()
           }, [sessionId])
-
           const sectionRef = React.useRef(null)
           const [returnLocation, setReturnLocation] = React.useState(null)
           React.useEffect(() => {
@@ -1183,14 +1163,12 @@ window.__ModuleLoader__.load({
             }
             setReturnLocation(null)
           }, [returnLocation, sessionId, snap.loaded, snap.loading, t])
-
           const toggleChecks = key => setChecksKey(current => current === key ? null : key)
           const checksButton = key => {
             const open = checksKey === key
             return h(TipIconBtn, { label: t(open ? 'hideChecks' : 'showChecks'), expanded: open, icon: h(IconChecklistOutlineRegular, { size: 14 }), onClick: () => toggleChecks(key) })
           }
           const checksMenuEntry = key => mi('checks', t(checksKey === key ? 'hideChecks' : 'showChecks'), IconChecklistOutlineRegular, () => toggleChecks(key))
-
           const locateMention = (key, item) => {
             const occurrences = Array.isArray(item?.occurrences) ? item.occurrences : []
             if (occurrences.length === 0) {
@@ -1201,7 +1179,6 @@ window.__ModuleLoader__.load({
             mentionCursorRef.current.set(key, (current + 1) % occurrences.length)
             void jumpToMention(sessionId, item, current, dismissOverlay, t)
           }
-
           const hideMention = item => {
             const k = mentionKeyOf(item)
             const next = new Set(hiddenKeys)
@@ -1220,7 +1197,6 @@ window.__ModuleLoader__.load({
               })
             } catch {}
           }
-
           const linkFromItem = async (item, kind, remote, fullName) => {
             if (!store) return
             try {
@@ -1230,7 +1206,6 @@ window.__ModuleLoader__.load({
               notify(err instanceof Error ? err.message : t('linkFailed'), false)
             }
           }
-
           const unlinkByKey = async refKey => {
             if (!store || !refKey) return
             try {
@@ -1240,7 +1215,6 @@ window.__ModuleLoader__.load({
               notify(err instanceof Error ? err.message : t('linkFailed'), false)
             }
           }
-
           const data = snap.data
           const linkedItems = data?.linkedItems ?? []
           const rawMentions = (data?.mentions ?? []).filter(item => !hiddenKeys.has(mentionKeyOf(item)))
@@ -1255,7 +1229,6 @@ window.__ModuleLoader__.load({
                   h(Button, { size: 'sm', variant: 'outline', icon: h(IconRefreshOutlineRegular, { size: 13 }), disabled: snap.loading, onClick: () => void store?.refresh(true) }, t('retry'))),
                 h('div', { className: 'ghp-notice-desc' }, snap.error)))
           }
-
           const linked = Boolean(data?.linked)
           const ready = linked && data.authState === 'ready'
           const remote = data.remote
@@ -1263,14 +1236,11 @@ window.__ModuleLoader__.load({
           const fullName = repo?.fullName || remote?.fullName || ''
           const repoUrl = repo?.url || remote?.url || ''
           const latestRelease = data.latestRelease
-
           const linkedKeySet = new Set(linkedItems.map(item => itemRefKey(item, remote, fullName).toLowerCase()))
           const mentions = rawMentions.filter(item => !linkedKeySet.has(itemRefKey(item, remote, fullName).toLowerCase()))
           const prs = (data.pullRequests ?? []).filter(pr => !linkedKeySet.has(itemRefKey({ ...pr, kind: 'pr' }, remote, fullName).toLowerCase()))
           const issues = (data.issues ?? []).filter(issue => !linkedKeySet.has(itemRefKey({ ...issue, kind: 'issue' }, remote, fullName).toLowerCase()))
-
           const renderDetails = details => renderFactorySlot('conversation.session.panel.details', details)
-
           const { owner: repoOwner, name: repoName } = splitRepoName(fullName)
           const branchLabel = remote?.branch || repo?.defaultBranch || ''
           const repoDetailParts = []
@@ -1279,7 +1249,6 @@ window.__ModuleLoader__.load({
           if (latestRelease?.tagName) repoDetailParts.push(latestRelease.tagName)
           if (repo?.isPrivate) repoDetailParts.push(t('private'))
           if (repo?.isArchived) repoDetailParts.push(t('archived'))
-
           const repoHoverLines = []
           if (repo?.description) repoHoverLines.push(repo.description)
           if (repo) {
@@ -1290,7 +1259,6 @@ window.__ModuleLoader__.load({
             const relAgo = latestRelease.publishedAt ? ` · ${fmt(t('published'), { ago: formatAgo(latestRelease.publishedAt, t) })}` : ''
             repoHoverLines.push(`${t('latestRelease')}: ${latestRelease.tagName}${relAgo}`)
           }
-
           const repoMenuEntries = [
             mi('link', t('linkItem'), IconLinkOutlineRegular, openPicker),
             mSep('sep-nav'),
@@ -1303,7 +1271,6 @@ window.__ModuleLoader__.load({
             mi('refresh', t('refresh'), IconRefreshOutlineRegular, () => void store?.refresh(true)),
             mi('copy', t('copyUrl'), IconCopyOutlineRegular, () => void copyText(repoUrl, t)),
           ]
-
           const repoRow = linked
             ? h(PanelRow, {
               icon: h(IconGitHub, { size: 15, className: 'ghp-icon-muted' }),
@@ -1333,7 +1300,6 @@ window.__ModuleLoader__.load({
                 : null,
             })
             : null
-
           const authIsIdle = data.authState === 'idle'
           const authIsCooldown = data.authState === 'cooldown'
           const authIsError = data.authState === 'error' || data.authState === 'not-found'
@@ -1344,7 +1310,6 @@ window.__ModuleLoader__.load({
                   : data.authState === 'rate-limited' ? t('rateLimited')
                     : data.authState === 'not-found' ? t('repoNotFound')
                       : t('loadFailed')
-
           const authNode = linked && !ready
             ? h('div', {
               role: 'status',
@@ -1377,7 +1342,6 @@ window.__ModuleLoader__.load({
                   }, t('installGh')))
                 : null)
             : null
-
           const renderWorkItem = (rawItem, mode) => {
             const isRepoPr = mode === 'pr'
             const isRepoIssue = mode === 'issue'
@@ -1400,9 +1364,7 @@ window.__ModuleLoader__.load({
             const locateLabel = occurrences.length > 1 ? fmt(t('locateMentionMulti'), { n: occurrences.length }) : t('locateMention')
             const prompt = agentPromptFor(kind, item, fullName, t)
             const ago = formatAgo(item.updatedAt, t)
-
             const iconEl = isRepoPr ? h(StateDot, { state: prDotState(item) }) : itemIconEl(item)
-
             const detailParts = []
             if (isRepoPr || isRepoIssue) {
               detailParts.push(`#${item.number}`)
@@ -1417,7 +1379,6 @@ window.__ModuleLoader__.load({
               if (occurrences.length > 1) detailParts.push(fmt(t('mentionCount'), { n: occurrences.length }))
             }
             const detailClass = !item.isDraft && checkDot === 'error' ? 'ghp-detail-err' : undefined
-
             const hoverLines = []
             const idLinePrefix = isRepoPr || isRepoIssue ? `#${item.number}` : `${itemFullName}#${item.number}`
             if (kind === 'pr') {
@@ -1437,14 +1398,12 @@ window.__ModuleLoader__.load({
               const countSuffix = occurrences.length > 1 ? ` · ${fmt(t('mentionCount'), { n: occurrences.length })}` : ''
               hoverLines.push(`${fmt(t('mentionQuote'), { speaker, snippet: latest.snippet })}${countSuffix}`)
             }
-
             const showCheckDotInMeta = (isLinked || isMention) && (checkDot === 'ongoing' || checkDot === 'error')
             const metaEl = (showCheckDotInMeta || ago)
               ? h(React.Fragment, null,
                 showCheckDotInMeta && h(StateDot, { state: checkDot, size: checkDot === 'ongoing' ? undefined : 8 }),
                 ago && h('span', null, ago))
               : null
-
             const locateBtn = occurrences.length > 0 && h(TipIconBtn, { label: locateLabel, icon: h(IconGoalOutlineRegular, { size: 14 }), onClick: () => locateMention(rowKey, item) })
             const unlinkBtn = isLinked && h(TipIconBtn, { label: t('unlinkItem'), icon: h(IconCloseOutlineRegular, { size: 14 }), onClick: () => void unlinkByKey(refKey) })
             const askBtn = (isRepoPr || isRepoIssue) && prompt && inputActions && h(TipIconBtn, { label: prompt.label, icon: h(IconSparkleRegular, { size: 14 }), onClick: () => insertReference(inputActions, prompt.text, t) })
@@ -1462,15 +1421,12 @@ window.__ModuleLoader__.load({
               icon: h(IconChecklistOutlineRegular, { size: 14 }),
               onClick: boardAction,
             })
-
             const actionsEl = (ciKey || locateBtn || boardBtn || unlinkBtn || askBtn)
               ? h(React.Fragment, null, ciKey && checksButton(ciKey), locateBtn, askBtn, boardBtn, unlinkBtn)
               : null
-
             const citeText = isRepoPr ? `PR #${item.number}: ${item.title} (${item.url})`
               : isRepoIssue ? `Issue #${item.number}: ${item.title} (${item.url})`
                 : citeTextForMention(item)
-
             const commonEntries = [
               ...(ciKey ? [checksMenuEntry(ciKey)] : []),
               ...(canBoardTask ? [mi('board-task', boardLabel, IconChecklistOutlineRegular, boardAction)] : []),
@@ -1493,7 +1449,6 @@ window.__ModuleLoader__.load({
                 ...commonEntries,
                 ...(isMention ? [mSep(`sep-hide-${rowKey}`), mi('hide', t('hideMention'), IconEyeOffOutlineRegular, () => hideMention(item))] : []),
               ]
-
             return h('li', { key: rowKey, 'data-ghp-row': rowKey, tabIndex: -1 },
               h(PanelRow, {
                 rowVariant: 'item',
@@ -1515,7 +1470,6 @@ window.__ModuleLoader__.load({
               }),
               ciKey && checksKey === ciKey && h(LazyChecksDrawer, { sessionId, pr: item, inputActions, t }))
           }
-
           const renderFold = (key, group, expanded, extra, onToggle) => {
             const label = expanded ? t('showLess') : fmt(t('showMore'), { n: extra })
             return h('li', { key }, renderFactorySlot('conversation.session.panel.fold', {
@@ -1525,25 +1479,18 @@ window.__ModuleLoader__.load({
               onToggle,
             }))
           }
-
           const issuesOpen = issuesOpenChoice ?? (linkedItems.length === 0 && mentions.length === 0 && prs.length === 0)
-
           const mentionFoldable = mentions.length > MENTION_FOLD_LIMIT + 1
           const shownMentions = mentionFoldable && !mentionsExpanded ? mentions.slice(0, MENTION_FOLD_LIMIT) : mentions
-
           const prFoldable = prs.length > PR_FOLD_LIMIT + 1
           const shownPrs = prFoldable && !prsExpanded ? prs.slice(0, PR_FOLD_LIMIT) : prs
-
           const issueFoldable = issues.length > ISSUE_FOLD_LIMIT + 1
           const shownIssues = issueFoldable && !issuesExpanded ? issues.slice(0, ISSUE_FOLD_LIMIT) : issues
-
           const hasListContent = linkedItems.length > 0 || mentions.length > 0 || prs.length > 0 || issues.length > 0
-
           return h('div', { className: 'ghp-section', 'data-github-panel': '', ref: sectionRef },
             h(HoverCardGroup, null,
               repoRow,
               authNode,
-
               linkedItems.length > 0
                 ? h(React.Fragment, null,
                   h(GroupHeader, {
@@ -1566,7 +1513,6 @@ window.__ModuleLoader__.load({
                   content: h('span', { className: 'ghp-link-trigger' }, t('linkItem')),
                   onClick: openPicker,
                 }),
-
               mentions.length > 0 && h(React.Fragment, null,
                 h(GroupHeader, {
                   title: t('mentioned'),
@@ -1577,7 +1523,6 @@ window.__ModuleLoader__.load({
                 mentionsOpen && h('ul', { className: 'ghp-list' },
                   ...shownMentions.map(item => renderWorkItem(item, 'mention')),
                   mentionFoldable && renderFold('mentions-fold', t('mentioned'), mentionsExpanded, mentions.length - MENTION_FOLD_LIMIT, () => setMentionsExpanded(v => !v)))),
-
               ready && prs.length > 0 && h(React.Fragment, null,
                 h(GroupHeader, {
                   title: t('pullRequests'),
@@ -1590,7 +1535,6 @@ window.__ModuleLoader__.load({
                 prsOpen && h('ul', { className: 'ghp-list' },
                   ...shownPrs.map(pr => renderWorkItem(pr, 'pr')),
                   prFoldable && renderFold('prs-fold', t('pullRequests'), prsExpanded, prs.length - PR_FOLD_LIMIT, () => setPrsExpanded(v => !v)))),
-
               ready && issues.length > 0 && h(React.Fragment, null,
                 h(GroupHeader, {
                   title: t('issues'),
@@ -1603,7 +1547,6 @@ window.__ModuleLoader__.load({
                 issuesOpen && h('ul', { className: 'ghp-list' },
                   ...shownIssues.map(issue => renderWorkItem(issue, 'issue')),
                   issueFoldable && renderFold('issues-fold', t('issues'), issuesExpanded, issues.length - ISSUE_FOLD_LIMIT, () => setIssuesExpanded(v => !v)))),
-
               ready && !hasListContent && latestRelease && h(PanelRow, {
                 icon: h(IconTag, { size: 14, className: 'ghp-icon-muted' }),
                 content: latestRelease.name && latestRelease.name !== latestRelease.tagName
@@ -1622,10 +1565,8 @@ window.__ModuleLoader__.load({
                   facts: latestRelease.publishedAt ? [{ kind: 'duration', label: formatAgo(latestRelease.publishedAt, t) }] : [],
                 }),
               }),
-
               ready && !hasListContent && !latestRelease && h('div', { className: 'ghp-quiet' }, t('emptySection'))))
         }
-
         function LinkPickerHost({ t }) {
           const sid = React.useSyncExternalStore(subscribePicker, () => pickerSessionId, () => null)
           const { snap, store } = useOverview(registry, sid, undefined, undefined, true)
@@ -1640,7 +1581,6 @@ window.__ModuleLoader__.load({
           if (!active || !views) return null
           return h(views.LinkPickerModal, { data: snap.data, store, onClose: () => setPickerSession(null), t })
         }
-
         function GitHubSectionActions({ sessionId, t }) {
           const { snap } = useOverview(registry, sessionId, undefined, undefined, true)
           const data = snap.data
@@ -1679,7 +1619,6 @@ window.__ModuleLoader__.load({
           const text = parts.join(PROGRESS_SEP)
           return h('span', { className: 'ghp-progress', title: text }, text)
         }
-
         function ConfigPanelLoader(props) {
           const { mod, failed, retry } = usePageMod()
           const locale = React.useSyncExternalStore(subscribeLocale, readLocale, () => 'en')
@@ -1688,7 +1627,6 @@ window.__ModuleLoader__.load({
             props.t(failed ? 'cfgLoadFailed' : 'cfgLoading'),
             failed && h(Button, { size: 'sm', variant: 'outline', onClick: retry }, props.t('retry')))
         }
-
         function LazyConfigPanel(props) {
           const locale = React.useSyncExternalStore(subscribeLocale, readLocale, () => 'en')
           if (!pageMod && typeof require.syncChunk === 'function') {
@@ -1697,7 +1635,6 @@ window.__ModuleLoader__.load({
           if (pageMod) return h(pageMod.ConfigPanel, { ...props, locale })
           return h(ConfigPanelLoader, props)
         }
-
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'github-panel',
@@ -1719,7 +1656,6 @@ window.__ModuleLoader__.load({
           name: 'settings.section.icon',
           id: 'github-panel',
         }, ({ size = 16 }) => h(IconGitHub, { size })))
-
         let authMod = null
         let authPromise = null
         const authModListeners = new Set()
@@ -1754,7 +1690,6 @@ window.__ModuleLoader__.load({
           }
           return authPromise ?? Promise.resolve(null)
         }
-
         function getDshFsEventsBus() {
           const host = typeof window !== 'undefined' ? window : null
           if (!host) return null
@@ -1856,7 +1791,6 @@ window.__ModuleLoader__.load({
           host[key] = hub
           return hub
         }
-
         let authSnap = null
         let authUnsubBus = null
         let authDisposed = false
@@ -1929,15 +1863,59 @@ window.__ModuleLoader__.load({
           authModListeners.clear()
           closeAuthStream()
         }, 'github-panel: dispose gh auth stream')
-
         const subscribeLocale = fn => (typeof ctx.locale?.subscribe === 'function' ? ctx.locale.subscribe(fn) : noopOverviewSubscribe())
         const readLocale = () => ctx.locale?.getSnapshot?.().active || 'en'
-
+        let chatViews = null
+        let chatPromise = null
+        const chatListeners = new Set()
+        const subscribeChat = fn => { chatListeners.add(fn); return () => chatListeners.delete(fn) }
+        const initChat = mod => {
+          if (!chatViews && typeof mod?.createChatViews === 'function') {
+            chatViews = mod.createChatViews({ openExternal, copyText, insertReference, getInputActions, readLocale, subscribeLocale, formatAgo, LazyChecksDrawer, t: translate })
+          }
+          return chatViews
+        }
+        const loadChat = () => {
+          if (chatViews) return Promise.resolve(chatViews)
+          if (typeof require.syncChunk === 'function') { try { const b = initChat(require.syncChunk('./client.chat.js')); if (b) return Promise.resolve(b) } catch {} }
+          if (!chatPromise && typeof require.async === 'function') {
+            chatPromise = require.async('./client.chat.js').then(mod => { const b = initChat(mod); chatListeners.forEach(fn => fn()); return b }).catch(err => { chatPromise = null; throw err })
+          }
+          return chatPromise ?? Promise.resolve(null)
+        }
+        function useChatViews(active) {
+          const views = React.useSyncExternalStore(subscribeChat, () => chatViews, () => null)
+          React.useEffect(() => { if (active && !views) void loadChat().catch(() => {}) }, [active, views])
+          return views
+        }
+        ctx.effect(() => () => { chatViews?.dispose?.(); chatListeners.clear(); inputActionsMap.clear() }, 'github-panel: dispose chat views')
+        function TurnChatTailSlot(props) {
+          const turnNum = typeof props.turn === 'number' ? props.turn : props.turn?.turn
+          const closed = typeof props.turn === 'object' && props.turn?.status === 'closed'
+          const fr = React.useRef({ k: '', v: undefined })
+          const fk = `${props.sessionId ?? ''}:${turnNum ?? ''}`
+          if (fr.current.k !== fk) fr.current = { k: fk, v: undefined }
+          const useReadChat = typeof props.useChat === 'function' ? props.useChat : () => false
+          const hasRef = useReadChat(s => { if (closed && fr.current.v !== undefined) return fr.current.v; const r = turnHasChatGitHubRef(s, turnNum); if (closed) fr.current.v = r; return r })
+          const views = useChatViews(hasRef)
+          return hasRef && views?.GitHubTurnTailCard ? h(views.GitHubTurnTailCard, props) : null
+        }
+        function UserTextGitHubSlot(props) {
+          const views = useChatViews(true)
+          if (views?.GitHubUserTextNode) return h(views.GitHubUserTextNode, props)
+          const label = props.node?.data?.label || props.raw || ''
+          const raw = props.node?.data?.raw || props.raw || ''
+          const onActivate = props.interactive === false || !/^https:\/\//i.test(raw) ? undefined : () => openExternal(raw)
+          return ReferenceChip ? h(ReferenceChip, { label, title: raw || label, onActivate }) : h('span', null, label)
+        }
         const clearGhCooldown = async () => {
           try {
             const res = await fetch('github-panel/gh-auth/retry', { method: 'POST', cache: 'no-store' })
             const json = await res.json().catch(() => null)
             if (json?.value) void fetchAuthStatus()
+            if (res.ok && json?.ok && typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+              window.dispatchEvent(new CustomEvent('dsh-github-panel:auth-retried'))
+            }
             return Boolean(res.ok && json?.ok)
           } catch {
             return false
@@ -1948,7 +1926,6 @@ window.__ModuleLoader__.load({
           const triggered = registry.refreshSession(sessionId)
           return cleared || triggered
         }
-
         const resolveGhSessionTitle = sessionId => {
           if (!sessionId) return ''
           const item = ctx.get('sessions')?.list?.getSnapshot?.()?.byId?.[sessionId]
@@ -1994,6 +1971,26 @@ window.__ModuleLoader__.load({
           locale: NS,
         }, GhAuthOverlayHost))
 
+        ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+          name: 'conversation.chat.turnTail',
+          id: 'github-chat-cards',
+          order: 25,
+          locale: NS,
+          inject: sessionId => ({ sessionId }),
+        }, TurnChatTailSlot))
+        ctx.inject?.(['uiConversation'], scope => {
+          if (typeof scope.uiConversation?.userText?.register !== 'function') return
+          const off = scope.uiConversation.userText.register(userGitHubRule)
+          scope.effect(() => () => { off?.() })
+        })
+        ctx.slots.inject('conversation.user.text.node', () => ctx.slots.register({
+          name: 'conversation.user.text.node',
+          key: 'github-chat-ref',
+          priority: 100,
+          locale: NS,
+          inject: sessionId => ({ sessionId }),
+        }, UserTextGitHubSlot))
+
         ctx.slots.inject('conversation.session.panel.section', function* () {
           yield ctx.slots.register({
             name: 'conversation.session.panel.section',
@@ -2007,6 +2004,192 @@ window.__ModuleLoader__.load({
             key: SECTION_ID,
             locale: NS,
           }, GitHubSectionActions)
+        })
+
+        const resolveGithubDshFs = (norm, locale) => {
+          const match = /(?:^|\/)\.dsh\/ro\/github\/(.+?)\/*$/.exec(norm) ?? /^dshfs:\/\/ro\/github\/(.+?)\/*$/.exec(norm)
+          const captured = match?.[1]
+          if (!captured) return null
+          const segs = captured.split('/')
+          if (segs.length < 3 || segs.some(seg => seg === '' || seg === '.' || seg === '..') || segs.at(-1) === '_SCHEMA.md') {
+            return null
+          }
+          const [host, owner, repo, ...rest] = segs
+          if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d+)?$/i.test(host) || host.includes('..') || !/^[a-z0-9][a-z0-9._-]*$/i.test(owner) || owner.includes('..')) {
+            return null
+          }
+          const zh = locale === 'zh'
+          const enc = encodeURIComponent
+          const len = rest.length
+          const [sec, a, b, c] = rest
+          let suffix = ''
+          let targetLabel = ''
+          if (len === 0 && repo === '_repos.json') {
+            targetLabel = owner
+          } else {
+            if (!/^[a-z0-9._-]+$/i.test(repo) || repo.startsWith('_') || repo.includes('..') || /\.(?:error\.json|conflict\.md)$/.test(repo)) {
+              return null
+            }
+            const pre = `/${enc(repo)}`
+            const isPos = val => typeof val === 'string' && /^[1-9]\d*$/.test(val)
+            if (len === 0 || (len === 1 && (sec === 'overview.json' || sec === 'index.json'))) {
+              suffix = pre
+              targetLabel = `${owner}/${repo}`
+            } else if (sec === 'prs') {
+              if (len === 1 || (len === 2 && a === '_open.json')) {
+                suffix = `${pre}/pulls`
+                targetLabel = 'PRs'
+              } else if (isPos(a)) {
+                const prBase = `PR #${a}`
+                if (len === 2 || (len === 3 && b === 'detail.md')) { suffix = `${pre}/pull/${a}`; targetLabel = prBase }
+                else if (len === 3 && b === 'diff.patch') { suffix = `${pre}/pull/${a}/files`; targetLabel = `${prBase} Diff` }
+                else if (len === 3 && b === 'reviews.md') { suffix = `${pre}/pull/${a}`; targetLabel = `${prBase} ${zh ? '评审' : 'Reviews'}` }
+                else if (len === 3 && b === 'checks.json') { suffix = `${pre}/pull/${a}/checks`; targetLabel = `${prBase} ${zh ? '检查' : 'Checks'}` }
+                else if (len === 4 && b === 'logs' && c && /^[A-Za-z0-9][A-Za-z0-9_-]*\.log$/.test(c)) {
+                  suffix = `${pre}/actions/jobs/${enc(c.slice(0, -4))}`
+                  targetLabel = `${prBase} ${zh ? '日志' : 'Log'}`
+                }
+              }
+            } else if (sec === 'issues') {
+              if (len === 1 || (len === 2 && a === '_open.json')) { suffix = `${pre}/issues`; targetLabel = 'Issues' }
+              else if (isPos(a) && (len === 2 || (len === 3 && b === 'detail.md'))) { suffix = `${pre}/issues/${a}`; targetLabel = `Issue #${a}` }
+            } else if (sec === 'releases') {
+              if (len === 1 || (len === 2 && a === '_index.json')) { suffix = `${pre}/releases`; targetLabel = 'Releases' }
+              else if (len === 2 && a && a.endsWith('.md')) {
+                let tag = a.slice(0, -3)
+                try { tag = decodeURIComponent(tag) } catch {}
+                if (tag && tag !== '.' && tag !== '..' && !/(?:^|\/)\.\.(?:\/|$)/.test(tag)) {
+                  suffix = `${pre}/releases/tag/${enc(tag)}`
+                  targetLabel = tag
+                }
+              }
+            } else if (sec === 'tree' && len >= 2 && a) {
+              let ref = ''
+              try { ref = decodeURIComponent(a) } catch {}
+              const parts = ref.split('/')
+              if (ref && !parts.some(part => part === '' || part === '.' || part === '..')) {
+                const refPath = parts.map(enc).join('/')
+                suffix = len === 2 ? `${pre}/tree/${refPath}` : `${pre}/blob/${refPath}/${rest.slice(2).map(enc).join('/')}`
+                targetLabel = `${repo}@${ref}`
+              }
+            }
+            if (!suffix) return null
+          }
+          const webUrl = `https://${host}/${enc(owner)}${suffix}`
+          try {
+            const parsed = new URL(webUrl)
+            if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== host.replace(/:\d+$/, '').toLowerCase()) return null
+          } catch { return null }
+          const fallbackLabel = zh ? '在 GitHub 打开' : 'Open on GitHub'
+          return {
+            webUrl,
+            label: targetLabel || fallbackLabel,
+            title: `${targetLabel || fallbackLabel} · ${webUrl}`,
+          }
+        }
+
+        function GithubFetchToolView({ phase, block, cwd, inspect, openFile, openLocalPath, useDisclosure }) {
+          const localeSnap = React.useSyncExternalStore(
+            fn => (typeof ctx.locale?.subscribe === 'function' ? ctx.locale.subscribe(fn) : () => {}),
+            () => ctx.locale?.getSnapshot?.()?.active ?? 'en',
+          )
+          const zh = localeSnap === 'zh'
+          const disclosure = typeof useDisclosure === 'function' ? useDisclosure() : null
+          const [localOpen, setLocalOpen] = React.useState(false)
+          const expanded = disclosure ? disclosure.expanded : localOpen
+          const toggle = disclosure ? disclosure.toggle : () => setLocalOpen(v => !v)
+          const preparing = phase === 'preparing'
+          const settled = phase === 'result' && block && 'kind' in block
+          const call = settled ? block.call : block
+          const state = preparing ? 'running'
+            : !settled ? 'running'
+              : block.error?.code === 'interrupted' ? 'stopped'
+                : block.isError ? 'error' : 'ok'
+          let args = {}
+          const raw = call?.argsRaw ?? ''
+          if (typeof raw === 'string' && raw.trim()) {
+            try { const o = JSON.parse(raw); if (o && typeof o === 'object' && !Array.isArray(o)) args = o } catch {}
+          }
+          const output = settled && Array.isArray(block.content)
+            ? block.content.filter(c => c?.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n')
+            : ''
+          let payload = null
+          if (output.trim().startsWith('{')) { try { payload = JSON.parse(output) } catch {} }
+          const filePath = !preparing && state !== 'error' && typeof payload?.path === 'string' ? payload.path.trim() : ''
+          const ghTarget = !preparing && state !== 'error' && filePath ? resolveGithubDshFs(filePath.replace(/\\/g, '/'), localeSnap) : null
+          const webUrl = !preparing && state !== 'error'
+            ? (typeof payload?.url === 'string' && /^https?:\/\//i.test(payload.url) ? payload.url : (ghTarget?.webUrl ?? ''))
+            : ''
+          const kind = String(payload?.kind ?? args.kind ?? '').trim()
+          const num = payload?.number ?? args.number
+          const repoName = typeof payload?.repo === 'string' ? payload.repo : (typeof args.repo === 'string' ? args.repo : '')
+          const summaryParts = []
+          if (kind === 'issue') summaryParts.push(num ? `Issue #${num}` : 'Issue')
+          else if (kind === 'pr' || kind === 'diff' || kind === 'reviews' || kind === 'checks' || kind === 'log') {
+            const sub = kind === 'diff' ? 'Diff' : kind === 'reviews' ? (zh ? '评审' : 'Reviews') : kind === 'checks' ? (zh ? '检查' : 'Checks') : kind === 'log' ? (zh ? '日志' : 'Log') : ''
+            summaryParts.push([num ? `PR #${num}` : 'PR', sub].filter(Boolean).join(' '))
+          } else if (kind === 'release') summaryParts.push(payload?.tag || args.ref || 'Release')
+          else if (kind) summaryParts.push(kind)
+          if (repoName) summaryParts.push(repoName)
+          const errorLine = state === 'error' ? (output.split('\n').find(l => l.trim()) || '') : ''
+          const displaySummary = state === 'stopped' ? (zh ? '已中止' : 'Stopped') : (summaryParts.join(' · ') || errorLine)
+          const openReturned = ev => {
+            ev?.stopPropagation?.()
+            if (!filePath) return
+            if (typeof openFile === 'function') openFile(filePath)
+            else openLocalPath?.(filePath, cwd)
+          }
+          const IconGh = IconBranchOutlineRegular || IconLinkOutlineRegular
+          if (!DisclosureRow) return null
+          return h('div', { className: 'ghp-tv', 'data-inspect-scope': '', 'data-tool': 'github_fetch', 'data-state': state },
+            h(DisclosureRow, {
+              icon: IconGh ? h(IconGh, { size: 14 }) : null,
+              title: 'GitHub',
+              running: state === 'running',
+              open: expanded && !preparing && Boolean(raw || output),
+              expandable: !preparing && Boolean(raw || output),
+              expandOnRowClick: true,
+              keepContentWhenOpen: true,
+              onToggle: toggle,
+              collapsedContent: displaySummary
+                ? h(TextShimmer || 'span', null, displaySummary)
+                : undefined,
+            },
+            expanded && !preparing ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '6px 0 2px' } },
+              (webUrl || filePath) ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                webUrl ? h(Button, {
+                  size: 'sm', variant: 'outline',
+                  icon: IconRightUpOutlineRegular ? h(IconRightUpOutlineRegular, { size: 12 }) : null,
+                  onClick: ev => { ev?.stopPropagation?.(); window.open(webUrl, '_blank', 'noopener,noreferrer') },
+                }, ghTarget?.label || (zh ? '在 GitHub 打开' : 'Open on GitHub')) : null,
+                filePath ? h(Button, {
+                  size: 'sm', variant: 'outline',
+                  onClick: openReturned,
+                }, zh ? '打开文件' : 'Open file') : null) : null,
+              output ? h('pre', { style: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12, maxHeight: 160, overflow: 'auto' } }, output) : null,
+              inspect && InspectButton ? h(InspectButton, { label: zh ? '查看' : 'Inspect', onClick: inspect }) : null) : null))
+        }
+
+        ctx.inject?.(['toolLens'], scope => {
+          const lens = scope.toolLens
+          if (typeof lens?.registerPathResolver === 'function') {
+            scope.effect(() => lens.registerPathResolver({
+              id: 'github-panel',
+              kind: 'github',
+              order: 50,
+              icon: IconBranchOutlineRegular || IconLinkOutlineRegular,
+              matchPath({ normalizedPath, locale }) {
+                return resolveGithubDshFs(normalizedPath, locale)
+              },
+            }), 'github-panel: tool-lens path resolver')
+          }
+          if (typeof lens?.registerToolView === 'function') {
+            scope.effect(() => lens.registerToolView({
+              toolName: 'github_fetch',
+              priority: -10,
+              component: GithubFetchToolView,
+            }), 'github-panel: tool-lens github_fetch view')
+          }
         })
 
         ctx.inject?.(['chatToolHighlights'], scope => {

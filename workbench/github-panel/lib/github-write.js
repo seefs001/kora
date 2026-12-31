@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import {
+  assertGhNotInCooldown,
   buildGhEnv,
   classifyGhError,
   execResolvedCli,
@@ -111,6 +112,7 @@ async function runGhWriteRequest({ args, bodyObj = null, host, signal, timeoutMs
   const combined = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs)
   let command
   try {
+    assertGhNotInCooldown()
     command = await resolveCliExecutable('gh', { env, signal: combined })
   } catch (error) {
     const failure = classifyGhError(error, host)
