@@ -2932,7 +2932,9 @@ export class NativeAcp {
     }
     if (!prompt.length) return false
     const text = prompt.filter(part => part.type === 'text').map(part => part.text).join('\n\n')
-    await this.manager.steer(session, text || '[Attached input]', { content: prompt })
+    const steerResult = await this.manager.steer(session, text || '[Attached input]', { content: prompt })
+    if (steerResult?.steered === false) return false
+    if (active.cleaned || active.finalized || active.controller.signal.aborted) return false
     active.steeredMessageIds.add(message.id)
     return true
   }
@@ -3952,7 +3954,10 @@ export class NativeAcp {
       ? candidates.find(s => s.id === externalId && !s.native.retired)
       : candidates.findLast(s => s.native.route === selected?.provider && !s.native.retired)
     if (!session) throw new Error('No active external ACP session is bound to this conversation')
-    await this.manager.steer(session, text)
+    const steerResult = await this.manager.steer(session, text)
+    if (steerResult?.steered === false) {
+      throw new Error(steerResult.reason || 'ACP turn is no longer active; prompt required')
+    }
     return this.snapshot(sessionId)
   }
 
@@ -5217,6 +5222,7 @@ export class NativeAcp {
       effort: options.reasoningEffort,
     })
     this.active.set(agent.id, turn)
+    this.onTurnActivated?.(agent, turn)
     try {
       await turn.start(options, position)
     } catch (error) {
@@ -5456,7 +5462,14 @@ export class NativeAcp {
       return { ok: false, delivered: 'unsupported', reason: 'Provider does not advertise active-turn steering' }
     }
     try {
-      await this.manager.steer(binding, cleanText)
+      const steerResult = await this.manager.steer(binding, cleanText)
+      if (steerResult?.steered === false) {
+        return {
+          ok: false,
+          delivered: 'not_active',
+          reason: steerResult.reason ?? 'ACP turn is no longer active; prompt required',
+        }
+      }
       return { ok: true, delivered: 'steered' }
     } catch (error) {
       const reason = formatErrorMessage(error, 'ACP steering failed')

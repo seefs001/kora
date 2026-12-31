@@ -327,16 +327,20 @@ export function installContinuations(native, isRoute) {
           promoted.push(msg)
         }
       }
-      if (!promoted.length) return
-      for (const msg of promoted) {
-        if (agent.inbox.nextStep.some(item => item.id === msg.id)) agent.inbox.remove(msg.id)
+      if (promoted.length) {
+        for (const msg of promoted) {
+          if (agent.inbox.nextStep.some(item => item.id === msg.id)) agent.inbox.remove(msg.id)
+        }
+        prependNextTurn(agent, promoted)
       }
-      prependNextTurn(agent, promoted)
+      const hasSteeredInNextTurn = promoted.length > 0
+        || (agent.inbox?.nextTurn ?? []).some(msg => entry.steerIds.has(msg.id))
+      if (!hasSteeredInNextTurn) return
       queueMicrotask(() => {
         if (native.closing || ctx.agents.get(agent.id) !== agent) return
         if (agent.status !== 'idle' || !agent.inbox?.nextTurn?.length) return
         const first = agent.inbox.nextTurn[0]
-        if (!first || !seen.has(first.id)) return
+        if (!first || (!seen.has(first.id) && !entry.steerIds.has(first.id))) return
         wakeIdleAgent(agent)
       })
     })
@@ -346,32 +350,36 @@ export function installContinuations(native, isRoute) {
     agent.cancel({ kind: 'user' }, { keepInbox: true })
     if (pendingInterrupts.get(agent.id) !== entry) return true
 
-    // external: latch ReactLoopAgent's wakeRequested flag via wakingAfterAbort while keeping steered messages in next-step until cancel settles.
-    const anchor = list[0]
-    if (anchor && typeof agent.followup === 'function') {
-      internalInboxIds.add(anchor.id)
-      try {
-        if (!alreadyClaimed && agent.inbox.nextStep.some(item => item.id === anchor.id)) {
-          agent.inbox.remove(anchor.id)
-        }
-        if (!agent.inbox.nextTurn.some(item => item.id === anchor.id)) {
-          agent.followup(anchor)
-          if (agent.inbox.nextTurn.some(item => item.id === anchor.id)) {
-            agent.inbox.remove(anchor.id)
-          }
-        }
-        if (!agent.inbox.nextStep.some(item => item.id === anchor.id) && !agent.inbox.nextTurn.some(item => item.id === anchor.id)) {
-          agent.inbox.append('next-step', anchor)
-        }
-      } finally {
-        internalInboxIds.delete(anchor.id)
-      }
-    }
     if (alreadyClaimed) {
-      for (const msg of list.slice(1)) {
+      for (const msg of list) {
         if (!agent.inbox.nextStep.some(item => item.id === msg.id) && !agent.inbox.nextTurn.some(item => item.id === msg.id)) {
           internalInboxIds.add(msg.id)
           try { agent.inbox.append('next-step', msg) } finally { internalInboxIds.delete(msg.id) }
+        }
+      }
+    }
+    if (typeof agent.wake === 'function') {
+      // external: ReactLoopAgent.wake() latches wakeRequested via wakingAfterAbort without emitting spurious canceled splices.
+      agent.wake()
+    } else {
+      const anchor = list[0]
+      if (anchor && typeof agent.followup === 'function') {
+        internalInboxIds.add(anchor.id)
+        try {
+          if (!alreadyClaimed && agent.inbox.nextStep.some(item => item.id === anchor.id)) {
+            agent.inbox.remove(anchor.id)
+          }
+          if (!agent.inbox.nextTurn.some(item => item.id === anchor.id)) {
+            agent.followup(anchor)
+            if (agent.inbox.nextTurn.some(item => item.id === anchor.id)) {
+              agent.inbox.remove(anchor.id)
+            }
+          }
+          if (!agent.inbox.nextStep.some(item => item.id === anchor.id) && !agent.inbox.nextTurn.some(item => item.id === anchor.id)) {
+            agent.inbox.append('next-step', anchor)
+          }
+        } finally {
+          internalInboxIds.delete(anchor.id)
         }
       }
     }
@@ -418,10 +426,31 @@ export function installContinuations(native, isRoute) {
       }
       if (!active.cleaned && !active.finalized && !active.settled && !active.controller.signal.aborted) {
         interruptForSteer(agent, active, [message])
+      } else if (agent.status === 'idle' && agent.inbox?.nextStep?.some(item => item.id === message.id)) {
+        agent.inbox.remove(message.id)
+        prependNextTurn(agent, [message])
+        wakeIdleAgent(agent)
       }
     }
     active.steerChain = (active.steerChain ?? Promise.resolve()).then(runSteer, runSteer)
     await active.steerChain
+  }
+
+  native.onTurnActivated = (agent, turn) => {
+    if (native.closing || !agent || !turn || ctx.agents.get(agent.id) !== agent) return
+    const pending = (agent.inbox?.nextStep ?? []).filter(msg =>
+      isUserSteer(msg) && !internalInboxIds.has(msg.id) && !turn.steeredMessageIds?.has(msg.id),
+    )
+    if (!pending.length) return
+    if (!supportsActiveSteering(native, turn)) {
+      interruptForSteer(agent, turn, pending)
+      return
+    }
+    for (const msg of pending) {
+      queueMicrotask(() => {
+        void handleLiveUserSteer(agent, msg)
+      })
+    }
   }
 
   const stopFollowing = childId => {
@@ -454,6 +483,7 @@ export function installContinuations(native, isRoute) {
   }
 
   disposers.push(() => {
+    if (native.onTurnActivated) native.onTurnActivated = null
     for (const cleanup of Array.from(pendingCleanups)) cleanup()
     pendingCleanups.clear()
     for (const childId of Array.from(following.keys())) stopFollowing(childId)

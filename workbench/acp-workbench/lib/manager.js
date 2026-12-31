@@ -3304,13 +3304,30 @@ export class Workbench {
     const runtime = this.runtimes.get(session.id)
     if (!runtime || runtime.closing || !runtime.turnId || runtime.canceling) throw new Error('Steering requires an active turn')
     if (!session.agentMeta?.steering) throw new Error('This provider does not advertise active-turn steering')
+    const turnId = runtime.turnId
     const result = await runtime.connection.request('_session/steering', {
       sessionId: session.remoteId,
       prompt: options.content ?? [{ type: 'text', text }],
       _meta: { steering: { idleBehavior: 'promptRequired' } },
     }, 30_000)
-    this.record(session, 'steer', { text, turnId: runtime.turnId, result: result ?? {} })
-    return { steered: true, sessionId: session.id, turnId: runtime.turnId }
+    const outcome = typeof result?.outcome === 'string' ? result.outcome : undefined
+    const promptRequired = outcome === 'promptRequired'
+    const rejected = promptRequired || result?.ok === false || result?.steered === false || result?.accepted === false
+    const steered = !rejected
+    const reason = rejected
+      ? (typeof result?.reason === 'string' && result.reason.trim()
+        ? result.reason.trim()
+        : (promptRequired ? 'noRunningTurn' : 'Steering was not accepted'))
+      : undefined
+    this.record(session, 'steer', { text, turnId, steered, result: result ?? {} })
+    return {
+      steered,
+      sessionId: session.id,
+      turnId,
+      ...(promptRequired ? { promptRequired: true } : {}),
+      ...(outcome ? { outcome } : {}),
+      ...(reason ? { reason } : {}),
+    }
   }
 
   agentRejected(session, runtime, error) {

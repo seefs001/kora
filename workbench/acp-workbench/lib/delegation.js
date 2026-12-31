@@ -1394,25 +1394,27 @@ export class DelegationHub {
       if (acpSession?.agentMeta?.steering) {
         try {
           const steeredText = `[Message from ${senderName}]\n${message}`
-          await this.manager.steer(acpSession, steeredText)
-          const messageId = randomUUID()
-          const targetSession = this.ctx.agents?.get?.(targetId)?.session ?? this.ctx.sessions?.get?.(targetId)
-          if (targetSession && typeof targetSession.append === 'function') {
-            try {
-              targetSession.append('user/message', {
-                id: messageId,
-                role: 'user',
-                content: [{ type: 'text', text: steeredText }],
-                source: {
-                  kind: 'agent',
-                  form: 'relay',
-                  senderSessionId: caller.id,
-                },
-                timestamp: Date.now(),
-              }, 'append')
-            } catch {}
+          const steerResult = await this.manager.steer(acpSession, steeredText)
+          if (steerResult?.steered !== false) {
+            const messageId = randomUUID()
+            const targetSession = this.ctx.agents?.get?.(targetId)?.session ?? this.ctx.sessions?.get?.(targetId)
+            if (targetSession && typeof targetSession.append === 'function') {
+              try {
+                targetSession.append('user/message', {
+                  id: messageId,
+                  role: 'user',
+                  content: [{ type: 'text', text: steeredText }],
+                  source: {
+                    kind: 'agent',
+                    form: 'relay',
+                    senderSessionId: caller.id,
+                  },
+                  timestamp: Date.now(),
+                }, 'append')
+              } catch {}
+            }
+            return { messageId, delivered: 'steered', agent: targetName, sessionId: targetId }
           }
-          return { messageId, delivered: 'steered', agent: targetName, sessionId: targetId }
         } catch {}
       }
     }

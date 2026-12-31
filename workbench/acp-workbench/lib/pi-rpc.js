@@ -2016,13 +2016,24 @@ export class PiRpcConnection {
 
       case '_session/steering': {
         const { message, images } = convertPromptBlocks(params.prompt)
-        if (!message.trim() && !images.length) return { ok: true }
+        if (!message.trim() && !images.length) return { ok: true, outcome: 'injected' }
+        const targetTurn = this.activeTurn
+        if (!targetTurn || targetTurn.canceling) {
+          return { outcome: 'promptRequired', reason: 'noRunningTurn' }
+        }
         const res = await this.sendRpc({
           type: 'steer',
           message,
           ...(images.length ? { images } : {}),
         }, timeoutMs)
-        return { ok: true, disposition: res?.disposition ?? 'queued' }
+        const disposition = res?.disposition ?? 'queued'
+        if (this.activeTurn !== targetTurn || targetTurn.canceling) {
+          if (disposition === 'queued') {
+            this.sendRpc({ type: 'clear_queue' }, 2_000).catch(() => {})
+          }
+          return { outcome: 'promptRequired', reason: 'noRunningTurn' }
+        }
+        return { ok: true, outcome: 'injected', disposition }
       }
 
       case 'session/prompt': {
