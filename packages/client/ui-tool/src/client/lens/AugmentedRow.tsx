@@ -46,7 +46,7 @@ import {
 import { ActionChip, DetailPanel, FailedToolRow, SubagentAction } from './InspectViews.tsx'
 import { IconFiles, IconGitDiff, IconOutput } from './LensIcons.tsx'
 import { LENS_NS } from './locales.ts'
-import { dshPanelTarget, resolvePanelAction } from './panel-nav.ts'
+import { resolvePanelActionForPath } from './panel-nav.ts'
 import { sessionDir } from './resolvers.ts'
 import type { CheckoutResolver, LensFallbackRenderer, OptionalForgeChangesService } from './types.ts'
 import css from './Lens.module.css'
@@ -91,6 +91,11 @@ export function createAugmentLens(
     return locale !== undefined ? locale.subscribe(fn) : () => undefined
   }
   const localeSnapshot = (): unknown => ctx.get('locale')?.getSnapshot()
+  const subscribeLens = (fn: () => void): (() => void) => {
+    const lens = ctx.get('toolLens')
+    return lens !== undefined ? lens.subscribe(fn) : () => undefined
+  }
+  const lensSnapshot = (): number => ctx.get('toolLens')?.getSnapshot() ?? 0
 
   const openUrl = (url: string, event: MouseEvent<HTMLButtonElement>): void => {
     if (!isWebUrl(url)) return
@@ -154,6 +159,7 @@ export function createAugmentLens(
   function AugmentedRow(props: AugmentedRowProps): ReactNode {
     const localeSnap = useSyncExternalStore(subscribeLocale, localeSnapshot)
     const localeRev = isRecord(localeSnap) ? localeSnap.revision : localeSnap
+    useSyncExternalStore(subscribeLens, lensSnapshot)
     const locale = ctx.get('locale')
     const lensT = useMemo<LensTranslate>(() => (
       locale !== undefined
@@ -299,7 +305,7 @@ export function createAugmentLens(
     const fileTarget = fileToolTargetPath(toolName, block)
     const commits = fileTarget !== '' ? parseDshFsCommits(block) : []
     const panelAction = fileTarget !== ''
-      ? resolvePanelAction(ctx, dshPanelTarget(fileTarget, commits, lensT), { sessionId, t: lensT })
+      ? resolvePanelActionForPath(ctx, fileTarget, commits, { sessionId })
       : null
 
     const actions: ReactElement[] = []
@@ -479,13 +485,18 @@ export function createDocumentPanelActions(ctx: ClientContext): {
   readonly DocumentPanelAction: (props: DocumentPanelActionProps) => ReactElement | null
   readonly UnpreviewablePanelAction: (props: UnpreviewablePanelActionProps) => ReactElement | null
 } {
+  const subscribeLens = (fn: () => void): (() => void) => {
+    const lens = ctx.get('toolLens')
+    return lens !== undefined ? lens.subscribe(fn) : () => undefined
+  }
+  const lensSnapshot = (): number => ctx.get('toolLens')?.getSnapshot() ?? 0
+
   function renderPanelButton(
-    { absolutePath, sessionId, t }: DocumentPanelActionProps,
+    { absolutePath, sessionId }: DocumentPanelActionProps,
     prominent: boolean,
   ): ReactElement | null {
-    const target = dshPanelTarget(absolutePath, [], t)
-    if (target === null) return null
-    const action = resolvePanelAction(ctx, target, { sessionId, t })
+    useSyncExternalStore(subscribeLens, lensSnapshot)
+    const action = resolvePanelActionForPath(ctx, absolutePath, [], { sessionId })
     if (action === null) return null
     const ActionIcon = action.Icon
     const button = (

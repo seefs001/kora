@@ -43,6 +43,28 @@ function turnOf(node: ChatNode | undefined): number | undefined {
   return location?.kind === 'turn' || location?.kind === 'step' ? location.turn.turn : undefined
 }
 
+function messageIdentityOf(node: ChatNode): {
+  readonly messageId: string | undefined
+  readonly sourceSeq: number | undefined
+  readonly revised: boolean
+} {
+  if (node.kind === 'user' || node.kind === 'steering') {
+    return {
+      messageId: node.data.messageId,
+      sourceSeq: node.data.revisionSeq ?? node.data.seq,
+      revised: node.kind === 'user' && (node.data.revisionCount ?? 0) > 0,
+    }
+  }
+  if (node.kind === 'assistant-step') {
+    return {
+      messageId: node.data.finalNode?.messageId,
+      sourceSeq: node.data.finalNode?.seq ?? node.anchorSeq,
+      revised: false,
+    }
+  }
+  return { messageId: undefined, sourceSeq: undefined, revised: false }
+}
+
 /**
  * Subscribe, apply Turn-process visibility, and dispatch one stable Context key.
  * Policy reads select this seat's own conclusion, so a mode change re-renders
@@ -165,6 +187,7 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   // Messages of earlier exchanges show their actions on hover or focus.
   const earlierInput = (routedNode.kind === 'user' || routedNode.kind === 'steering') && bottom !== true
   const flowKey = groupPart === undefined || groupPart === 'response' ? routedNode.key : JSON.stringify([routedNode.key, groupPart])
+  const { messageId, sourceSeq, revised } = messageIdentityOf(routedNode)
   return (
     <div
       ref={wrapperRef}
@@ -173,6 +196,9 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
       data-chat-flow-key={flowKey}
       data-chat-paging-anchor={routedNode.kind !== 'turn-process' || undefined}
       data-chat-node-key={routedNode.key}
+      data-chat-message-id={messageId}
+      data-chat-source-seq={sourceSeq !== undefined ? String(sourceSeq) : undefined}
+      data-chat-revised={revised ? '' : undefined}
       data-chat-group-part={groupPart}
       data-chat-flow-kind={routedNode.kind}
       data-chat-empty={empty || undefined}

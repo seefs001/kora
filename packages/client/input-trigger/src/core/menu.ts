@@ -19,16 +19,25 @@ export const MENU_CLOSED: MenuState = { open: false, hit: null, generation: 0, g
  */
 export function seedGroups(
   state: MenuState,
-  sources: readonly Pick<InputTriggerSource, 'name' | 'showGroupTitle'>[],
+  sources: readonly Pick<InputTriggerSource, 'name' | 'label' | 'showGroupTitle'>[],
 ): MenuState {
   return {
     ...state,
-    groups: sources.map(source => ({
-      source: source.name,
-      ...(source.showGroupTitle === false ? { showGroupTitle: false } : {}),
-      status: 'pending',
-      items: [],
-    })),
+    groups: sources.map((source) => {
+      let label: string | undefined
+      try {
+        label = typeof source.label === 'function' ? source.label() : source.label
+      } catch {
+        label = undefined
+      }
+      return {
+        source: source.name,
+        ...(label !== undefined && label !== '' ? { label } : {}),
+        ...(source.showGroupTitle === false ? { showGroupTitle: false } : {}),
+        status: 'pending',
+        items: [],
+      }
+    }),
     highlight: null,
   }
 }

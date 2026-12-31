@@ -3,20 +3,43 @@ import type {
   ContextMessageNode, ConversationContextReader, ConversationLocation, ConversationNodeDefinition,
   SteeringMessageNode, UserMessageNode,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { isAppendSurfaceEvent, isReplacementSurfaceEvent } from '@deepseek-ai/dsh-session/types'
+import {
+  isAppendSurfaceEvent,
+  isReplacementSurfaceEvent,
+  isRetryTriggerEvent,
+  isRevisionContinuationRetryEvent,
+  isUserMessageRevisionEvent,
+  type MessageRevisionRange,
+  type SessionSeq,
+} from '@deepseek-ai/dsh-session/types'
 import type { InboxState } from './inbox.ts'
 import type { ProcessEvidenceState } from './turn-process.ts'
 import { chatNode, contextLocation } from './common.ts'
 import { contextForm, contextProducer } from './event-projection.ts'
 
-interface ReferencedUserMessageNode extends UserMessageNode {
+interface UserRevisionMetadata {
+  /** Sequence number of the latest committed in-place revision, when revised. */
+  readonly revisionSeq?: SessionSeq
+  /** Timestamp of the latest committed in-place revision, when revised. */
+  readonly revisionTime?: number
+  /** Count of committed in-place revisions applied to this message. */
+  readonly revisionCount?: number
+  /** Original content blocks before the first revision, when revised. */
+  readonly originalContent?: UserMessageNode['content']
+  /** Whether a revision on this message shadowed later surface nodes. */
+  readonly clearedLater?: boolean
+  /** Exclusive sequence ranges `(afterSeq, beforeSeq)` shadowed by branching revisions. */
+  readonly supersededRanges?: readonly MessageRevisionRange[]
+}
+
+interface ReferencedUserMessageNode extends UserMessageNode, UserRevisionMetadata {
   /** Labels cited by the immediately following session-reference context. */
   readonly referenceLabels?: readonly string[]
   /** Skill names the same step's `skill-invocation` injections loaded. */
   readonly skillNames?: readonly string[]
 }
 
-interface ReferencedSteeringMessageNode extends SteeringMessageNode {
+interface ReferencedSteeringMessageNode extends SteeringMessageNode, UserRevisionMetadata {
   /** Labels cited by the immediately following session-reference context. */
   readonly referenceLabels?: readonly string[]
   /** Skill names the same step's `skill-invocation` injections loaded. */
@@ -84,9 +107,13 @@ export const messageDefinition: ConversationNodeDefinition<MessageNode> = {
   target: 'chat',
   match: (event) => {
     if (event.type === 'user/message') {
-      return isAppendSurfaceEvent(event) && !isCompactionCheckpoint(event)
-        ? { id: String(event.data.id), role: 'start' }
-        : null
+      if (isAppendSurfaceEvent(event) && !isCompactionCheckpoint(event)) {
+        return { id: String(event.data.id), role: 'start' }
+      }
+      if (isUserMessageRevisionEvent(event)) {
+        return { id: String(event.data.id), role: 'update' }
+      }
+      return null
     }
     return null
   },
@@ -133,13 +160,42 @@ export const messageDefinition: ConversationNodeDefinition<MessageNode> = {
         source: event.data.source,
       }
   },
-  update: context => context.state,
+  update: (context, match) => {
+    const prev = context.state
+    if (prev === undefined) return prev
+    if (match.event.type !== 'user/message' || !isUserMessageRevisionEvent(match.event)) return prev
+    if (prev.kind !== 'user' && prev.kind !== 'steering') return prev
+    const op = match.event.surfaceOp
+    const clearedLater = op.endSeq > op.startSeq
+    const nextRange: MessageRevisionRange | undefined = clearedLater
+      ? [prev.seq as SessionSeq, match.event.seq]
+      : undefined
+    const existingRanges = prev.supersededRanges ?? []
+    const supersededRanges = nextRange === undefined
+      ? prev.supersededRanges
+      : [...existingRanges, nextRange]
+    return {
+      ...prev,
+      content: match.event.data.content,
+      revisionSeq: match.event.seq,
+      revisionTime: match.event.time,
+      revisionCount: (prev.revisionCount ?? 0) + 1,
+      originalContent: prev.originalContent ?? prev.content,
+      ...prev.clearedLater === true || clearedLater ? { clearedLater: true } : {},
+      ...supersededRanges === undefined ? {} : { supersededRanges },
+    }
+  },
   buildViewNode: (context) => {
     if (context.state === undefined) return null
     const location = contextLocation(context)
     if (context.state.kind === 'context' && context.start?.event.type === 'user/message'
-      && context.start.event.data.source.kind === 'retry' && context.start.event.data.content.length === 0) {
-      return chatNode(context, 'turn-trigger', context.state.seq, context.state, { location, groupTree: 'input' })
+      && isRetryTriggerEvent(context.start.event)) {
+      const visibility = isRevisionContinuationRetryEvent(context.start.event) ? 'hidden' : 'visible'
+      return chatNode(context, 'turn-trigger', context.state.seq, context.state, {
+        location,
+        groupTree: 'input',
+        visibility,
+      })
     }
     const waking = context.state.kind === 'context'
       && context.start?.event.type === 'user/message'

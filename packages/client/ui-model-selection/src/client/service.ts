@@ -5,14 +5,53 @@
  */
 import { Service } from '@deepseek-ai/cordis'
 import type { Context } from '@deepseek-ai/cordis'
+import type { ModelSelection } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { ModelProviderGroup } from '@deepseek-ai/dsh-api-settings-controller/types'
 import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SelectOption } from '@deepseek-ai/dsh-client-commands/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { WeakMapWithValues } from '@deepseek-ai/dsh-util-values'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import { ModelCatalogDirectory, type ModelCatalogState } from './catalog.ts'
-import { ModelDirectory } from './directory.ts'
+import { ModelDirectory, type ModelDirectoryState } from './directory.ts'
 import { pickerGroups } from './provider-order.ts'
+
+/** Context passed to {@link ModelSelectionHook} before submitting a model selection. */
+export interface ModelSelectionHookContext {
+  readonly sessionId: SessionId
+  readonly state: ModelDirectoryState
+}
+
+/**
+ * Official hook invoked before {@link ModelDirectory.select} submits a selection to the Host
+ * (for example, restoring remembered per-model reasoning effort when switching models).
+ */
+export type ModelSelectionHook = (
+  selection: ModelSelection,
+  context: ModelSelectionHookContext,
+) => ModelSelection | Promise<ModelSelection>
+
+/** Context passed to {@link ModelCommandOptionsHook.transformOptions}. */
+export interface ModelCommandOptionsContext {
+  readonly sessionId: SessionId
+  readonly state: ModelDirectoryState
+}
+
+/**
+ * Official hook for transforming `/model` popup options (ordering, pinning, grouping) and
+ * mapping custom option ids back to their canonical `provider/model` row id on selection.
+ */
+export interface ModelCommandOptionsHook {
+  /** Sort priority among registered option hooks (lower runs first; default 0). */
+  readonly order?: number
+  /** Reorder, pin, or augment `/model` popup options. */
+  readonly transformOptions: (
+    options: readonly SelectOption[],
+    context: ModelCommandOptionsContext,
+  ) => readonly SelectOption[] | Promise<readonly SelectOption[]>
+  /** Normalize a picked option id back to its underlying `provider/model` row id. */
+  readonly resolveOptionId?: (optionId: string) => string
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -24,13 +63,21 @@ declare module '@deepseek-ai/cordis' {
 interface LiveState {
   /** Directories keyed by Client binding, removed by their scope disposer. */
   readonly directories: WeakMapWithValues<SessionBinding, ModelDirectory>
+  /** Registered selection hooks (e.g. reasoning effort memory), in registration order. */
+  readonly selectionHooks: ModelSelectionHook[]
+  /** Registered `/model` command option hooks (e.g. favorites pinning), sorted by order. */
+  readonly commandOptionsHooks: ModelCommandOptionsHook[]
 }
 
 /** The `ctx.modelDirectories` session model-selection service. */
 export class ModelDirectoryResolver extends Service {
   static inject = ['locale', 'sessions', 'remote', 'remote:session', 'remote:models', 'remote:subagents']
 
-  private readonly live: LiveState = { directories: new WeakMapWithValues() }
+  private readonly live: LiveState = {
+    directories: new WeakMapWithValues(),
+    selectionHooks: [],
+    commandOptionsHooks: [],
+  }
   private readonly catalog: ModelCatalogDirectory
 
   /**
@@ -78,6 +125,77 @@ export class ModelDirectoryResolver extends Service {
   refreshCatalog(): Promise<void> { return this.catalog.refresh() }
 
   /**
+   * Register a before-select hook invoked by every session's {@link ModelDirectory.select}.
+   * @param hook - synchronous or asynchronous selection transformer (e.g. effort memory).
+   * @returns disposer that unregisters this hook.
+   */
+  registerSelectionHook(hook: ModelSelectionHook): () => void {
+    const { selectionHooks } = this.live
+    selectionHooks.push(hook)
+    return () => {
+      const idx = selectionHooks.indexOf(hook)
+      if (idx >= 0) selectionHooks.splice(idx, 1)
+    }
+  }
+
+  /**
+   * Register a `/model` command options transformer (e.g. pinning favorite models at the top).
+   * @param hook - option transformer and optional picked-id normalizer.
+   * @returns disposer that unregisters this hook.
+   */
+  registerCommandOptionsHook(hook: ModelCommandOptionsHook): () => void {
+    const { commandOptionsHooks } = this.live
+    commandOptionsHooks.push(hook)
+    return () => {
+      const idx = commandOptionsHooks.indexOf(hook)
+      if (idx >= 0) commandOptionsHooks.splice(idx, 1)
+    }
+  }
+
+  /**
+   * Apply registered `/model` command option hooks in ascending `order`.
+   * @param options - base options built from the catalog snapshot.
+   * @param context - target session id and directory snapshot.
+   * @returns transformed options array.
+   */
+  async transformCommandOptions(
+    options: readonly SelectOption[],
+    context: ModelCommandOptionsContext,
+  ): Promise<SelectOption[]> {
+    const hooks = [...this.live.commandOptionsHooks].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    let current: readonly SelectOption[] = options
+    for (const hook of hooks) {
+      try {
+        const next = await hook.transformOptions(current, context)
+        if (Array.isArray(next)) current = next
+      } catch (error: unknown) {
+        console.error('[ui-model-selection] command options hook failed:', error)
+      }
+    }
+    return [...current]
+  }
+
+  /**
+   * Resolve a picked `/model` option id through registered hooks back to its canonical row id.
+   * @param optionId - raw option id picked from the popup.
+   * @returns canonical `provider/model` row id.
+   */
+  resolveCommandOptionId(optionId: string): string {
+    const hooks = [...this.live.commandOptionsHooks].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    let current = optionId
+    for (const hook of hooks) {
+      if (typeof hook.resolveOptionId !== 'function') continue
+      try {
+        const next = hook.resolveOptionId(current)
+        if (typeof next === 'string' && next.length > 0) current = next
+      } catch (error: unknown) {
+        console.error('[ui-model-selection] command option id resolver failed:', error)
+      }
+    }
+    return current
+  }
+
+  /**
    * Resolve the per-session shared directory (lazy; the scope disposer
    * removes and disposes it). Unknown sessions fail loud.
    * @param sessionId - the owning session.
@@ -104,6 +222,21 @@ export class ModelDirectoryResolver extends Service {
       () => sessions.subagentAddress(sessionId),
       this.catalog,
       binding.session.projections.faceOf('modelSelection'),
+      (selection, state) => {
+        if (live.selectionHooks.length === 0) return selection
+        return (async () => {
+          let current = selection
+          for (const hook of [...live.selectionHooks]) {
+            try {
+              const next = await hook(current, { sessionId, state })
+              if (next !== undefined && next !== null) current = next
+            } catch (error: unknown) {
+              console.error('[ui-model-selection] selection hook failed:', error)
+            }
+          }
+          return current
+        })()
+      },
     )
     live.directories.set(binding, directory)
     actx.effect(() => () => {

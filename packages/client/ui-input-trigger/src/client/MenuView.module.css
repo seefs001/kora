@@ -121,6 +121,17 @@
   line-height: 18px;
 }
 
+.itemHint {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+}
+
 /* Right-aligned so every description ends at the same edge and the titles
    read as one left column. */
 .itemDescription {

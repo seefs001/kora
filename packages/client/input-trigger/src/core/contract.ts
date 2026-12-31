@@ -36,6 +36,8 @@ export interface MenuState {
   readonly generation: number
   readonly groups: readonly {
     readonly source: string
+    /** Optional resolved display heading supplied by the source; falls back to locale lookup by `source`. */
+    readonly label?: string
     /** False when candidate section rows own all visible group labeling. */
     readonly showGroupTitle?: boolean
     readonly status: 'pending' | 'ready'

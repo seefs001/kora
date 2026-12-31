@@ -10,6 +10,7 @@ import type {
   ChatLocationNodeIndex, ChatNodeProcessSource, ChatNodeSource, ChatNodeStore, ChatSnapshot,
   ChatTurnNavigationIndex, ChatTurnProcessPresentation, TurnNavigationItem,
 } from '../contract/snapshot.ts'
+import { isSeqInRevisionRanges, type MessageRevisionRange } from '@deepseek-ai/dsh-session/types'
 import { isAtOrOutside } from '../contract/group-tree.ts'
 import { locationCoordinates } from './common.ts'
 import { sessionRecallLabels, skillInvocationName } from './event-projection.ts'
@@ -834,6 +835,163 @@ export class SkillNameProjector {
   }
 }
 
+/**
+ * Hides nodes whose sequence falls strictly inside a branching user message revision's
+ * superseded range `(afterSeq, beforeSeq)`, plus legacy tail-revision retry triggers,
+ * without DOM hiding hacks.
+ */
+class RevisionVisibilityProjector {
+  private readonly rawVisibility = new Map<string, 'visible' | 'hidden'>()
+  private readonly rangesByKey = new Map<string, readonly MessageRevisionRange[]>()
+  private readonly tailRevisionByKey = new Map<string, { readonly originalSeq: number; readonly revisionSeq: number }>()
+  private readonly retryTriggers = new Map<string, { readonly seq: number; readonly explicit: boolean }>()
+  private activeRanges: readonly MessageRevisionRange[] = []
+  private hiddenRetryKeys = new Set<string>()
+
+  replace(nodes: readonly ChatConversationViewNode[]): readonly ChatConversationViewNode[] {
+    this.rawVisibility.clear()
+    this.rangesByKey.clear()
+    this.tailRevisionByKey.clear()
+    this.retryTriggers.clear()
+    for (const node of nodes) this.recordNode(node)
+    this.recompute()
+    if (this.activeRanges.length === 0 && this.hiddenRetryKeys.size === 0) return nodes
+    let changed = false
+    const projected = nodes.map((node) => {
+      const next = this.applyToNode(node)
+      if (next !== node) changed = true
+      return next
+    })
+    return changed ? projected : nodes
+  }
+
+  apply(
+    upserts: readonly ChatConversationViewNode[],
+    store: MutableChatNodeStore,
+  ): readonly ChatConversationViewNode[] {
+    let rangesChanged = false
+    for (const node of upserts) {
+      if (this.recordNode(node)) rangesChanged = true
+    }
+    if (rangesChanged) this.recompute()
+    if (this.activeRanges.length === 0 && this.hiddenRetryKeys.size === 0 && !rangesChanged) {
+      return upserts
+    }
+    const upsertByKey = new Map<string, ChatConversationViewNode>()
+    for (const node of upserts) {
+      upsertByKey.set(node.key, this.applyToNode(node))
+    }
+    if (rangesChanged) {
+      for (const existing of store.values()) {
+        if (upsertByKey.has(existing.key)) continue
+        const next = this.applyToNode(existing)
+        if (next !== existing) upsertByKey.set(existing.key, next)
+      }
+    }
+    return [...upsertByKey.values()]
+  }
+
+  private recordNode(node: ChatConversationViewNode): boolean {
+    if (!this.rawVisibility.has(node.key)) {
+      this.rawVisibility.set(node.key, node.visibility)
+    }
+    let changed = false
+    if (node.kind === 'user' || node.kind === 'steering') {
+      const data = node.data as {
+        readonly seq: number
+        readonly revisionSeq?: number
+        readonly supersededRanges?: readonly MessageRevisionRange[]
+      }
+      const nextRanges = data.supersededRanges
+      const prevRanges = this.rangesByKey.get(node.key)
+      if (nextRanges !== undefined && nextRanges.length > 0) {
+        if (prevRanges !== nextRanges) {
+          this.rangesByKey.set(node.key, nextRanges)
+          changed = true
+        }
+      } else if (prevRanges !== undefined) {
+        this.rangesByKey.delete(node.key)
+        changed = true
+      }
+      if (data.revisionSeq !== undefined && (nextRanges === undefined || nextRanges.length === 0)) {
+        const prevTail = this.tailRevisionByKey.get(node.key)
+        if (prevTail?.revisionSeq !== data.revisionSeq || prevTail.originalSeq !== data.seq) {
+          this.tailRevisionByKey.set(node.key, { originalSeq: data.seq, revisionSeq: data.revisionSeq })
+          changed = true
+        }
+      } else if (this.tailRevisionByKey.delete(node.key)) {
+        changed = true
+      }
+    } else if (node.kind === 'turn-trigger') {
+      const data = node.data as {
+        readonly seq: number
+        readonly content: readonly unknown[]
+        readonly source: { readonly kind?: unknown; readonly revisionSeq?: unknown; readonly targetMessageId?: unknown }
+      }
+      if (data.source.kind === 'retry' && data.content.length === 0) {
+        const explicit = typeof data.source.revisionSeq === 'number'
+          || (typeof data.source.targetMessageId === 'string' && data.source.targetMessageId.length > 0)
+        const prev = this.retryTriggers.get(node.key)
+        if (prev?.seq !== data.seq || prev.explicit !== explicit) {
+          this.retryTriggers.set(node.key, { seq: data.seq, explicit })
+          changed = true
+        }
+      }
+    }
+    return changed
+  }
+
+  private recompute(): void {
+    const ranges: MessageRevisionRange[] = []
+    for (const list of this.rangesByKey.values()) {
+      for (const range of list) ranges.push(range)
+    }
+    const hiddenRetries = new Set<string>()
+    for (const [key, trigger] of this.retryTriggers) {
+      if (trigger.explicit) {
+        hiddenRetries.add(key)
+        continue
+      }
+      // Legacy revision continuation retry without explicit metadata: immediately follows a revision.
+      for (const range of ranges) {
+        if (trigger.seq > range[1] && trigger.seq <= range[1] + 4) {
+          hiddenRetries.add(key)
+          break
+        }
+      }
+      for (const tail of this.tailRevisionByKey.values()) {
+        if (trigger.seq > tail.revisionSeq && trigger.seq <= tail.revisionSeq + 4) {
+          ranges.push([tail.originalSeq as MessageRevisionRange[0], tail.revisionSeq as MessageRevisionRange[1]])
+          hiddenRetries.add(key)
+          break
+        }
+      }
+    }
+    this.activeRanges = ranges
+    this.hiddenRetryKeys = hiddenRetries
+  }
+
+  private isSuperseded(node: ChatConversationViewNode): boolean {
+    if (this.hiddenRetryKeys.has(node.key)) return true
+    if (this.activeRanges.length === 0) return false
+    if (isSeqInRevisionRanges(node.anchorSeq, this.activeRanges)) return true
+    if (node.kind === 'turn-process') {
+      const turnEndSeq = node.location.kind === 'turn' || node.location.kind === 'step'
+        ? node.location.turn.end?.seq
+        : undefined
+      if (turnEndSeq !== undefined && isSeqInRevisionRanges(turnEndSeq, this.activeRanges)) return true
+    }
+    return false
+  }
+
+  private applyToNode(node: ChatConversationViewNode): ChatConversationViewNode {
+    const baseVisibility = this.rawVisibility.get(node.key) ?? node.visibility
+    const desiredVisibility = this.isSuperseded(node) ? 'hidden' : baseVisibility
+    if (node.visibility === desiredVisibility) return node
+    return { ...node, visibility: desiredVisibility }
+  }
+}
+
 /** Incremental keyed Chat builder registered under the `chat` target. */
 export class ChatSnapshotBuilder implements ConversationViewBuilder<ChatConversationViewNode, ChatSnapshot> {
   private readonly store = new MutableChatNodeStore()
@@ -841,6 +999,7 @@ export class ChatSnapshotBuilder implements ConversationViewBuilder<ChatConversa
   private readonly navigation = new MutableTurnNavigationIndex()
   private readonly referenceLabels = new ReferenceLabelProjector()
   private readonly skillNames = new SkillNameProjector()
+  private readonly revisions = new RevisionVisibilityProjector()
   private order: readonly string[] = EMPTY_KEYS
   private latestGroupInput: ConversationGroupInput<ChatConversationViewNode>
   private readonly readGroupNode = (key: NodeKey): ChatConversationViewNode | undefined => this.store.get(key)
@@ -866,7 +1025,7 @@ export class ChatSnapshotBuilder implements ConversationViewBuilder<ChatConversa
     readonly nodes: readonly ChatConversationViewNode[]
     readonly timeline: ConversationTimelineSnapshot
   }): ChatSnapshot {
-    const nodes = this.skillNames.replace(this.referenceLabels.replace(input.nodes))
+    const nodes = this.revisions.replace(this.skillNames.replace(this.referenceLabels.replace(input.nodes)))
     this.store.replace(nodes)
     this.order = orderedVisibleChatNodes(nodes).map(node => node.key)
     this.locations.rebuild(this.order, this.store)
@@ -890,7 +1049,10 @@ export class ChatSnapshotBuilder implements ConversationViewBuilder<ChatConversa
     readonly timeline: ConversationTimelineSnapshot
     readonly changedTurns?: readonly number[]
   }): ChatSnapshot {
-    const upserts = this.skillNames.apply(this.referenceLabels.apply(input.upserts, this.store), this.store)
+    const upserts = this.revisions.apply(
+      this.skillNames.apply(this.referenceLabels.apply(input.upserts, this.store), this.store),
+      this.store,
+    )
     const processTurns = new Set<number>()
     let structural = false
     const contentOnly: ChatConversationViewNode[] = []

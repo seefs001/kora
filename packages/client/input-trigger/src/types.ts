@@ -140,7 +140,7 @@ export interface ClientSessionContext {
 }
 
 /** Trigger character a source binds to. */
-export type TriggerChar = '/' | '@'
+export type TriggerChar = '/' | '@' | '#'
 
 /** Where the trigger token sits in the draft: leading (trimmed draft starts with it) or inline. */
 export type TriggerPosition = 'leading' | 'inline'
@@ -271,8 +271,10 @@ export interface ReferenceCodec {
  */
 export interface InputTriggerSource {
   readonly trigger: TriggerChar
-  /** Menu group label; unique per trigger — duplicate registration throws. */
+  /** Menu group identifier; unique per trigger — duplicate registration throws. */
   readonly name: string
+  /** Optional display heading for this source's menu group (falls back to `slash.menu` locale lookup by `name`). */
+  readonly label?: string | (() => string)
   /** Menu group display order (lower = higher in the list; default 0). */
   readonly order?: number
   /** Whether the menu renders the source-title row; defaults to true. */

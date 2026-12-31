@@ -99,10 +99,14 @@ export interface ILayout {
   ): Promise<PanelNavigationResult>
 }
 
+/** Time window (ms) to retain an unhandled panel navigation target during plugin cold start. */
+const PENDING_NAVIGATION_TTL_MS = 15_000
+
 /** Cross-plugin panel-action face (ctx.layout). */
 export class LayoutController implements ILayout {
   private navigation = new AbortController()
   private readonly panelNavigators = new Map<string, PanelNavigator>()
+  private readonly pendingNavigations = new Map<string, { readonly target: PanelNavigationTarget; readonly ts: number }>()
 
   /**
    * @param panels - actions of the instance shared with the root entry.
@@ -138,6 +142,7 @@ export class LayoutController implements ILayout {
   dispose(): void {
     this.navigation.abort()
     this.panelNavigators.clear()
+    this.pendingNavigations.clear()
   }
 
   /** Toggle the sidebar panel (closed ⟷ contract default width). */
@@ -158,6 +163,20 @@ export class LayoutController implements ILayout {
   /** Register a panel-specific navigation handler for cross-feature deep links. */
   registerPanelNavigator(panelId: string, navigator: PanelNavigator): () => void {
     this.panelNavigators.set(panelId, navigator)
+    const pending = this.pendingNavigations.get(panelId)
+    if (pending !== undefined) {
+      this.pendingNavigations.delete(panelId)
+      if (Date.now() - pending.ts <= PENDING_NAVIGATION_TTL_MS) {
+        void Promise.resolve().then(async () => {
+          if (this.panelNavigators.get(panelId) !== navigator) return
+          try {
+            await navigator(pending.target)
+          } catch (error: unknown) {
+            console.error(`[ui-layout] deferred panel navigation for "${panelId}" failed:`, error)
+          }
+        })
+      }
+    }
     return () => {
       if (this.panelNavigators.get(panelId) === navigator) {
         this.panelNavigators.delete(panelId)
@@ -177,11 +196,13 @@ export class LayoutController implements ILayout {
     }
     const navigator = this.panelNavigators.get(panelId)
     if (navigator !== undefined) {
+      this.pendingNavigations.delete(panelId)
       const outcome = await navigator(target)
       if (typeof outcome === 'boolean') return { handled: outcome }
       if (outcome !== undefined) return outcome
       return { handled: true }
     }
+    this.pendingNavigations.set(panelId, { target, ts: Date.now() })
     const mainId = panelId as MainPanelId
     if (this.hasMainPanel(mainId)) {
       this.selectPanel(mainId)

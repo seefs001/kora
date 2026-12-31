@@ -134,7 +134,7 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, t
                   shows its raw name — hence the cast past the typed key union. */}
               {group.showGroupTitle === false || group.items.some(item => item.section !== undefined)
                 ? null
-                : <div className={css.groupTitle} role="presentation" data-source={group.source}>{t(group.source as MenuKey)}</div>}
+                : <div className={css.groupTitle} role="presentation" data-source={group.source}>{group.label ?? t(group.source as MenuKey)}</div>}
               {group.status === 'pending' && group.items.length === 0
                 ? (
                   <div role="status" aria-label={t('loading')} data-source={group.source}>
@@ -178,6 +178,7 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, t
                         {item.label !== undefined && item.label.toLowerCase() !== item.name.toLowerCase() && (
                           <span className={css.itemAlias}>{item.name}</span>
                         )}
+                        {item.hint !== undefined && <span className={css.itemHint}>{item.hint}</span>}
                         {item.description !== undefined && <span className={css.itemDescription}>{item.description}</span>}
                         {item.drill === true && (
                           <span className={css.trailing}>

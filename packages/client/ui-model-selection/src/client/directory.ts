@@ -62,6 +62,7 @@ export class ModelDirectory {
    * @param address - direct-parent address for a child, absent for an ordinary Session.
    * @param catalog - Host-generation catalog shared by every Session.
    * @param projected - durable model selection projected from Session history.
+   * @param transformSelection - optional async selection hook pipeline (e.g. effort memory).
    */
   constructor(
     private readonly selectModel: (
@@ -70,6 +71,10 @@ export class ModelDirectory {
     private readonly address: () => SubagentAddress | undefined,
     private readonly catalog: ModelCatalogDirectory,
     private readonly projected: ObservableSnapshot<unknown>,
+    private readonly transformSelection?: (
+      selection: ModelSelection,
+      state: ModelDirectoryState,
+    ) => ModelSelection | Promise<ModelSelection>,
   ) {
     this.unsubscribeCatalog = catalog.store.subscribe(() => { this.syncInputs() })
     this.unsubscribeSelection = projected.subscribe(() => { this.syncInputs() })
@@ -97,8 +102,20 @@ export class ModelDirectory {
   async select(selection: ModelSelection): Promise<RemoteResult<void>> {
     this.assertAvailable()
     const generation = ++this.generation
+    const snapshotBefore = this.store.getSnapshot()
     this.store.update((s) => { s.status = 'selecting'; s.pending = selection; s.error = null })
-    const result = await this.selectModel(selection)
+    let resolved = selection
+    if (this.transformSelection !== undefined) {
+      const transformed = this.transformSelection(selection, snapshotBefore)
+      resolved = transformed instanceof Promise ? await transformed : transformed
+      if (this.disposed || generation !== this.generation) {
+        return { ok: true, value: undefined }
+      }
+      if (resolved !== selection) {
+        this.store.update((s) => { s.pending = resolved })
+      }
+    }
+    const result = await this.selectModel(resolved)
     if (this.disposed || generation !== this.generation) {
       return result.ok ? { ok: true, value: undefined } : result
     }

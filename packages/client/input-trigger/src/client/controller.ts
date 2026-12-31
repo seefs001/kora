@@ -79,8 +79,8 @@ export class InputTriggerController {
    * spawn/exit) — render-side consumers subscribe instead of re-reading a
    * mutable answer.
    */
-  readonly lexicon: SnapshotStore<ReadonlyMap<TriggerChar, readonly string[]>> =
-    createSnapshotStore<ReadonlyMap<TriggerChar, readonly string[]>>(new Map())
+  readonly lexicon: SnapshotStore<ReadonlyMap<Exclude<TriggerChar, '#'>, readonly string[]>> =
+    createSnapshotStore<ReadonlyMap<Exclude<TriggerChar, '#'>, readonly string[]>>(new Map())
 
   /** The authoritative hit: single truth for span CAS material (menu snapshot never carries it alone). */
   private hit: TriggerHit | null = null
@@ -438,6 +438,26 @@ export class InputTriggerController {
     const roster = this.deps.roster.sources(this.hit.trigger)
       .filter(source => launched === null || source.name === launched)
     if (roster.length === 0) return
+    const labelsBySource = new Map<string, string | undefined>()
+    for (const src of roster) {
+      try {
+        const resolved = typeof src.label === 'function' ? src.label() : src.label
+        labelsBySource.set(src.name, resolved !== undefined && resolved !== '' ? resolved : undefined)
+      } catch {
+        labelsBySource.set(src.name, undefined)
+      }
+    }
+    const cur = this.menu.getSnapshot()
+    let labelsChanged = false
+    const nextGroups = cur.groups.map((group) => {
+      if (!labelsBySource.has(group.source)) return group
+      const nextLabel = labelsBySource.get(group.source)
+      if (group.label === nextLabel) return group
+      labelsChanged = true
+      const { label: _prev, ...rest } = group
+      return nextLabel === undefined ? rest : { ...rest, label: nextLabel }
+    })
+    if (labelsChanged) this.menu.set({ ...cur, groups: nextGroups })
     this.fetchCandidates(this.hit, roster)
   }
 
@@ -475,9 +495,9 @@ export class InputTriggerController {
   /** Re-poll every lexicon-bearing source and publish the aggregated rolls (see the store doc). */
   private refreshLexicon(): void {
     const projection = this.project()
-    const rolls = new Map<TriggerChar, readonly string[]>()
+    const rolls = new Map<Exclude<TriggerChar, '#'>, readonly string[]>()
     for (const src of this.deps.roster.all()) {
-      if (src.lexicon === undefined) continue
+      if (src.lexicon === undefined || src.trigger === '#') continue
       let names: readonly string[] | undefined
       try {
         names = src.lexicon(projection)

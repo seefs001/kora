@@ -3,7 +3,7 @@ import type { ComponentType, ReactNode } from 'react'
 import type { SkillEntry } from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
-import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
+import type { ProcessHighlightIcon } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {} from '@deepseek-ai/dsh-client-ui-code-viewer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -70,37 +70,82 @@ export interface DshFsCommit {
   readonly canonicalPath?: string | undefined
 }
 
-/** Panel destination kind recognized from DSH-FS paths or GitHub projections. */
-export type DshPanelKind =
-  | 'board'
-  | 'cos'
-  | 'roles'
-  | 'paseo'
-  | 'snippets'
-  | 'session-groups'
-  | 'acp'
-  | 'github'
+/** Open-ended panel destination kind contributed by plugins to Tool Lens. */
+export type DshPanelKind = string
 
-/** Structured target describing which host panel or GitHub URL a DSH-FS path maps to. */
-export interface DshPanelTarget {
-  readonly kind: DshPanelKind
+/** Input passed to a registered Tool Lens path resolver. */
+export interface ToolLensPathMatchInput {
+  readonly rawPath: string
+  readonly normalizedPath: string
+  /** Relative path beneath `~/.dsh/` or `dshfs://`, or empty string for ordinary workspace paths. */
+  readonly dshFsRel: string
+  readonly commits: readonly DshFsCommit[]
+  readonly locale?: string | undefined
+}
+
+/** Match result returned by a plugin path/commit resolver. */
+export interface ToolLensMatchedTarget {
+  readonly kind?: string | undefined
   readonly panelId?: string | undefined
-  readonly taskId?: string | undefined
-  readonly uid?: string | undefined
-  readonly routineId?: string | undefined
-  readonly deskId?: string | undefined
-  readonly tab?: string | undefined
-  readonly wikiPage?: string | undefined
-  readonly roleId?: string | undefined
-  readonly skill?: string | undefined
-  readonly snippetId?: string | undefined
-  readonly trigger?: string | undefined
+  readonly slot?: string | undefined
+  readonly needLayout?: boolean | undefined
+  readonly route?: string | undefined
+  readonly params?: Readonly<Record<string, unknown>> | null | undefined
+  readonly buildParams?: ((sessionId?: string) => Readonly<Record<string, unknown>> | null | undefined) | undefined
   readonly webUrl?: string | undefined
   readonly label?: string | undefined
   readonly title?: string | undefined
+  readonly entityId?: string | undefined
+  readonly highlightLabel?: string | undefined
+  readonly highlightIcon?: ProcessHighlightIcon | undefined
+  readonly icon?: ComponentType<IconProps> | undefined
 }
 
-/** Resolved executable action for opening a DSH panel or GitHub URL. */
+/** Normalized target produced by {@link ToolLensService}. */
+export interface ToolLensResolvedTarget {
+  readonly id: string
+  readonly kind: DshPanelKind
+  readonly panelId?: string | undefined
+  readonly slot: string
+  readonly needLayout: boolean
+  readonly icon: ComponentType<IconProps>
+  readonly route?: string | undefined
+  readonly params?: Readonly<Record<string, unknown>> | null | undefined
+  readonly buildParams?: ((sessionId?: string) => Readonly<Record<string, unknown>> | null | undefined) | undefined
+  readonly webUrl?: string | undefined
+  readonly label?: string | undefined
+  readonly title?: string | undefined
+  readonly entityId?: string | undefined
+  readonly highlightLabel?: string | undefined
+  readonly highlightIcon?: ProcessHighlightIcon | undefined
+}
+
+/** Plugin contribution registering a DSH-FS path/commit deep-link resolver. */
+export interface ToolLensPathContribution {
+  readonly id: string
+  /** Evaluation order (lower runs first; default 100). */
+  readonly order?: number | undefined
+  readonly kind?: string | undefined
+  readonly panelId?: string | undefined
+  readonly slot?: string | undefined
+  readonly needLayout?: boolean | undefined
+  readonly icon?: ComponentType<IconProps> | undefined
+  readonly highlightIcon?: ProcessHighlightIcon | undefined
+  readonly commitKinds?: readonly string[] | undefined
+  readonly matchPath?: ((input: ToolLensPathMatchInput) => ToolLensMatchedTarget | null | undefined) | undefined
+  readonly matchCommit?: ((commit: DshFsCommit, locale?: string) => ToolLensMatchedTarget | null | undefined) | undefined
+}
+
+/** Plugin contribution registering a dedicated `tool.call.toolview` renderer via `ctx.toolLens`. */
+export interface ToolLensToolViewContribution {
+  readonly toolName: string
+  readonly priority?: number | undefined
+  readonly locale?: string | undefined
+  readonly inject?: ((sessionId: SessionId) => Record<string, unknown>) | undefined
+  readonly component: (props: never) => ReactNode
+}
+
+/** Resolved executable action for opening a DSH panel or external URL. */
 export interface ResolvedPanelAction {
   readonly kind: DshPanelKind
   readonly Icon: ComponentType<IconProps>

@@ -76,6 +76,14 @@ export interface AssistantActionOwnerProps {
 export interface UserActionOwnerProps {
   /** Durable identity of the message; a synthetic projection without one offers no actions. */
   messageId: MessageId
+  /** Count of committed in-place revisions applied to this message, if revised. */
+  readonly revisionCount?: number | undefined
+  /** Latest committed revision event sequence, if revised. */
+  readonly revisionSeq?: SessionSeq | undefined
+  /** Timestamp of the latest committed revision, if revised. */
+  readonly revisionTime?: number | undefined
+  /** Whether a revision on this message shadowed later surface nodes. */
+  readonly clearedLater?: boolean | undefined
 }
 
 /** Stable quota failure codes retained in the Session log; both raise the frame-wide notice. */

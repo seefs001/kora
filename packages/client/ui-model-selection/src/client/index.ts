@@ -30,6 +30,12 @@ export { ModelDirectory } from './directory.ts'
 export type { ModelCatalogState } from './catalog.ts'
 export type { ModelDirectoryState } from './directory.ts'
 export { ModelDirectoryResolver } from './service.ts'
+export type {
+  ModelCommandOptionsContext,
+  ModelCommandOptionsHook,
+  ModelSelectionHook,
+  ModelSelectionHookContext,
+} from './service.ts'
 export type { ModelLabelOwner, ModelSelectInjected, ModelTeamIconOwner } from './slots.ts'
 export type { ModelKey } from './locales.ts'
 
@@ -143,14 +149,16 @@ export function apply(ctx: ClientContext): void {
           if (!available(session.sessionId)) {
             throw new Error('model selection is unavailable for addressed subagent sessions')
           }
-          return optionsOf(await models.directoryFor(session.sessionId).load(), t)
+          const state = await models.directoryFor(session.sessionId).load()
+          return models.transformCommandOptions(optionsOf(state, t), { sessionId: session.sessionId, state })
         },
         onSelect: async (option, session) => {
           if (!available(session.sessionId)) {
             throw new Error('model selection is unavailable for addressed subagent sessions')
           }
           const directory = models.directoryFor(session.sessionId)
-          const selection = selectionOf(directory.store.getSnapshot(), option.id)
+          const canonicalId = models.resolveCommandOptionId(option.id)
+          const selection = selectionOf(directory.store.getSnapshot(), canonicalId)
           if (selection === undefined) {
             throw new Error('this provider\'s catalog failed to load — pick a model from a loaded group')
           }

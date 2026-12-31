@@ -1,5 +1,4 @@
-/** Mount the Tool Lens domain: locales, specialized/augmented toolviews, panel actions, batches, and highlights. */
-import { createElement } from 'react'
+/** Mount the Tool Lens domain: service contribution registry, locales, native tool views, batches, and highlights. */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { MenuAction } from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -16,17 +15,14 @@ import { registerLensHighlights } from './highlights.ts'
 import {
   BatchTailView,
   BatchTopView,
-  GithubFetchRow,
-  PaseoSyncRow,
   SkillRow,
-  type OpenLocalInjected,
-  type PaseoSyncRowInjected,
   type SkillRowInjected,
 } from './InspectViews.tsx'
 import { LENS_DICTIONARIES, LENS_NS } from './locales.ts'
-import { PANEL_SPECS, dshPanelTarget, hasSlotKey, resolvePanelAction } from './panel-nav.ts'
+import { resolvePanelActionForPath } from './panel-nav.ts'
 import { createCheckoutResolver, createSkillResolver, sessionDir } from './resolvers.ts'
-import type { DshPanelKind, ToolLensApplyOptions } from './types.ts'
+import { ToolLensService } from './service.ts'
+import type { ToolLensApplyOptions } from './types.ts'
 
 const LENS_PRIORITY = -10
 
@@ -36,6 +32,8 @@ const LENS_PRIORITY = -10
  * @param options - Optional assembly-injected fallback renderer for unkeyed augmented tools.
  */
 export function applyToolLens(ctx: ClientContext, options: ToolLensApplyOptions = {}): void {
+  ctx.use(ToolLensService)
+
   ctx.inject(['locale'], (scope) => {
     scope.effect(
       () => scope.locale.register(LENS_NS, LENS_DICTIONARIES),
@@ -70,20 +68,6 @@ export function applyToolLens(ctx: ClientContext, options: ToolLensApplyOptions 
     }
   }, 'tool-lens: skill catalog')
 
-  const openLocalInject = (sessionId: SessionId): OpenLocalInjected => ({
-    openLocalPath(path: string, cwd?: string): void {
-      if (path === '') return
-      const sidebarRight = ctx.get('sidebarRight')
-      if (sidebarRight === undefined) return
-      const dir = cwd ?? sessionDir(ctx, sessionId)
-      try {
-        sidebarRight.openResource(fileAddressFor(sessionId, dir, path))
-      } catch (error: unknown) {
-        console.error('[ui-tool/lens] open file failed:', error)
-      }
-    },
-  })
-
   const skillInject = (sessionId: SessionId): SkillRowInjected => ({
     async openSkill(name: string, baseDir?: string): Promise<boolean> {
       const list = await skillResolver.catalog(sessionId)
@@ -103,47 +87,13 @@ export function applyToolLens(ctx: ClientContext, options: ToolLensApplyOptions 
     },
   })
 
-  const paseoInject = (sessionId: SessionId): PaseoSyncRowInjected => {
-    const canOpenHub = hasSlotKey(ctx, 'sidebar.panellist', 'paseo-hub')
-      && ctx.get('layout') !== undefined
-    return {
-      ...openLocalInject(sessionId),
-      getConvTranslate: () => ctx.locale.bind(CONVERSATION_NS),
-      ...(canOpenHub ? {
-        openPaseoHub(trigger?: string): void {
-          resolvePanelAction(
-            ctx,
-            { kind: 'paseo', panelId: 'paseo-hub', ...(trigger !== undefined ? { trigger } : {}) },
-            { sessionId },
-          )?.run()
-        },
-      } : {}),
-    }
-  }
-
-  ctx.slots.inject('tool.call.toolview', function* () {
-    yield ctx.slots.register({
-      name: 'tool.call.toolview',
-      key: 'skill',
-      priority: LENS_PRIORITY,
-      locale: LENS_NS,
-      inject: skillInject,
-    }, SkillRow)
-    yield ctx.slots.register({
-      name: 'tool.call.toolview',
-      key: 'github_fetch',
-      priority: LENS_PRIORITY,
-      locale: LENS_NS,
-      inject: openLocalInject,
-    }, GithubFetchRow)
-    yield ctx.slots.register({
-      name: 'tool.call.toolview',
-      key: 'paseo_sync',
-      priority: LENS_PRIORITY,
-      locale: LENS_NS,
-      inject: paseoInject,
-    }, PaseoSyncRow)
-  })
+  ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
+    name: 'tool.call.toolview',
+    key: 'skill',
+    priority: LENS_PRIORITY,
+    locale: LENS_NS,
+    inject: skillInject,
+  }, SkillRow))
 
   const AugmentedRow = createAugmentLens(ctx, checkoutResolver, options.renderFallback)
   ctx.slots.inject('tool.call.toolview', function* () {
@@ -171,28 +121,14 @@ export function applyToolLens(ctx: ClientContext, options: ToolLensApplyOptions 
     locale: LENS_NS,
   }, UnpreviewablePanelAction))
 
-  const panelKinds = Object.keys(PANEL_SPECS) as DshPanelKind[]
-  ctx.slots.inject('contextMenu.icon', function* () {
-    for (const kind of panelKinds) {
-      const IconComponent = PANEL_SPECS[kind].Icon
-      yield ctx.slots.register({
-        name: 'contextMenu.icon',
-        key: `tool-lens.panel.${kind}`,
-      }, () => createElement(IconComponent, { size: 16 }))
-    }
-  })
-
   const fileMenuActions = (
     sessionId: SessionId | undefined,
     rawPath: string,
     separatorBefore: boolean,
   ): readonly MenuAction[] => {
-    const locale = ctx.get('locale')
-    const lensT = locale !== undefined ? locale.bind(LENS_NS) : undefined
     const cwd = sessionDir(ctx, sessionId)
     const resolved = resolveFilePathFor(cwd, rawPath)
-    const target = dshPanelTarget(resolved || rawPath, [], lensT)
-    const action = resolvePanelAction(ctx, target, { sessionId, t: lensT })
+    const action = resolvePanelActionForPath(ctx, resolved || rawPath, [], { sessionId })
     if (action === null) return []
     return [{
       id: 'open-panel',
@@ -203,15 +139,21 @@ export function applyToolLens(ctx: ClientContext, options: ToolLensApplyOptions 
     }]
   }
 
+  const observePanelSources = () => {
+    const locale = ctx.get('locale')
+    const toolLens = ctx.get('toolLens')
+    return [
+      ...(locale !== undefined ? [locale] : []),
+      ...(toolLens !== undefined ? [toolLens] : []),
+    ]
+  }
+
   ctx.inject(['contextMenus'], (scope) => {
     scope.effect(() => scope.contextMenus.register({
       id: 'tool-lens.panel.file',
       target: 'file',
       order: 50,
-      observe: () => {
-        const locale = ctx.get('locale')
-        return locale !== undefined ? [locale] : []
-      },
+      observe: observePanelSources,
       resolve: ({ sessionId, path }) => fileMenuActions(sessionId, path, false),
     }), 'tool-lens: file panel menu')
 
@@ -219,10 +161,7 @@ export function applyToolLens(ctx: ClientContext, options: ToolLensApplyOptions 
       id: 'tool-lens.panel.tab',
       target: 'tab',
       order: 150,
-      observe: () => {
-        const locale = ctx.get('locale')
-        return locale !== undefined ? [locale] : []
-      },
+      observe: observePanelSources,
       resolve: ({ sessionId, tab }) => {
         const parsed = parseFileResourcePath(tab.contentId)
         if (parsed === null) return []
