@@ -1,27 +1,10 @@
-import { createRequire } from 'node:module'
-import { join, posix } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { posix } from 'node:path'
+import { isBinary } from '@deepseek-ai/dsh-util-text-detection'
 import { REDACTION_MARKER } from './backend.js'
 import { runtimePath } from './setup.js'
 import { agentCommand, inDirectory, operateJob, validJobId } from './jobs.js'
 
-const loadHostTextDetection = async () => {
-  try { return await import('@deepseek-ai/dsh-util-text-detection') } catch {}
-  const anchor = process.env.DSH_INSTALL_DIR ? join(process.env.DSH_INSTALL_DIR, 'package.json') : process.argv[1]
-  if (!anchor) return null
-  try {
-    const req = createRequire(anchor)
-    try { return await import(pathToFileURL(req.resolve('@deepseek-ai/dsh-util-text-detection')).href) } catch {}
-    const hostReq = createRequire(req.resolve('@deepseek-ai/dsh-workspace-changes/package.json'))
-    return await import(pathToFileURL(hostReq.resolve('@deepseek-ai/dsh-util-text-detection')).href)
-  } catch { return null }
-}
-const hostTextDetection = await loadHostTextDetection()
-const isBinaryBytes = bytes => (
-  typeof hostTextDetection?.isBinary === 'function'
-    ? hostTextDetection.isBinary(bytes)
-    : bytes.subarray(0, 8000).includes(0)
-)
+const isBinaryBytes = bytes => isBinary(bytes)
 
 const ACCESS = {
   files: ['ls', 'read', 'write', 'mkdir'],
@@ -31,6 +14,7 @@ const ACCESS = {
 
 export const modes = Object.keys(ACCESS)
 export const operations = new Set(Object.values(ACCESS).flat())
+export const readOnlyOperations = new Set(['ls', 'read', 'jobs', 'job'])
 
 export class InputError extends Error {
   constructor(message, options = {}) {

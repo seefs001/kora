@@ -63,6 +63,9 @@ window.__ModuleLoader__.load({
       btwLabel: '/btw', btwTitle: 'Quick /btw', btwDesc: 'Ask without interrupting this conversation',
       btwAsk: 'Quick /btw', btwPlaceholder: 'Ask a quick side question…',
       btwIntro: 'Ask a quick side question without interrupting, saving to this conversation, or running tools.',
+      btwIntroAcp: 'Ask a quick side question on an isolated native model without interrupting this ACP turn, saving to chat, or running tools.',
+      btwAcpFallback: 'Native fallback',
+      btwAcpFallbackTip: 'ACP sessions route /btw to a native completion model so the active ACP turn is never interrupted.',
       btwSend: 'Ask', btwStop: 'Stop', btwClear: 'Clear', btwClose: 'Close /btw',
       btwSync: 'Sync & clear', btwSyncPending: 'Next question clears {n} turns',
       btwLongQuestion: 'Shorten the question to 32,000 characters or fewer.',
@@ -98,6 +101,9 @@ window.__ModuleLoader__.load({
       btwLabel: '/btw', btwTitle: '临时插问 /btw', btwDesc: '不打断主聊的轻量只读追问',
       btwAsk: '插问 /btw', btwPlaceholder: '问一个临时小问题…',
       btwIntro: '复用当前主聊前缀缓存快速追问，不写入主聊记录，也不调用工具。',
+      btwIntroAcp: '使用原生补全模型独立追问，不打断当前 ACP 主回合，不写入主聊记录，也不调用工具。',
+      btwAcpFallback: '原生回退',
+      btwAcpFallbackTip: 'ACP 会话的 /btw 已隔离到原生补全模型执行，不会中断正在运行的主回合。',
       btwSend: '提问', btwStop: '停止', btwClear: '清空', btwClose: '关闭 /btw',
       btwSync: '同步并清空', btwSyncPending: '下轮清空 {n} 轮',
       btwLongQuestion: '请将问题缩短至 32000 字以内。',
@@ -236,6 +242,7 @@ window.__ModuleLoader__.load({
       streamQuestion: '',
       streamQuote: '',
       route: null,
+      fallbackFromAcp: false,
       mainAdvanced: false,
       error: '',
       notice: '',
@@ -294,6 +301,7 @@ window.__ModuleLoader__.load({
             loaded: true,
             turns: thread?.turns ?? prev.turns,
             route: thread?.route ?? prev.route,
+            fallbackFromAcp: Boolean(thread?.fallbackFromAcp ?? prev.fallbackFromAcp),
             mainAdvanced: Boolean(thread?.mainAdvanced),
           }))
         } catch {
@@ -343,6 +351,7 @@ window.__ModuleLoader__.load({
           streamReasoning: '',
           streamQuestion: '',
           streamQuote: '',
+          fallbackFromAcp: false,
           mainAdvanced: false,
           error: '',
           notice: '',
@@ -432,6 +441,7 @@ window.__ModuleLoader__.load({
             if (ev.type === 'meta') {
               patch(id, {
                 route: ev.route ?? null,
+                fallbackFromAcp: Boolean(ev.fallbackFromAcp),
                 mainAdvanced: Boolean(ev.mainAdvanced),
               })
             } else if (ev.type === 'delta') {
@@ -451,6 +461,7 @@ window.__ModuleLoader__.load({
                 streaming: false,
                 turns: ev.thread?.turns ?? (ev.turn ? [...prev.turns, ev.turn] : prev.turns),
                 route: ev.thread?.route ?? prev.route,
+                fallbackFromAcp: Boolean(ev.thread?.fallbackFromAcp ?? prev.fallbackFromAcp),
                 mainAdvanced: Boolean(ev.thread?.mainAdvanced),
                 streamText: '',
                 streamReasoning: '',
@@ -527,9 +538,15 @@ window.__ModuleLoader__.load({
           }
         }, 'side-chat: visibility')
 
-        const canOpen = id => Boolean(id)
-          && ctx.sessions.list.getSnapshot()?.byId?.[id]?.origin !== 'side'
+        const isAcpProvider = provider => typeof provider === 'string' && provider.trim().toLowerCase().startsWith('acp-')
+        const projectedProviderOf = projection => {
+          const sel = projection?.next ?? projection?.lastUsed ?? (typeof projection?.provider === 'string' ? projection : null)
+          return typeof sel?.provider === 'string' ? sel.provider : ''
+        }
+        const isEligibleSession = (snapshot, id) => Boolean(id)
+          && snapshot?.byId?.[id]?.origin !== 'side'
           && !ctx.sessions.subagentAddress(id)
+        const canOpen = id => isEligibleSession(ctx.sessions.list.getSnapshot(), id)
 
         function useBtw(sessionId) {
           return React.useSyncExternalStore(
@@ -540,7 +557,7 @@ window.__ModuleLoader__.load({
 
         function Trigger({ sessionId, useSessions, t, compact }) {
           const btwState = useBtw(sessionId)
-          const eligible = useSessions(s => Boolean(sessionId) && s.byId?.[sessionId]?.origin !== 'side' && !ctx.sessions.subagentAddress(sessionId))
+          const eligible = useSessions(s => isEligibleSession(s, sessionId))
           const anchorRef = React.useRef(null)
           const [dockNarrow, setDockNarrow] = React.useState(false)
           React.useEffect(() => {
@@ -590,7 +607,7 @@ window.__ModuleLoader__.load({
 
         function BtwSelectionAction({ sessionId, readText, clearSelection, dismiss, useSessions, t }) {
           const useReadSessions = typeof useSessions === 'function' ? useSessions : () => true
-          const eligible = useReadSessions(s => Boolean(sessionId) && s.byId?.[sessionId]?.origin !== 'side' && !ctx.sessions.subagentAddress(sessionId))
+          const eligible = useReadSessions(s => isEligibleSession(s, sessionId))
           if (!eligible) return null
           return h('button', {
             type: 'button',
@@ -628,8 +645,11 @@ window.__ModuleLoader__.load({
           }
         }
 
-        function BtwDock({ sessionId, inputActions, t }) {
+        function BtwDock({ sessionId, inputActions, useProjection, t }) {
           const state = useBtw(sessionId)
+          const useReadProjection = typeof useProjection === 'function' ? useProjection : () => undefined
+          const isAcpSession = isAcpProvider(projectedProviderOf(useReadProjection('modelSelection')))
+          const isolatedFromAcp = Boolean(state.fallbackFromAcp || isAcpSession)
           const inputRef = React.useRef(null)
           const bodyRef = React.useRef(null)
           const lastSessionRef = React.useRef(sessionId)
@@ -795,6 +815,7 @@ window.__ModuleLoader__.load({
                   h('span', null, t('btwTitle'))),
                 h('div', { className: 'sc-btw-meta' },
                   state.route?.model && h('span', { className: 'sc-btw-pill', 'data-hide-narrow': '', title: `${state.route.provider}/${state.route.model}` }, state.route.model),
+                  state.fallbackFromAcp && h('span', { className: 'sc-btw-pill', 'data-hide-narrow': '', title: t('btwAcpFallbackTip') }, t('btwAcpFallback')),
                   latestStat?.badge && h('span', { className: 'sc-btw-pill', 'data-tone': 'cached', title: latestStat.detail }, latestStat.badge),
                   state.mainAdvanced && !state.syncNext && h('span', { className: 'sc-btw-pill', 'data-tone': 'warn', 'data-hide-narrow': '', title: t('btwMainUpdated') }, t('btwMainUpdated'))),
                 h('div', { className: 'sc-btw-actions' },
@@ -823,7 +844,7 @@ window.__ModuleLoader__.load({
                     onClick: () => btw.close(sessionId),
                   }))),
               h('div', { className: 'sc-btw-body', ref: bodyRef },
-                state.turns.length === 0 && !state.streaming && h('p', { className: 'sc-btw-empty' }, t('btwIntro')),
+                state.turns.length === 0 && !state.streaming && h('p', { className: 'sc-btw-empty' }, t(isolatedFromAcp ? 'btwIntroAcp' : 'btwIntro')),
                 state.turns.map(turn => {
                   const stat = formatTurnStat(turn, t)
                   return h('div', { key: turn.id, className: 'sc-btw-turn' },

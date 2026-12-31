@@ -15,6 +15,78 @@ import { DSH_FS_MASTER_SERVER_NAME } from './reverse-mcp.js'
 import { RpcError } from './transport.js'
 
 const DEFAULT_LEASE_TTL_MS = 15 * 60_000
+const NON_EXECUTION_MODES = new Set(['plan', 'ask'])
+const REVERSE_MCP_DISPATCHERS = new WeakMap()
+
+function inferReverseMcpServerName(params) {
+  if (typeof params?.serverName === 'string' && params.serverName.trim()) {
+    return params.serverName.trim()
+  }
+  const toolName = typeof params?.toolName === 'string'
+    ? params.toolName.trim()
+    : (typeof params?.params?.name === 'string' ? params.params.name.trim() : '')
+  if (toolName.startsWith('dshfs_')) return DSH_FS_MASTER_SERVER_NAME
+  return 'dsh_agents'
+}
+
+function registerReverseMcpRoute(daemonRegistry, machineId, sessionIds, handler) {
+  if (!daemonRegistry || typeof daemonRegistry.registerReverseRpcHandler !== 'function') {
+    return null
+  }
+  const keys = [...new Set(
+    (Array.isArray(sessionIds) ? sessionIds : [sessionIds])
+      .filter(id => typeof id === 'string' && id.trim().length > 0)
+      .map(id => `${machineId}:${id.trim()}`),
+  )]
+  if (keys.length === 0) return null
+
+  let entry = REVERSE_MCP_DISPATCHERS.get(daemonRegistry)
+  if (!entry) {
+    const routes = new Map()
+    const disposeBrokerHandler = daemonRegistry.registerReverseRpcHandler('reverseMcp.call', async (srcMachineId, frame) => {
+      const params = frame?.params && typeof frame.params === 'object' ? frame.params : {}
+      const sid = typeof params.sessionId === 'string' ? params.sessionId.trim() : ''
+      const route = sid ? routes.get(`${srcMachineId}:${sid}`) : undefined
+      if (!route) {
+        const err = new Error(`No active Reverse MCP session route for machine "${srcMachineId}" session "${sid}".`)
+        err.code = 'NOT_FOUND'
+        throw err
+      }
+      return route(srcMachineId, frame)
+    })
+    entry = { routes, disposeBrokerHandler }
+    REVERSE_MCP_DISPATCHERS.set(daemonRegistry, entry)
+  }
+
+  for (const key of keys) {
+    entry.routes.set(key, handler)
+  }
+
+  return () => {
+    for (const key of keys) {
+      if (entry.routes.get(key) === handler) {
+        entry.routes.delete(key)
+      }
+    }
+    if (entry.routes.size === 0) {
+      try { entry.disposeBrokerHandler?.() } catch {}
+      REVERSE_MCP_DISPATCHERS.delete(daemonRegistry)
+    }
+  }
+}
+
+function isNonExecutionMode(modeId) {
+  return typeof modeId === 'string' && NON_EXECUTION_MODES.has(modeId.trim().toLowerCase())
+}
+
+function extractModeFromConfigOptions(configOptions) {
+  if (!Array.isArray(configOptions)) return null
+  const modeOpt = configOptions.find(item => item?.category === 'mode' && item?.type === 'select')
+  if (typeof modeOpt?.currentValue === 'string' && modeOpt.currentValue.trim()) return modeOpt.currentValue.trim()
+  const initialOpt = configOptions.find(item => item?.configId === 'mode')
+  if (typeof initialOpt?.value === 'string' && initialOpt.value.trim()) return initialOpt.value.trim()
+  return null
+}
 const DEFAULT_REVERSE_MCP_TOOLS = [
   'list_providers',
   'spawn_agent',
@@ -219,6 +291,70 @@ export class SessionLeaseController {
     return { ok: true, ackedUpToSeq: this.lastSeq }
   }
 
+  async renew({ ttlMs = DEFAULT_LEASE_TTL_MS, signal } = {}) {
+    if (!this.sessionLease || !this.active || this.fenced) return null
+    const safeTtl = typeof ttlMs === 'number' && Number.isFinite(ttlMs) && ttlMs > 0 ? Math.floor(ttlMs) : DEFAULT_LEASE_TTL_MS
+    if (typeof this.sessionLease.getLeaseState === 'function') {
+      const state = this.sessionLease.getLeaseState(this.sessionId)
+      if (
+        state
+        && (
+          state.state === 'master_owned'
+          || (state.workerMachineId && state.workerMachineId !== this.machineId)
+          || (typeof state.leaseEpoch === 'number' && this.leaseEpoch > 0 && state.leaseEpoch !== this.leaseEpoch)
+        )
+      ) {
+        this.fenced = true
+        this.active = false
+        this.fenceReason = 'operator_reclaim'
+        return null
+      }
+    }
+    if (typeof this.sessionLease.renewLease === 'function') {
+      const renewed = await this.sessionLease.renewLease({
+        sessionId: this.sessionId,
+        machineId: this.machineId,
+        leaseId: this.leaseId,
+        leaseEpoch: this.leaseEpoch,
+        ttlMs: safeTtl,
+        ...(signal ? { signal } : {}),
+      })
+      if (!renewed) return null
+      if (typeof renewed.leaseId === 'string' && renewed.leaseId) this.leaseId = renewed.leaseId
+      if (typeof renewed.tokenId === 'string' && renewed.tokenId) this.tokenId = renewed.tokenId
+      if (typeof renewed.token === 'string' && renewed.token) this.token = renewed.token
+      if (typeof renewed.leaseEpoch === 'number' && Number.isSafeInteger(renewed.leaseEpoch)) {
+        this.leaseEpoch = renewed.leaseEpoch
+      }
+      this.expiresAtMs = typeof renewed.expiresAtMs === 'number' && Number.isFinite(renewed.expiresAtMs)
+        ? renewed.expiresAtMs
+        : Date.now() + safeTtl
+      return this.snapshot()
+    }
+    const llmProxy = this.sessionLease.llmProxy ?? this.sessionLease.manager?.llmProxy ?? null
+    if (llmProxy && typeof llmProxy.issueLease === 'function' && this.leaseEpoch > 0) {
+      const previousLeaseId = this.leaseId
+      const issued = llmProxy.issueLease({
+        sessionId: this.sessionId,
+        machineId: this.machineId,
+        leaseEpoch: this.leaseEpoch,
+        ttlMs: safeTtl,
+      })
+      if (issued?.lease) {
+        if (previousLeaseId && previousLeaseId !== issued.lease.leaseId && typeof llmProxy.revokeLease === 'function') {
+          try { llmProxy.revokeLease(previousLeaseId) } catch {}
+        }
+        this.leaseId = issued.lease.leaseId
+        this.tokenId = issued.lease.tokenId ?? this.tokenId
+        this.token = issued.rawToken ?? this.token
+        this.expiresAtMs = issued.lease.expiresAtMs ?? (Date.now() + safeTtl)
+        return this.snapshot()
+      }
+    }
+    this.expiresAtMs = Date.now() + safeTtl
+    return this.snapshot()
+  }
+
   async fence(reason = 'normal_return', { signal } = {}) {
     if (!this.sessionLease || !this.active || this.fenced) return { ok: true, skipped: true }
     const mapped = mapFenceReason(reason)
@@ -293,12 +429,189 @@ export class RemoteAcpConnection {
     this.spawnModels = null
     this.spawnModes = null
     this.spawnConfigOptions = null
+    this.currentMode = extractModeFromConfigOptions(options.session?.configOptions)
+      ?? (typeof options.session?.modes?.currentModeId === 'string' && options.session.modes.currentModeId.trim() ? options.session.modes.currentModeId.trim() : null)
+      ?? extractModeFromConfigOptions(options.initialConfigOptions)
+      ?? (typeof options.modeId === 'string' && options.modeId.trim() ? options.modeId.trim() : null)
+      ?? (typeof options.mode === 'string' && options.mode.trim() ? options.mode.trim() : null)
+      ?? (typeof options.session?.native?.preferences?.mode === 'string' && options.session.native.preferences.mode.trim() ? options.session.native.preferences.mode.trim() : null)
     this.reverseMcp = null
     this.issuedReverseToken = null
+    this.disposeReverseMcpRoute = null
     this.unsubscribeEvents = null
+    this.unsubscribeMachineChange = null
+    this.renewalTimer = null
     this.leaseController = new SessionLeaseController(sessionLease)
     this.activeAbort = null
-    this.done = Promise.resolve({ exitCode: 0, signal: null })
+    this.exitNotified = false
+    this._resolveDone = null
+    this.done = new Promise(resolve => {
+      this._resolveDone = resolve
+    })
+  }
+
+  resolveDone(outcome) {
+    if (!this._resolveDone) return
+    const resolve = this._resolveDone
+    this._resolveDone = null
+    resolve(outcome)
+  }
+
+  stopRenewalTimer() {
+    if (this.renewalTimer !== null) {
+      clearInterval(this.renewalTimer)
+      this.renewalTimer = null
+    }
+  }
+
+  startRenewalTimer() {
+    this.stopRenewalTimer()
+    if (this.closed || this.stopping || this.options?.ephemeral) return
+    const leaseTtlMs = typeof this.options?.leaseTtlMs === 'number' && Number.isFinite(this.options.leaseTtlMs) && this.options.leaseTtlMs > 0
+      ? Math.floor(this.options.leaseTtlMs)
+      : DEFAULT_LEASE_TTL_MS
+    const configuredInterval = typeof this.options?.renewalIntervalMs === 'number'
+      && Number.isFinite(this.options.renewalIntervalMs)
+      && this.options.renewalIntervalMs > 0
+      ? Math.floor(this.options.renewalIntervalMs)
+      : Math.max(1_000, Math.floor(leaseTtlMs / 2))
+    this.renewalTimer = setInterval(() => {
+      void this.renewCredentials(leaseTtlMs)
+    }, configuredInterval)
+    this.renewalTimer.unref?.()
+  }
+
+  async renewCredentials(ttlMs = DEFAULT_LEASE_TTL_MS) {
+    if (this.closed || this.stopping || this.options?.ephemeral) return false
+    try {
+      if (this.leaseController.available && this.leaseController.active) {
+        const renewedLease = await this.leaseController.renew({ ttlMs })
+        if (!renewedLease) {
+          await this.fail(
+            new Error(`Session lease for "${this.sessionId}" on "${this.machineId}" could not be renewed (fenced or expired).`),
+            'operator_reclaim',
+          )
+          return false
+        }
+      }
+      if (this.issuedReverseToken) {
+        const currentEpoch = this.leaseController.available && this.leaseController.leaseEpoch > 0
+          ? this.leaseController.leaseEpoch
+          : undefined
+        const renewFn = typeof this.reverseMcpHub?.renewReverseMcpToken === 'function'
+          ? this.reverseMcpHub.renewReverseMcpToken.bind(this.reverseMcpHub)
+          : (typeof this.reverseMcpHub?.reverseTokens?.renew === 'function'
+            ? this.reverseMcpHub.reverseTokens.renew.bind(this.reverseMcpHub.reverseTokens)
+            : null)
+        if (renewFn) {
+          const renewedToken = renewFn(this.issuedReverseToken, {
+            ttlMs,
+            ...(currentEpoch !== undefined ? { leaseEpoch: currentEpoch } : {}),
+          })
+          if (!renewedToken) {
+            await this.fail(
+              new Error(`Reverse MCP token for "${this.sessionId}" on "${this.machineId}" is expired, revoked, or epoch-mismatched.`),
+              'operator_reclaim',
+            )
+            return false
+          }
+          if (this.reverseMcp && typeof renewedToken.expiresAtMs === 'number') {
+            this.reverseMcp = { ...this.reverseMcp, expiresAtMs: renewedToken.expiresAtMs }
+          }
+        }
+      }
+      return true
+    } catch (error) {
+      await this.fail(error instanceof Error ? error : new Error(String(error)), 'operator_reclaim')
+      return false
+    }
+  }
+
+  async fail(error, reason = 'operator_reclaim') {
+    if (this.closed && this.exitNotified) return
+    const err = error instanceof Error ? error : new Error(String(error ?? 'Remote ACP connection failed'))
+    const wasClosed = this.closed
+    this.closed = true
+    this.stopping = true
+    this.stopRenewalTimer()
+    if (this.unsubscribeEvents) {
+      try { this.unsubscribeEvents() } catch {}
+      this.unsubscribeEvents = null
+    }
+    if (this.unsubscribeMachineChange) {
+      try { this.unsubscribeMachineChange() } catch {}
+      this.unsubscribeMachineChange = null
+    }
+    try { this.activeAbort?.abort(err) } catch {}
+    this.activeAbort = null
+    if (this.disposeReverseMcpRoute) {
+      try { this.disposeReverseMcpRoute() } catch {}
+      this.disposeReverseMcpRoute = null
+    }
+    if (this.issuedReverseToken) {
+      this.reverseMcpHub?.revokeReverseMcpToken?.(this.issuedReverseToken)
+      this.issuedReverseToken = null
+    }
+    await this.leaseController.fence(reason).catch(() => {})
+    this.resolveDone({ exitCode: 1, signal: null, error: err })
+    if (!wasClosed && !this.exitNotified) {
+      this.exitNotified = true
+      try {
+        this.handlers.onExit?.(err)
+      } catch {}
+    }
+  }
+
+  resolveModeId() {
+    const session = this.options?.session
+    const liveConfigMode = extractModeFromConfigOptions(session?.configOptions)
+    if (liveConfigMode) return liveConfigMode
+    if (typeof session?.modes?.currentModeId === 'string' && session.modes.currentModeId.trim()) {
+      return session.modes.currentModeId.trim()
+    }
+    if (typeof this.currentMode === 'string' && this.currentMode.trim()) return this.currentMode.trim()
+    const initialConfigMode = extractModeFromConfigOptions(this.options?.initialConfigOptions)
+    if (initialConfigMode) return initialConfigMode
+    if (typeof this.options?.modeId === 'string' && this.options.modeId.trim()) return this.options.modeId.trim()
+    if (typeof this.options?.mode === 'string' && this.options.mode.trim()) return this.options.mode.trim()
+    if (typeof session?.native?.preferences?.mode === 'string' && session.native.preferences.mode.trim()) {
+      return session.native.preferences.mode.trim()
+    }
+    return null
+  }
+
+  isReadOnlyMode() {
+    if (this.options?.ephemeral) return true
+    return isNonExecutionMode(this.resolveModeId())
+  }
+
+  policyGrant({ includeWritePaths = false } = {}) {
+    if (this.isReadOnlyMode()) {
+      return {
+        grantTier: 'read_only',
+        ...(includeWritePaths ? { writePaths: [] } : {}),
+      }
+    }
+    return {
+      grantTier: 'workspace_write',
+      ...(includeWritePaths ? { writePaths: [this.cwd] } : {}),
+    }
+  }
+
+  trackModeFromPayload(payload) {
+    if (!payload || typeof payload !== 'object') return
+    const fromConfig = extractModeFromConfigOptions(payload.configOptions)
+    if (fromConfig) {
+      this.currentMode = fromConfig
+      return
+    }
+    if (typeof payload.modes?.currentModeId === 'string' && payload.modes.currentModeId.trim()) {
+      this.currentMode = payload.modes.currentModeId.trim()
+      return
+    }
+    if (typeof payload.currentModeId === 'string' && payload.currentModeId.trim()) {
+      this.currentMode = payload.currentModeId.trim()
+    }
   }
 
   async start() {
@@ -333,8 +646,52 @@ export class RemoteAcpConnection {
           })
           : null
         this.issuedReverseToken = issued?.token ?? null
+        if (typeof this.reverseMcpHub?.handleReverseMcpTunnel === 'function') {
+          this.disposeReverseMcpRoute = registerReverseMcpRoute(
+            this.daemonRegistry,
+            this.machineId,
+            [this.sessionId, this.options.session?.id, this.agentInstanceId],
+            async (srcMachineId, frame) => {
+              const params = frame?.params && typeof frame.params === 'object' ? frame.params : {}
+              const method = typeof params.method === 'string' ? params.method : ''
+              if (!method) {
+                const err = new Error('Reverse MCP call requires a JSON-RPC method.')
+                err.code = 'POLICY_DENIED'
+                throw err
+              }
+              const message = {
+                jsonrpc: '2.0',
+                id: params.id ?? null,
+                method,
+                ...(params.params !== undefined ? { params: params.params } : {}),
+              }
+              const serverName = inferReverseMcpServerName(params)
+              const currentLeaseEpoch = this.leaseController.available && this.leaseController.leaseEpoch > 0
+                ? this.leaseController.leaseEpoch
+                : undefined
+              const outcome = await this.reverseMcpHub.handleReverseMcpTunnel(message, {
+                token: this.issuedReverseToken ?? '',
+                machineId: srcMachineId,
+                serverName,
+                ...(currentLeaseEpoch !== undefined ? { leaseEpoch: currentLeaseEpoch } : {}),
+                signal: this.activeAbort?.signal,
+              })
+              if (outcome?.body?.error) {
+                const err = new Error(outcome.body.error.message || 'Reverse MCP Hub call failed')
+                err.code = 'POLICY_DENIED'
+                throw err
+              }
+              if (typeof outcome?.status === 'number' && outcome.status >= 400) {
+                const err = new Error(`Reverse MCP Hub rejected call with status ${outcome.status}`)
+                err.code = outcome.status === 401 || outcome.status === 403 ? 'POLICY_DENIED' : 'INTERNAL_ERROR'
+                throw err
+              }
+              return outcome?.body && 'result' in outcome.body ? outcome.body.result : (outcome?.body ?? null)
+            },
+          )
+        }
         this.reverseMcp = await ensureRemoteReverseMcp(this.daemonRegistry, this.machineId, {
-          sessionId: this.options.session?.id ?? this.agentInstanceId,
+          sessionId: this.sessionId,
           dshSessionId: this.options.session?.native?.sessionId ?? null,
           providerId: this.provider.id,
           serverNames: servers,
@@ -388,8 +745,7 @@ export class RemoteAcpConnection {
         {
           sessionId: this.sessionId,
           workspaceRoot: this.cwd,
-          writePaths: [this.cwd],
-          grantTier: ephemeral ? 'read_only' : 'workspace_write',
+          ...this.policyGrant({ includeWritePaths: true }),
         },
       )
       const spawnedStatus = spawned?.status && typeof spawned.status === 'object' ? spawned.status : null
@@ -453,17 +809,33 @@ export class RemoteAcpConnection {
       this.spawnModes = spawned?.modes ?? null
       this.spawnConfigOptions = Array.isArray(spawned?.configOptions) ? spawned.configOptions : null
       this.attachDaemonEventSubscription()
+      this.attachMachineChangeSubscription()
+      this.startRenewalTimer()
       if (Array.isArray(spawned?.events)) {
         for (const ev of spawned.events) await this.dispatchInboundEvent(ev)
       }
       return this
     } catch (error) {
+      this.stopRenewalTimer()
+      if (this.unsubscribeEvents) {
+        try { this.unsubscribeEvents() } catch {}
+        this.unsubscribeEvents = null
+      }
+      if (this.unsubscribeMachineChange) {
+        try { this.unsubscribeMachineChange() } catch {}
+        this.unsubscribeMachineChange = null
+      }
       await this.leaseController.fence('operator_reclaim').catch(() => {})
+      if (this.disposeReverseMcpRoute) {
+        try { this.disposeReverseMcpRoute() } catch {}
+        this.disposeReverseMcpRoute = null
+      }
       if (this.issuedReverseToken) {
         this.reverseMcpHub?.revokeReverseMcpToken?.(this.issuedReverseToken)
         this.issuedReverseToken = null
       }
       this.closed = true
+      this.resolveDone({ exitCode: 1, signal: null, error })
       throw error
     }
   }
@@ -481,21 +853,71 @@ export class RemoteAcpConnection {
     } catch {}
   }
 
-  async dispatchInboundEvent(rawEvent) {
-    if (this.closed || !rawEvent) return
+  attachMachineChangeSubscription() {
+    if (typeof this.daemonRegistry.onMachineChange !== 'function') return
+    try {
+      const off = this.daemonRegistry.onMachineChange(event => {
+        if (this.closed || this.stopping) return
+        const evMachineId = event?.machine?.machineId ?? event?.machineId
+        if (evMachineId !== this.machineId) return
+        const status = event?.machine?.status ?? event?.status
+        if (event?.kind === 'revoked' || status === 'revoked') {
+          void this.fail(new Error(`Remote machine "${this.machineId}" was revoked`), 'machine_revoked')
+        } else if (status === 'offline' || status === 'error') {
+          void this.fail(new Error(`Remote machine "${this.machineId}" went ${status}`), 'heartbeat_timeout')
+        }
+      })
+      if (typeof off === 'function') this.unsubscribeMachineChange = off
+    } catch {}
+  }
+
+  async dispatchInboundEvent(rawEvent, { fromPromptStream = false } = {}) {
+    if (this.closed || !rawEvent) return false
     let event = rawEvent
-    if (rawEvent.kind === 'acp_event' && typeof rawEvent.eventJson === 'string') {
-      try { event = JSON.parse(rawEvent.eventJson) } catch { return }
-    } else if (rawEvent.kind === 'stream_end') {
-      if (rawEvent.reason === 'error' && rawEvent.error) {
-        this.handlers.onStderr?.(`${rawEvent.error.message ?? 'Remote stream error'}\n`)
+    if (rawEvent.kind === 'acp_event') {
+      if (typeof rawEvent.eventJson === 'string') {
+        try { event = JSON.parse(rawEvent.eventJson) } catch { return false }
+      } else if (rawEvent.event && typeof rawEvent.event === 'object') {
+        event = rawEvent.event
+      } else {
+        return false
       }
-      return
+    } else if (rawEvent.kind === 'subprocess_output') {
+      const text = rawEvent.chunk !== undefined
+        ? (typeof rawEvent.chunk === 'string' ? rawEvent.chunk : Buffer.from(rawEvent.chunk).toString('utf8'))
+        : ''
+      if (!text) return false
+      if (rawEvent.channel === 'stderr') {
+        this.handlers.onStderr?.(text)
+        return false
+      }
+      event = {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text },
+      }
+    } else if (rawEvent.kind === 'stream_end') {
+      if (fromPromptStream && rawEvent.reason === 'completed') {
+        return false
+      }
+      const errMsg = rawEvent.error?.message
+        ?? (rawEvent.reason === 'error'
+          ? 'Remote stream error'
+          : `Remote ACP stream ended (${rawEvent.reason ?? 'closed'})`)
+      if (rawEvent.reason === 'error' && rawEvent.error) {
+        this.handlers.onStderr?.(`${errMsg}\n`)
+      }
+      const err = new Error(errMsg)
+      if (rawEvent.error?.code) err.code = rawEvent.error.code
+      const fenceReason = rawEvent.error?.code === 'MACHINE_REVOKED'
+        ? 'machine_revoked'
+        : (rawEvent.reason === 'timeout' || rawEvent.error?.code === 'MACHINE_OFFLINE' ? 'heartbeat_timeout' : 'operator_reclaim')
+      await this.fail(err, fenceReason)
+      return false
     }
-    if (!event || typeof event !== 'object') return
+    if (!event || typeof event !== 'object') return false
     if (typeof event.stderr === 'string' && event.stderr) {
       this.handlers.onStderr?.(event.stderr)
-      return
+      return false
     }
     if (event.jsonrpc === '2.0' && typeof event.method === 'string' && event.id !== undefined) {
       try {
@@ -506,7 +928,7 @@ export class RemoteAcpConnection {
           'acp',
           ['acp.respond'],
           { agentInstanceId: this.agentInstanceId, wireId: event.id, result },
-          { sessionId: this.sessionId, workspaceRoot: this.cwd, grantTier: 'workspace_write' },
+          { sessionId: this.sessionId, workspaceRoot: this.cwd, ...this.policyGrant() },
         ).catch(() => {})
       } catch (error) {
         await callDaemonMethod(
@@ -519,7 +941,7 @@ export class RemoteAcpConnection {
             wireId: event.id,
             error: { code: -32603, message: formatErrorMessage(error, 'Remote request handler failed') },
           },
-          { sessionId: this.sessionId, workspaceRoot: this.cwd, grantTier: 'workspace_write' },
+          { sessionId: this.sessionId, workspaceRoot: this.cwd, ...this.policyGrant() },
         ).catch(() => {})
       }
       return
@@ -531,16 +953,20 @@ export class RemoteAcpConnection {
       return
     }
     if (typeof event.sessionUpdate === 'string') {
+      this.trackModeFromPayload(event)
       const params = { sessionId: this.remoteSessionId, update: event }
       this.leaseController.recordWalEvent({ method: 'session/update', params })
       this.handlers.onNotification?.('session/update', params)
-      return
+      return event.sessionUpdate === 'agent_message_chunk'
     }
     if (event.update && typeof event.update === 'object') {
+      this.trackModeFromPayload(event.update)
       const params = { sessionId: event.sessionId ?? this.remoteSessionId, update: event.update }
       this.leaseController.recordWalEvent({ method: 'session/update', params })
       this.handlers.onNotification?.('session/update', params)
+      return event.update.sessionUpdate === 'agent_message_chunk'
     }
+    return false
   }
 
   async dispatchPrompt(params = {}, timeoutMs = 0) {
@@ -554,8 +980,11 @@ export class RemoteAcpConnection {
     }
     const controller = new AbortController()
     this.activeAbort = controller
+    let streamedMessageChunks = false
     const onStreamEvent = event => {
-      void this.dispatchInboundEvent(event)
+      void this.dispatchInboundEvent(event, { fromPromptStream: true }).then(wasChunk => {
+        if (wasChunk) streamedMessageChunks = true
+      })
     }
     let response
     try {
@@ -573,8 +1002,7 @@ export class RemoteAcpConnection {
               timeoutMs,
               sessionId: this.sessionId,
               workspaceRoot: this.cwd,
-              writePaths: [this.cwd],
-              grantTier: 'workspace_write',
+              ...this.policyGrant({ includeWritePaths: true }),
             },
           )
         } catch (error) {
@@ -590,8 +1018,7 @@ export class RemoteAcpConnection {
               timeoutMs,
               sessionId: this.sessionId,
               workspaceRoot: this.cwd,
-              writePaths: [this.cwd],
-              grantTier: 'workspace_write',
+              ...this.policyGrant({ includeWritePaths: true }),
             },
           )
         }
@@ -607,8 +1034,7 @@ export class RemoteAcpConnection {
             timeoutMs,
             sessionId: this.sessionId,
             workspaceRoot: this.cwd,
-            writePaths: [this.cwd],
-            grantTier: 'workspace_write',
+            ...this.policyGrant({ includeWritePaths: true }),
           },
         )
       }
@@ -624,7 +1050,7 @@ export class RemoteAcpConnection {
     const replyText = typeof response?.text === 'string' && response.text
       ? response.text
       : (typeof response?.output === 'string' && response.output ? response.output : '')
-    if (replyText && !Array.isArray(response?.events) && !Array.isArray(response?.updates)) {
+    if (replyText && !streamedMessageChunks && !Array.isArray(response?.events) && !Array.isArray(response?.updates)) {
       await this.dispatchInboundEvent({
         sessionUpdate: 'agent_message_chunk',
         content: { type: 'text', text: replyText },
@@ -660,7 +1086,7 @@ export class RemoteAcpConnection {
         {
           sessionId: this.sessionId,
           workspaceRoot: this.cwd,
-          grantTier: 'workspace_write',
+          ...this.policyGrant(),
         },
       )
     } catch (error) {
@@ -734,9 +1160,10 @@ export class RemoteAcpConnection {
           'acp',
           ['acp.rpc'],
           { agentInstanceId: this.agentInstanceId, method, params },
-          { timeoutMs, sessionId: this.sessionId, workspaceRoot: this.cwd, writePaths: [this.cwd], grantTier: 'workspace_write' },
+          { timeoutMs, sessionId: this.sessionId, workspaceRoot: this.cwd, ...this.policyGrant({ includeWritePaths: true }) },
         )
         if (typeof res?.sessionId === 'string' && res.sessionId) this.remoteSessionId = res.sessionId
+        this.trackModeFromPayload(res)
         return res
       } catch (error) {
         if (!isUnsupportedMethodError(error)) throw new RpcError(error?.message ?? 'Remote session open failed')
@@ -773,15 +1200,22 @@ export class RemoteAcpConnection {
     if (method === 'session/close' || method === 'session/delete') {
       return { ok: true }
     }
+    if (method === 'session/set_mode' && typeof params?.modeId === 'string' && params.modeId.trim()) {
+      this.currentMode = params.modeId.trim()
+    } else if (method === 'session/set_config_option' && params?.configId === 'mode' && typeof params?.value === 'string' && params.value.trim()) {
+      this.currentMode = params.value.trim()
+    }
     try {
-      return await callDaemonMethod(
+      const res = await callDaemonMethod(
         this.daemonRegistry,
         this.machineId,
         'acp',
         ['acp.rpc'],
         { agentInstanceId: this.agentInstanceId, method, params },
-        { timeoutMs, sessionId: this.sessionId, workspaceRoot: this.cwd, writePaths: [this.cwd], grantTier: 'workspace_write' },
+        { timeoutMs, sessionId: this.sessionId, workspaceRoot: this.cwd, ...this.policyGrant({ includeWritePaths: true }) },
       )
+      this.trackModeFromPayload(res)
+      return res
     } catch (error) {
       if (isUnsupportedMethodError(error)) {
         throw new RpcError(`Method not supported on remote ACP daemon: ${method}`, -32601)
@@ -802,17 +1236,22 @@ export class RemoteAcpConnection {
       'acp',
       ['acp.notify', 'acp.rpc'],
       { agentInstanceId: this.agentInstanceId, method, params },
-      { sessionId: this.sessionId, workspaceRoot: this.cwd, grantTier: 'workspace_write' },
+      { sessionId: this.sessionId, workspaceRoot: this.cwd, ...this.policyGrant() },
     ).catch(() => {})
   }
 
   async stop(reason = 'normal_return') {
     if (this.closed || this.stopping) return
     this.stopping = true
+    this.stopRenewalTimer()
     try {
       if (this.unsubscribeEvents) {
         try { this.unsubscribeEvents() } catch {}
         this.unsubscribeEvents = null
+      }
+      if (this.unsubscribeMachineChange) {
+        try { this.unsubscribeMachineChange() } catch {}
+        this.unsubscribeMachineChange = null
       }
       try { this.activeAbort?.abort() } catch {}
       this.activeAbort = null
@@ -830,17 +1269,22 @@ export class RemoteAcpConnection {
         {
           sessionId: this.sessionId,
           workspaceRoot: this.cwd,
-          grantTier: 'workspace_write',
+          ...this.policyGrant(),
           timeoutMs: 10_000,
         },
       ).catch(() => {})
       await this.leaseController.fence(reason).catch(() => {})
     } finally {
+      if (this.disposeReverseMcpRoute) {
+        try { this.disposeReverseMcpRoute() } catch {}
+        this.disposeReverseMcpRoute = null
+      }
       if (this.issuedReverseToken) {
         this.reverseMcpHub?.revokeReverseMcpToken?.(this.issuedReverseToken)
         this.issuedReverseToken = null
       }
       this.closed = true
+      this.resolveDone({ exitCode: 0, signal: null })
     }
   }
 }

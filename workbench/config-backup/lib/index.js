@@ -1,5 +1,7 @@
 import { applyImport, buildExportBundle, inspectInventory, prepareReplacement, previewImport } from './bundle.js'
 import { BackupError } from './crypto.js'
+import { registerCredentialFileSpec, registerDomainRule, registerHomeFileSpec } from './catalog.js'
+import { registerDshFsArea } from './dsh-fs.js'
 
 export const name = 'config-backup'
 export const inject = ['configEditor', 'profileContext']
@@ -48,6 +50,22 @@ function handleError(res, error) {
 
 export function apply(ctx) {
   let applyTail = Promise.resolve()
+  const reloadHandlers = new Set()
+
+  const configBackupService = Object.freeze({
+    registerDomainRule,
+    registerHomeFileSpec,
+    registerCredentialFileSpec,
+    registerDshFsArea,
+    registerReloadHandler(handler) {
+      if (typeof handler !== 'function') return () => {}
+      reloadHandlers.add(handler)
+      return () => { reloadHandlers.delete(handler) }
+    },
+  })
+  if (typeof ctx.provide === 'function') {
+    ctx.provide('configBackup', configBackupService)
+  }
 
   ctx.inject(['webServer', 'connection'], scope => {
     scope.effect(() => scope.webServer.register({
@@ -110,5 +128,39 @@ export function apply(ctx) {
         }
       },
     }), 'config-backup: POST /config-backup/apply')
+
+    scope.effect(() => scope.webServer.register({
+      kind: 'exact',
+      path: '/config-backup/reload',
+      handler: async (req, res, peer) => {
+        if (rejectIfNotOwner(res, peer)) return
+        if (req.method !== 'POST') return sendJson(res, 405, { message: 'POST only' }, { allow: 'POST' })
+        try {
+          const body = await readJsonBody(req)
+          const reloaded = []
+          const errors = []
+          for (const handler of [...reloadHandlers]) {
+            try {
+              const label = await handler(body)
+              if (typeof label === 'string' && label) reloaded.push(label)
+            } catch (error) {
+              errors.push(error instanceof Error ? error.message : String(error))
+            }
+          }
+          try { ctx.emit?.('config-backup/reload-requested', body ?? {}) } catch {}
+          sendJson(res, 200, {
+            ok: errors.length === 0,
+            reloaded,
+            ...(errors.length > 0 ? { errors } : {}),
+            restartRequired: reloaded.length === 0,
+            hint: reloaded.length > 0
+              ? 'Live reload handlers ran. Restart the DSH host if home-level patch or credential files were changed.'
+              : 'No in-process reload handlers claimed this request; restart the DSH host process to apply disk-level changes.',
+          })
+        } catch (error) {
+          handleError(res, error)
+        }
+      },
+    }), 'config-backup: POST /config-backup/reload')
   })
 }

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { accessSync, constants as fsConstants, statSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
@@ -18,6 +19,35 @@ const EVICTION_ERRORS = new Set([
 export function resolveBinaryPath(platform = process.platform, arch = process.arch) {
   const ext = platform === 'win32' ? '.exe' : ''
   return fileURLToPath(new URL(`../bin/${platform}-${arch}/moejs-live-ui${ext}`, import.meta.url))
+}
+
+export function probeBinaryAvailability(binaryPath, platform = process.platform) {
+  if (typeof binaryPath !== 'string' || binaryPath.length === 0) {
+    return { available: false, reason: 'MoeJS runner binary path is not configured' }
+  }
+  try {
+    const info = statSync(binaryPath)
+    if (!info.isFile()) {
+      return { available: false, reason: `MoeJS runner binary is not a file (${binaryPath})` }
+    }
+    const mode = platform === 'win32' ? fsConstants.F_OK : fsConstants.X_OK
+    accessSync(binaryPath, mode)
+    return { available: true, reason: null }
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? err.code : ''
+    const detail = code ? ` (${code})` : ''
+    return {
+      available: false,
+      reason: `MoeJS runner binary is unavailable for ${platform}-${process.arch}${detail}`,
+    }
+  }
+}
+
+function unavailableError(message, cause) {
+  return Object.assign(new Error(message, cause ? { cause } : undefined), {
+    code: 'RUNNER_UNAVAILABLE',
+    status: 503,
+  })
 }
 
 export function scopeInstanceId(clientId, instanceId) {
@@ -44,6 +74,9 @@ export class MoeLiveUiRunner {
     this.binary = typeof options.binary === 'string' && options.binary.length > 0
       ? options.binary
       : resolveBinaryPath()
+    const probe = probeBinaryAvailability(this.binary)
+    this.available = probe.available
+    this.unavailableReason = probe.reason
     this.callTimeoutMs = typeof options.callTimeoutMs === 'number' && options.callTimeoutMs > 0
       ? options.callTimeoutMs
       : CALL_TIMEOUT_MS
@@ -146,6 +179,14 @@ export class MoeLiveUiRunner {
       } else if (EVICTION_ERRORS.has(reply.error)) {
         this.activeInstances.delete(scopedId)
       }
+    }
+  }
+
+  getAvailability() {
+    return {
+      available: this.available,
+      reason: this.unavailableReason,
+      binary: this.binary,
     }
   }
 
@@ -323,20 +364,29 @@ export class MoeLiveUiRunner {
     })
 
     child.on('error', err => {
-      this.failChild(child, err instanceof Error ? err : new Error(String(err)))
+      const wrapped = err instanceof Error ? err : new Error(String(err))
+      if (err && typeof err === 'object' && (err.code === 'ENOENT' || err.code === 'EACCES')) {
+        this.available = false
+        this.unavailableReason = wrapped.message
+      }
+      this.failChild(child, unavailableError(wrapped.message, wrapped))
     })
     child.stdin.on('error', err => {
-      this.failChild(child, err instanceof Error ? err : new Error(String(err)))
+      const wrapped = err instanceof Error ? err : new Error(String(err))
+      this.failChild(child, unavailableError(wrapped.message, wrapped))
     })
     child.once('close', (code, signal) => {
-      this.failChild(child, new Error(`MoeJS runner closed (${signal ?? code})`))
+      this.failChild(child, unavailableError(`MoeJS runner closed (${signal ?? code})`))
     })
 
     return child
   }
 
   call(payload) {
-    if (this.closed) return Promise.reject(new Error('MoeJS runner closed'))
+    if (this.closed) return Promise.reject(unavailableError('MoeJS runner closed'))
+    if (!this.available) {
+      return Promise.reject(unavailableError(this.unavailableReason || 'MoeJS runner binary unavailable'))
+    }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.op !== 'string' || !payload.op) {
       return Promise.reject(new Error('Invalid MoeJS runner payload'))
     }
@@ -396,7 +446,7 @@ export class MoeLiveUiRunner {
         if (!this.pending.delete(id)) return
         if (this.pending.size === 0) this.lastDisposeId.clear()
         this.syncIdleRef()
-        reject(new Error('MoeJS runner timed out'))
+        reject(unavailableError('MoeJS runner timed out'))
         if (wirePayload.op === 'ping') {
           this.failChild(child, new Error('MoeJS runner health check timed out'))
           return

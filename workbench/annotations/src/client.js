@@ -300,11 +300,46 @@ window.__ModuleLoader__.load({
       return { flat, nodes, nodeOf, offsetOf }
     }
 
+    function digestText(compactStr) {
+      if (typeof compactStr !== 'string' || !compactStr) return ''
+      let hash = 0x6c62272e07bb014262b821756295c58dn
+      const prime = 0x0000000001000000000000000000013bn
+      const mask = (1n << 128n) - 1n
+      for (let i = 0; i < compactStr.length; i++) {
+        hash ^= BigInt(compactStr.charCodeAt(i))
+        hash = (hash * prime) & mask
+      }
+      return hash.toString(16).padStart(32, '0')
+    }
+
+    function parseNonNegativeSeq(raw) {
+      if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) return undefined
+      const parsed = Number.parseInt(raw.trim(), 10)
+      return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined
+    }
+
+    function escapeAttrSelector(value) {
+      if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(value)
+      return String(value).replace(/["\\]/g, '\\$&')
+    }
+
+    function messageContentScope(flowRow, speaker) {
+      if (!flowRow) return null
+      if (speaker === 'user') {
+        const bubble = flowRow.querySelector?.('[data-message-bubble]') ?? null
+        if (bubble) return bubble
+      }
+      return flowRow
+    }
+
     function captureSelectionAnchor(fallbackText) {
       const sel = typeof window !== 'undefined' ? window.getSelection?.() : null
       const rawText = (fallbackText || sel?.toString() || '').trim()
       if (!rawText) return null
       let speaker = 'assistant'
+      let messageId
+      let sourceSeq
+      let textDigest
       let messageKey
       let turnSeq
       let prefix = ''
@@ -318,12 +353,23 @@ window.__ModuleLoader__.load({
         const flowRow = startEl?.closest?.('[data-chat-flow-kind]') ?? null
         const bubble = startEl?.closest?.('[data-message-bubble]') ?? null
         const kind = flowRow?.getAttribute?.('data-chat-flow-kind') ?? ''
-        if (kind === 'user' || bubble !== null) speaker = 'user'
+        if (kind === 'user' || kind === 'steering' || bubble !== null) speaker = 'user'
+        const msgIdAttr = flowRow?.getAttribute?.('data-chat-message-id')
+        if (msgIdAttr) messageId = msgIdAttr
+        const seqAttr = flowRow?.getAttribute?.('data-chat-source-seq')
+        const parsedSeq = parseNonNegativeSeq(seqAttr)
+        if (parsedSeq !== undefined) sourceSeq = parsedSeq
         const nodeKey = flowRow?.getAttribute?.('data-chat-node-key')
         if (nodeKey) messageKey = nodeKey
         const turnAttr = flowRow?.getAttribute?.('data-chat-turn')
         const parsedTurn = turnAttr ? Number.parseInt(turnAttr, 10) : NaN
         if (Number.isInteger(parsedTurn) && parsedTurn > 0) turnSeq = parsedTurn
+
+        const digestScope = messageContentScope(flowRow, speaker)
+        if (digestScope) {
+          const digest = digestText(indexText(digestScope).flat)
+          if (digest) textDigest = digest
+        }
 
         const scope = flowRow ?? startEl?.closest?.('[data-conversation-scroll]') ?? null
         if (scope) {
@@ -347,6 +393,9 @@ window.__ModuleLoader__.load({
           quote: rawText,
           ...(prefix ? { prefix } : {}),
           ...(suffix ? { suffix } : {}),
+          ...(messageId ? { messageId } : {}),
+          ...(sourceSeq !== undefined ? { sourceSeq } : {}),
+          ...(textDigest ? { textDigest } : {}),
           ...(messageKey ? { messageKey } : {}),
           ...(turnSeq !== undefined ? { turnSeq } : {}),
         },
@@ -354,13 +403,50 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function resolveAnchorRow(scroller, anchor) {
+      if (anchor.messageId) {
+        const escaped = escapeAttrSelector(anchor.messageId)
+        const candidates = scroller.querySelectorAll?.(`[data-chat-message-id="${escaped}"]`)
+        if (candidates && candidates.length > 0) {
+          if (anchor.sourceSeq !== undefined) {
+            for (const row of candidates) {
+              if (parseNonNegativeSeq(row.getAttribute?.('data-chat-source-seq')) === anchor.sourceSeq) return row
+            }
+          }
+          if (anchor.messageKey) {
+            for (const row of candidates) {
+              if (row.getAttribute?.('data-chat-node-key') === anchor.messageKey) return row
+            }
+          }
+          return candidates[0]
+        }
+      }
+      if (anchor.sourceSeq !== undefined) {
+        const bySeq = scroller.querySelector?.(`[data-chat-source-seq="${anchor.sourceSeq}"]`) ?? null
+        if (bySeq) return bySeq
+      }
+      if (anchor.messageKey) {
+        return scroller.querySelector?.(`[data-chat-node-key="${escapeAttrSelector(anchor.messageKey)}"]`) ?? null
+      }
+      return null
+    }
+
     function locateAnchorRange(anchor, doc = document) {
       if (!anchor || anchor.kind !== 'message-text') return null
       const scroller = doc.querySelector?.('[data-conversation-scroll]') ?? null
       if (!scroller) return null
-      const preferred = anchor.messageKey
-        ? scroller.querySelector?.(`[data-chat-node-key="${CSS?.escape ? CSS.escape(anchor.messageKey) : anchor.messageKey}"]`) ?? null
-        : null
+      // Strictly bind to the anchored message container; never silently fall back to full-scroller search.
+      const targetRow = resolveAnchorRow(scroller, anchor)
+      if (!targetRow) return null
+      if (anchor.sourceSeq !== undefined) {
+        const rowSeq = parseNonNegativeSeq(targetRow.getAttribute?.('data-chat-source-seq'))
+        if (rowSeq !== undefined && rowSeq !== anchor.sourceSeq) return null
+      }
+      if (anchor.textDigest) {
+        const digestScope = messageContentScope(targetRow, anchor.speaker)
+        const currentDigest = digestScope ? digestText(indexText(digestScope).flat) : ''
+        if (currentDigest && currentDigest !== anchor.textDigest) return null
+      }
       const searchIn = container => {
         const index = indexText(container)
         const target = compact(anchor.quote)
@@ -400,7 +486,7 @@ window.__ModuleLoader__.load({
         range.setEnd(index.nodes[index.nodeOf[end]], index.offsetOf[end] + 1)
         return { range, root: scroller }
       }
-      return (preferred ? searchIn(preferred) : null) ?? searchIn(scroller)
+      return searchIn(targetRow)
     }
 
     function revealAncestors(node, root) {

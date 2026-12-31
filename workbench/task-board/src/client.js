@@ -315,60 +315,15 @@ window.__ModuleLoader__.load({
     const countAttn = snap => countAttnBreakdown(snap).total
     const shallowEq = (a, b) => Object.is(a, b) || (Boolean(a && b) && typeof a === 'object' && typeof b === 'object' && Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(k => Object.is(a[k], b[k])))
 
+    let localHashSource = null
     function hashMenuBus() {
-      if (typeof window === 'undefined') return null
-      if (!window.__DSH_HASH_MENU__) {
-        const sources = new Map()
-        const listeners = new Set()
-        const hosts = new Set()
-        let rev = 0
-        const emit = () => { rev += 1; listeners.forEach(fn => fn()) }
-        window.__DSH_HASH_MENU__ = {
-          version: 2,
-          register(source) {
-            sources.set(source.id, source)
-            emit()
-            return () => {
-              if (sources.get(source.id) === source) {
-                sources.delete(source.id)
-                emit()
-              }
-            }
-          },
-          registerHost(hostId) {
-            hosts.add(hostId)
-            emit()
-            return () => {
-              hosts.delete(hostId)
-              emit()
-            }
-          },
-          isActiveHost(hostId) {
-            return hosts.values().next().value === hostId
-          },
-          listSources() {
-            return [...sources.values()].toSorted((a, b) => (a.order ?? 100) - (b.order ?? 100) || a.id.localeCompare(b.id))
-          },
-          subscribe(fn) {
-            listeners.add(fn)
-            return () => listeners.delete(fn)
-          },
-          getSnapshot() { return rev },
-        }
+      return {
+        version: 2,
+        isActiveHost: hostId => hostId === PANEL_ID,
+        listSources: () => (localHashSource ? [localHashSource] : []),
+        subscribe: () => () => {},
+        getSnapshot: () => 0,
       }
-      return window.__DSH_HASH_MENU__
-    }
-
-    function detectHash(card) {
-      const sel = typeof window !== 'undefined' ? window.getSelection?.() : null
-      if (!card || !sel || sel.rangeCount === 0 || !sel.isCollapsed || sel.anchorOffset <= 0) return null
-      const node = sel.anchorNode
-      if (!node || node.nodeType !== 3) return null
-      const text = node.textContent ?? ''
-      if (!text.includes('#') || !card.contains(node)) return null
-      const m = /(^|\s)#([^\s#]*)$/u.exec(text.slice(0, sel.anchorOffset))
-      if (!m || /^\d/u.test(m[2])) return null
-      return { query: m[2], length: m[2].length + 1 }
     }
 
     function useSlice(store, sel, eq = Object.is) {
@@ -495,50 +450,6 @@ window.__ModuleLoader__.load({
         if (typeof raw === 'string' && raw.replaceAll('\\', '/').includes(BOARD_FS_MARKER)) return true
       }
       return false
-    }
-
-    function getPanelNavBus() {
-      const root = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : null)
-      if (!root) return null
-      const key = Symbol.for('dsh-plugins.panel-nav.v1')
-      if (!root[key]) {
-        let seq = 0
-        const latest = new Map()
-        const listeners = new Map()
-        root[key] = {
-          version: 1,
-          navigate(panelId, target = null) {
-            if (typeof panelId !== 'string' || !panelId) return { seq: 0, handled: false }
-            seq += 1
-            const entry = { panelId, target: target && typeof target === 'object' ? { ...target } : null, seq, ts: Date.now() }
-            latest.set(panelId, entry)
-            let handled = false
-            const set = listeners.get(panelId)
-            if (set) {
-              for (const fn of Array.from(set)) {
-                try {
-                  if (fn(entry) === true) handled = true
-                } catch {}
-              }
-            }
-            return { seq, handled }
-          },
-          peek(panelId) {
-            return latest.get(panelId) ?? null
-          },
-          subscribe(panelId, fn) {
-            if (typeof panelId !== 'string' || !panelId || typeof fn !== 'function') return () => {}
-            let set = listeners.get(panelId)
-            if (!set) { set = new Set(); listeners.set(panelId, set) }
-            set.add(fn)
-            return () => {
-              set.delete(fn)
-              if (set.size === 0) listeners.delete(panelId)
-            }
-          },
-        }
-      }
-      return root[key]
     }
 
     function createBoardStore(ctx, sessionEntryOf) {
@@ -913,16 +824,84 @@ window.__ModuleLoader__.load({
           bh[bk] = store
           cleanups.push(() => { if (bh[bk] === store) delete bh[bk] })
         }
-        const navBus = getPanelNavBus()
-        const applyNavEntry = (entry, switchPanel) => {
-          store.openBoard(entry?.target ?? null, switchPanel)
-          return true
-        }
-        if (navBus) {
-          cleanups.push(navBus.subscribe(PANEL_ID, entry => applyNavEntry(entry, true)))
-          const pendingNav = navBus.peek(PANEL_ID)
-          if (pendingNav && Date.now() - pendingNav.ts < 15000) applyNavEntry(pendingNav, false)
-        }
+        ctx.inject?.(['layout'], scope => {
+          if (typeof scope.layout?.registerPanelNavigator !== 'function') return
+          scope.effect(() => scope.layout.registerPanelNavigator(PANEL_ID, target => {
+            store.openBoard(target?.params ?? null, true)
+            return { handled: true }
+          }), 'task-board: panel navigator')
+        })
+        ctx.inject?.(['toolLens'], scope => {
+          if (typeof scope.toolLens?.registerPathResolver !== 'function') return
+          const cleanSeg = (seg, disallowNew = true) => {
+            if (!seg || seg.startsWith('_')) return ''
+            if (disallowNew && seg.startsWith('new-')) return ''
+            if (seg.endsWith('.conflict') || seg.endsWith('.conflict.md') || seg.endsWith('.error.json')) return ''
+            return seg
+          }
+          scope.effect(() => scope.toolLens.registerPathResolver({
+            id: PANEL_ID,
+            kind: 'board',
+            order: 20,
+            panelId: PANEL_ID,
+            icon: IconBoard,
+            highlightIcon: 'board',
+            commitKinds: ['task', 'routine'],
+            matchPath({ dshFsRel, commits, locale }) {
+              if (!/^(?:fs|ro)\/board(?:\/|$)/.test(dshFsRel)) return null
+              const zh = locale === 'zh'
+              const label = zh ? '在任务板打开' : 'Open in Task Board'
+              const title = zh ? '在任务板中打开' : 'Open in Task Board'
+              const highlightLabel = zh ? '任务板' : 'Task Board'
+              if (/^ro\/board(?:\/|$)/.test(dshFsRel)) {
+                return { label, title, highlightLabel }
+              }
+              const routineId = cleanSeg(/^fs\/board\/routines\/([^/]+?)\.md$/.exec(dshFsRel)?.[1] ?? '')
+              const pathTaskId = cleanSeg(/^fs\/board\/tasks\/([^/]+?)(?:\.notes\.jsonl|\.md)$/.exec(dshFsRel)?.[1] ?? '')
+              let commit = null
+              for (let i = commits.length - 1; i >= 0; i -= 1) {
+                const item = commits[i]
+                if ((typeof item?.uid === 'string' && item.uid) || (typeof item?.id === 'string' && item.id)) {
+                  commit = item
+                  break
+                }
+              }
+              const uid = typeof commit?.uid === 'string' ? commit.uid : ''
+              const taskId = (typeof commit?.id === 'string' && commit.id) || pathTaskId
+              const entityId = taskId || routineId
+              return {
+                label,
+                title,
+                highlightLabel,
+                ...(entityId ? { entityId } : {}),
+                buildParams: sessionId => ({
+                  ...(uid ? { uid } : {}),
+                  ...(taskId ? { taskId } : {}),
+                  ...(routineId ? { routineId, layout: 'routines' } : {}),
+                  ...(sessionId ? { sessionId } : {}),
+                }),
+              }
+            },
+            matchCommit(commit, locale) {
+              const zh = locale === 'zh'
+              const entityId = commit?.identifier || commit?.id || ''
+              const uid = typeof commit?.uid === 'string' ? commit.uid : ''
+              const isRoutine = commit?.kind === 'routine'
+              return {
+                label: zh ? '在任务板打开' : 'Open in Task Board',
+                title: zh ? '在任务板中打开' : 'Open in Task Board',
+                highlightLabel: zh ? '任务板' : 'Task Board',
+                ...(entityId ? { entityId } : {}),
+                buildParams: sessionId => ({
+                  ...(uid ? { uid } : {}),
+                  ...(entityId && !isRoutine ? { taskId: entityId } : {}),
+                  ...(entityId && isRoutine ? { routineId: entityId, layout: 'routines' } : {}),
+                  ...(sessionId ? { sessionId } : {}),
+                }),
+              }
+            },
+          }), 'task-board: tool-lens path resolver')
+        })
         const syncedCalls = new Set()
 
         let modalState = null
@@ -1271,12 +1250,14 @@ window.__ModuleLoader__.load({
           ctx, store, openSession: store.openSession, IconBoard, sessionEntryOf, showOverlayToast,
           t, tf, cwdOf, resolveSession, openTasksOf, taskIdent, useSlice, shallowEq,
           peekTask, stagesFor, taskRtOf, isClosed, isErrReason, stageLbl, getLang, ATTN,
-          useCos, wrapTip, setModal, getModalState: () => modalState, taskMenuItems, detectHash,
+          useCos, wrapTip, setModal, getModalState: () => modalState, taskMenuItems,
           formatOpError: (err, tr) => formatOpError(err, tr ?? t),
           convSlot: CONV_SLOT,
           navigatePanel: (panelId, target) => {
-            const res = getPanelNavBus()?.navigate(panelId, target)
-            return Boolean(res?.handled)
+            const layout = ctx.get('layout')
+            if (typeof layout?.navigatePanel !== 'function') return false
+            void layout.navigatePanel(panelId, target && typeof target === 'object' ? { params: target } : undefined)
+            return true
           },
         }
         function chunk(path, init) {
@@ -1337,46 +1318,77 @@ window.__ModuleLoader__.load({
         })
         const LazyTaskInline = inlineChunk.view('pill', true)
         const LazySessionPanelSection = inlineChunk.view('SessionPanelSection', true)
-        const LazyHashMenuBody = inlineChunk.view('HashMenuBody', true)
-
-        function HashMenu(props) {
-          const activeBus = hashMenuBus()
-          const busRev = React.useSyncExternalStore(
-            fn => (activeBus ? activeBus.subscribe(fn) : () => {}),
-            () => (activeBus ? activeBus.getSnapshot() : 0))
-          if (!activeBus || !activeBus.isActiveHost(PANEL_ID)) return null
-          return h(LazyHashMenuBody, { ...props, bus: activeBus, busRev })
+        const matchTaskHashItems = query => {
+          const state = store.getSnapshot().state
+          if (!state) return []
+          const q = String(query ?? '').trim().toLowerCase()
+          const byId = new Map(state.stages.map(s => [s.id, s]))
+          const pool = q ? [...openTasksOf(state), ...closedTasksOf(state)] : openTasksOf(state)
+          return pool
+            .filter(tk => !q || taskIdent(state, tk).toLowerCase().includes(q) || tk.title.toLowerCase().includes(q))
+            .slice(0, 12)
+            .map(tk => {
+              const ident = taskIdent(state, tk)
+              return {
+                key: `task:${tk.id}`,
+                prefix: '#',
+                name: ident,
+                meta: stageLbl(byId.get(tk.statusId)?.name) || undefined,
+                desc: tk.title,
+                raw: { id: tk.id, identifier: ident, title: tk.title },
+              }
+            })
         }
 
-        const bus = hashMenuBus()
-        if (bus) {
-          ctx.effect(() => bus.registerHost(PANEL_ID), 'task-board: hash menu host')
-          ctx.effect(() => bus.register({
-            id: PANEL_ID, order: 35, title: () => t('hashTitle'),
-            onOpen(sessionId) { void store.refresh({ sessionId }) },
-            subscribe(_s, fn) { const a = store.subscribe(fn); const b = ctx.locale.subscribe(fn); return () => { a(); b() } },
-            getItems(_s, query) {
-              const state = store.getSnapshot().state
-              if (!state) return []
-              const q = String(query ?? '').trim().toLowerCase()
-              const byId = new Map(state.stages.map(s => [s.id, s]))
-              const pool = q ? [...openTasksOf(state), ...closedTasksOf(state)] : openTasksOf(state)
-              return pool
-                .filter(tk => !q || taskIdent(state, tk).toLowerCase().includes(q) || tk.title.toLowerCase().includes(q))
-                .slice(0, 12)
-                .map(tk => {
-                  const ident = taskIdent(state, tk)
-                  return { key: `task:${tk.id}`, prefix: '#', name: ident, meta: stageLbl(byId.get(tk.statusId)?.name) || undefined, desc: tk.title, raw: { id: tk.id, identifier: ident, title: tk.title } }
-                })
-            },
-            pick(task, { span, inputActions } = {}) {
-              if (!task?.identifier) return
-              const text = `${task.identifier} `
-              if (isFn(inputActions?.insertText)) inputActions.insertText(text, span ?? inputActions.captureInsertion?.())
-              else if (isFn(inputActions?.setDraft)) inputActions.setDraft(text)
-            },
-          }), 'task-board: hash menu')
+        const taskHashSource = {
+          id: PANEL_ID,
+          order: 35,
+          title: () => t('hashTitle'),
+          onOpen(sessionId) { void store.refresh({ sessionId }) },
+          subscribe(_s, fn) { const a = store.subscribe(fn); const b = ctx.locale.subscribe(fn); return () => { a(); b() } },
+          getItems(_s, query) { return matchTaskHashItems(query) },
+          pick(task, { span, inputActions } = {}) {
+            if (!task?.identifier) return
+            const text = `${task.identifier} `
+            if (isFn(inputActions?.insertText)) inputActions.insertText(text, span ?? inputActions.captureInsertion?.())
+            else if (isFn(inputActions?.setDraft)) inputActions.setDraft(text)
+          },
         }
+        localHashSource = taskHashSource
+        cleanups.push(() => { if (localHashSource === taskHashSource) localHashSource = null })
+
+        ctx.inject?.(['inputTriggers'], scope => {
+          if (typeof scope.inputTriggers?.registerSource !== 'function') return
+          scope.effect(() => scope.inputTriggers.registerSource({
+            trigger: '#',
+            name: PANEL_ID,
+            label: () => t('hashTitle'),
+            order: 35,
+            warm(session) {
+              void store.refresh({ sessionId: session.sessionId }).catch(() => {})
+            },
+            async candidates(session, { query }) {
+              if (!store.getSnapshot().state) {
+                try { await store.refresh({ sessionId: session.sessionId }) } catch {}
+              } else {
+                void store.refresh({ sessionId: session.sessionId }).catch(() => {})
+              }
+              return matchTaskHashItems(query).map(item => ({
+                name: item.name,
+                label: item.name,
+                ...(item.meta ? { hint: item.meta } : {}),
+                ...(item.desc ? { description: item.desc } : {}),
+                icon: IconBoard,
+                value: item.raw.identifier,
+              }))
+            },
+            onPick({ candidate }) {
+              const ident = candidate?.value || candidate?.name
+              if (!ident) return undefined
+              return { text: `${ident} ` }
+            },
+          }), 'task-board: # trigger source')
+        })
 
         ctx.inject?.(['commandUi'], scope => {
           const reg = (primary, fallback, spec) => {
@@ -1474,7 +1486,6 @@ window.__ModuleLoader__.load({
         })
         regSlot('conversation.composer.dock', { id: PANEL_ID, order: 12, locale: NS }, ComposerDock)
         regSlot('conversation.chat.assistant-actions', { id: PANEL_ID, order: 35, locale: NS }, AssistantToBoardAction)
-        regSlot('conversation.input.overlay', { id: PANEL_ID, order: 1010, locale: NS, label: () => t('hashTitle'), inject: sessionId => ({ sessionId }) }, HashMenu)
         regSlot('settings.section', { id: PANEL_ID, order: 148, locale: NS, label: () => t('panel') }, LazySettingsSection)
         regSlot('settings.section.icon', { id: PANEL_ID }, ({ size = 16 }) => h(IconBoard, { size }))
         regSlot('shell.overlay', { id: `${PANEL_ID}-quick-create`, order: 1030, locale: NS }, QuickCreateOverlay)

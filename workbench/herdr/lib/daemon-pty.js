@@ -4,11 +4,114 @@ import { normalizeTerminalRecord } from './core-client.js'
 
 const PTY_V10_PROTOCOL_VERSION = 10
 const PTY_V10_CREDIT_WINDOW_BYTES = 262_144
+const PTY_V10_FRAME_KIND_CREDIT_GRANT = 3
 const MIN_TICKET_TTL_MS = 1_000
 const MAX_TICKET_TTL_MS = 300_000
 const DEFAULT_TICKET_TTL_MS = 60_000
 const DEFAULT_REFRESH_TTL_MS = 5_000
-const READ_ONLY_PTY_METHODS = new Set(['pty.list', 'pty.snapshot', 'pty.screen', 'pty.read'])
+const READ_ONLY_PTY_METHODS = new Set(['pty.list', 'pty.snapshot', 'pty.screen', 'pty.read', 'pty.detach', 'pty.credit'])
+
+const NAMED_KEY_SEQUENCES = new Map([
+  ['enter', '\r'],
+  ['return', '\r'],
+  ['cr', '\r'],
+  ['tab', '\t'],
+  ['btab', '\x1b[Z'],
+  ['shift+tab', '\x1b[Z'],
+  ['shift-tab', '\x1b[Z'],
+  ['space', ' '],
+  ['spc', ' '],
+  ['esc', '\x1b'],
+  ['escape', '\x1b'],
+  ['backspace', '\x7f'],
+  ['bspace', '\x7f'],
+  ['bs', '\x7f'],
+  ['delete', '\x1b[3~'],
+  ['del', '\x1b[3~'],
+  ['dc', '\x1b[3~'],
+  ['insert', '\x1b[2~'],
+  ['ins', '\x1b[2~'],
+  ['ic', '\x1b[2~'],
+  ['up', '\x1b[A'],
+  ['down', '\x1b[B'],
+  ['right', '\x1b[C'],
+  ['left', '\x1b[D'],
+  ['home', '\x1b[H'],
+  ['end', '\x1b[F'],
+  ['pageup', '\x1b[5~'],
+  ['pgup', '\x1b[5~'],
+  ['ppage', '\x1b[5~'],
+  ['pagedown', '\x1b[6~'],
+  ['pgdn', '\x1b[6~'],
+  ['npage', '\x1b[6~'],
+  ['f1', '\x1bOP'],
+  ['f2', '\x1bOQ'],
+  ['f3', '\x1bOR'],
+  ['f4', '\x1bOS'],
+  ['f5', '\x1b[15~'],
+  ['f6', '\x1b[17~'],
+  ['f7', '\x1b[18~'],
+  ['f8', '\x1b[19~'],
+  ['f9', '\x1b[20~'],
+  ['f10', '\x1b[21~'],
+  ['f11', '\x1b[23~'],
+  ['f12', '\x1b[24~'],
+])
+
+function encodeSingleTerminalKey(rawKey) {
+  const key = String(rawKey ?? '')
+  if (!key) return ''
+  const lower = key.toLowerCase()
+  const direct = NAMED_KEY_SEQUENCES.get(lower)
+  if (direct !== undefined) return direct
+
+  const ctrlMatch = /^(?:c|ctrl)[-+](.+)$/iu.exec(key)
+  if (ctrlMatch) {
+    const target = ctrlMatch[1]
+    if (target.toLowerCase() === 'space' || target === '@' || target === ' ') return '\x00'
+    if (target.length === 1) {
+      const upperCode = target.toUpperCase().charCodeAt(0)
+      if (upperCode >= 0x40 && upperCode <= 0x5f) {
+        return String.fromCharCode(upperCode - 0x40)
+      }
+    }
+    if (target === '?') return '\x7f'
+  }
+
+  const altMatch = /^(?:m|alt|meta)[-+](.+)$/iu.exec(key)
+  if (altMatch) {
+    const inner = encodeSingleTerminalKey(altMatch[1])
+    return inner ? `\x1b${inner}` : ''
+  }
+
+  return key
+}
+
+export function encodeTerminalKeys(keys) {
+  if (!Array.isArray(keys)) return ''
+  return keys.map(encodeSingleTerminalKey).join('')
+}
+
+function hashPtySessionId(ptyId) {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < ptyId.length; i += 1) {
+    hash ^= ptyId.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return ((hash >>> 16) ^ (hash & 0xffff)) & 0xffff
+}
+
+function encodePtyV10CreditGrantFrame(ptyId, bytes) {
+  const grant = Math.max(1, Math.min(0xffffffff, Math.floor(bytes)))
+  const out = Buffer.allocUnsafe(9 + 4)
+  out[0] = PTY_V10_PROTOCOL_VERSION
+  out[1] = PTY_V10_FRAME_KIND_CREDIT_GRANT
+  out[2] = 0
+  out.writeUInt16BE(hashPtySessionId(ptyId), 3)
+  out.writeUInt32BE(4, 5)
+  out.writeUInt32BE(grant, 9)
+  return out
+}
 
 const cordisDenied = Symbol('cordisDenied')
 
@@ -153,7 +256,7 @@ function unwrapRpc(response) {
   return inner
 }
 
-const METADATA_ONLY_PTY_METHODS = new Set(['pty.list', 'pty.ping'])
+const METADATA_ONLY_PTY_METHODS = new Set(['pty.list', 'pty.ping', 'pty.snapshot', 'pty.screen', 'pty.read', 'pty.detach', 'pty.credit'])
 
 async function signPtyPolicyEnvelope(registry, machineId, method, params = {}, opts = {}) {
   if (opts.policyEnvelope) return opts.policyEnvelope
@@ -163,7 +266,7 @@ async function signPtyPolicyEnvelope(registry, machineId, method, params = {}, o
   if (!signer) return undefined
   const rawRoot = cleanStr(opts.workspaceRoot || params.cwd, 512)
   const isMetadataOnly = METADATA_ONLY_PTY_METHODS.has(method)
-  const workspaceRoot = rawRoot && rawRoot !== '/' ? rawRoot : (isMetadataOnly ? '.' : '')
+  const workspaceRoot = rawRoot && rawRoot !== '/' ? rawRoot : (isMetadataOnly || method === 'pty.attach' ? '.' : '')
   if (!workspaceRoot) {
     const err = new Error(`Concrete workspaceRoot is required for PTY RPC "${method}"`)
     err.code = 'MISSING_WORKSPACE_ROOT'
@@ -401,7 +504,14 @@ export class DaemonPtyBridge extends EventEmitter {
     if (cached && cached !== '/') return cached
     const machine = getMachine(reg, machineId)
     const fallback = cleanStr(machine?.defaultCwd ?? machine?.workspaceRoot ?? machine?.homeDir, 512)
-    return fallback && fallback !== '/' ? fallback : ''
+    if (fallback && fallback !== '/') return fallback
+    for (const term of this.#terminals.values()) {
+      if (term.machineId === machineId) {
+        const termCwd = cleanStr(term.cwd, 512)
+        if (termCwd && termCwd !== '/') return termCwd
+      }
+    }
+    return ''
   }
 
   getTerminals() {
@@ -417,6 +527,7 @@ export class DaemonPtyBridge extends EventEmitter {
       return { machines: this.getMachines(), terminals: this.getTerminals() }
     }
     const run = (async () => {
+      const prevTerminals = this.#terminals
       const rawMachines = listMachines(reg)
       const machines = rawMachines.map(normalizeDaemonMachine).filter(Boolean)
       const nextTerminals = new Map()
@@ -432,8 +543,15 @@ export class DaemonPtyBridge extends EventEmitter {
           for (const item of rows) {
             const norm = normalizeDaemonPtyRecord(m, item)
             if (norm) {
-              const prev = this.#terminals.get(norm.address)
-              const merged = !norm.cwd && prev?.cwd ? { ...norm, cwd: prev.cwd } : norm
+              const prev = prevTerminals.get(norm.address)
+              const merged = {
+                ...norm,
+                ...(!norm.cwd && prev?.cwd ? { cwd: prev.cwd } : {}),
+                ...(prev?.keep !== undefined && item?.keep === undefined ? { keep: prev.keep } : {}),
+                ...(prev?.labels && Object.keys(prev.labels).length > 0
+                  ? { labels: { ...prev.labels, ...(norm.labels || {}) } }
+                  : {}),
+              }
               nextTerminals.set(merged.address, merged)
             }
           }
@@ -444,8 +562,28 @@ export class DaemonPtyBridge extends EventEmitter {
       if (this.#disposed) return { machines: [], terminals: [] }
       this.#terminals = nextTerminals
       this.#lastRefreshAt = Date.now()
-      this.emit('change', { machines, terminals: [...nextTerminals.values()] })
-      return { machines, terminals: [...nextTerminals.values()] }
+      const snapshotPayload = { machines, terminals: [...nextTerminals.values()] }
+      this.emit('change', snapshotPayload)
+      for (const [addr] of prevTerminals.entries()) {
+        if (!nextTerminals.has(addr)) {
+          this.emit('event', { type: 'removed', terminal: addr }, snapshotPayload)
+        }
+      }
+      for (const [addr, next] of nextTerminals.entries()) {
+        const prev = prevTerminals.get(addr)
+        if (!prev) {
+          this.emit('event', { type: 'created', terminal: addr }, snapshotPayload)
+        } else if (prev.state !== 'finished' && next.state === 'finished') {
+          this.emit('event', { type: 'finished', terminal: addr }, snapshotPayload)
+        } else {
+          const prevWord = prev.status?.state ?? prev.status?.word ?? null
+          const nextWord = next.status?.state ?? next.status?.word ?? null
+          if (prevWord !== nextWord || prev.status_ms !== next.status_ms) {
+            this.emit('event', { type: 'status', terminal: addr }, snapshotPayload)
+          }
+        }
+      }
+      return snapshotPayload
     })()
     this.#refreshInFlight = run
     try {
@@ -528,9 +666,31 @@ export class DaemonPtyBridge extends EventEmitter {
       err.code = 'MISSING_WORKSPACE_ROOT'
       throw err
     }
+    const explicitShell = cleanStr(params.shell, 256)
+    const explicitArgs = Array.isArray(params.args) && params.args.length > 0
+      ? params.args.map(String)
+      : null
+    const argvList = Array.isArray(params.argv) && params.argv.length > 0
+      ? params.argv.map(String)
+      : null
+    const commandLine = cleanStr(params.line ?? params.command, 4096)
+    let resolvedShell = explicitShell
+    let resolvedArgs = explicitArgs
+    if (!resolvedShell && argvList) {
+      resolvedShell = argvList[0]
+      if (!resolvedArgs && argvList.length > 1) resolvedArgs = argvList.slice(1)
+    } else if (!resolvedShell && commandLine) {
+      if (/\s|[|&;<>()$`"']/u.test(commandLine)) {
+        resolvedShell = '/bin/sh'
+        resolvedArgs = ['-lc', commandLine]
+      } else {
+        resolvedShell = commandLine
+      }
+    }
     const spawnParams = {
       cwd: resolvedCwd,
-      ...(cleanStr(params.shell ?? params.command, 256) ? { shell: cleanStr(params.shell ?? params.command, 256) } : {}),
+      ...(resolvedShell ? { shell: resolvedShell } : {}),
+      ...(resolvedArgs && resolvedArgs.length > 0 ? { args: resolvedArgs } : {}),
       cols: typeof params.cols === 'number' && params.cols > 0 ? Math.floor(params.cols) : 120,
       rows: typeof params.rows === 'number' && params.rows > 0 ? Math.floor(params.rows) : 36,
       creditWindowBytes: PTY_V10_CREDIT_WINDOW_BYTES,
@@ -559,7 +719,9 @@ export class DaemonPtyBridge extends EventEmitter {
     })
     if (record) {
       this.#terminals.set(record.address, record)
-      this.emit('change', { machines: this.getMachines(), terminals: this.getTerminals() })
+      const snap = { machines: this.getMachines(), terminals: this.getTerminals() }
+      this.emit('change', snap)
+      this.emit('event', { type: 'created', terminal: record.address }, snap)
     }
     return record ?? { address: `${mid}/${ptyId}`, ptyId, machine: mid, transport: 'dshd' }
   }
@@ -598,8 +760,77 @@ export class DaemonPtyBridge extends EventEmitter {
     const workspaceRoot = this.#resolveWorkspaceRoot(reg, target.machineId, target.address)
     const res = await callPtyRpc(reg, target.machineId, 'pty.kill', { ptyId: target.ptyId, signal: safeSignal }, { workspaceRoot })
     this.#terminals.delete(target.address)
-    this.emit('change', { machines: this.getMachines(), terminals: this.getTerminals() })
+    const snap = { machines: this.getMachines(), terminals: this.getTerminals() }
+    this.emit('change', snap)
+    this.emit('event', { type: 'removed', terminal: target.address }, snap)
     return res ?? { ok: true, terminal: target.address }
+  }
+
+  labelTerminal(rawAddr, labels = {}) {
+    const target = this.resolveTerminalTarget(rawAddr)
+    if (!target) throw new Error(`Unknown daemon terminal "${rawAddr}"`)
+    const existing = this.#terminals.get(target.address)
+    const nextLabels = { ...(existing?.labels || {}) }
+    for (const [k, v] of Object.entries(labels || {})) {
+      if (!k) continue
+      if (v === null || v === undefined || v === '') delete nextLabels[k]
+      else nextLabels[k] = String(v)
+    }
+    if (existing) {
+      this.#terminals.set(target.address, { ...existing, labels: nextLabels })
+      const snap = { machines: this.getMachines(), terminals: this.getTerminals() }
+      this.emit('change', snap)
+    }
+    return { ok: true, terminal: target.address, labels: nextLabels }
+  }
+
+  keepTerminal(rawAddr, keep = true) {
+    const target = this.resolveTerminalTarget(rawAddr)
+    if (!target) throw new Error(`Unknown daemon terminal "${rawAddr}"`)
+    const existing = this.#terminals.get(target.address)
+    const nextKeep = Boolean(keep)
+    if (existing) {
+      this.#terminals.set(target.address, { ...existing, keep: nextKeep })
+      const snap = { machines: this.getMachines(), terminals: this.getTerminals() }
+      this.emit('change', snap)
+    }
+    return { ok: true, terminal: target.address, keep: nextKeep }
+  }
+
+  async waitTerminal(rawAddr, { timeoutSec = 30, output = '', signal } = {}) {
+    const reg = this.#ensureAttached()
+    const target = this.resolveTerminalTarget(rawAddr)
+    if (!reg || !target) throw new Error(`Unknown daemon terminal "${rawAddr}"`)
+    const deadlineMs = Date.now() + Math.max(1, Math.min(180, Number(timeoutSec) || 30)) * 1000
+    let matcher = null
+    if (typeof output === 'string' && output.length > 0) {
+      try { matcher = new RegExp(output) } catch { matcher = null }
+    }
+    while (Date.now() < deadlineMs) {
+      if (signal?.aborted) {
+        return { ok: false, terminal: target.address, reason: 'aborted' }
+      }
+      const snap = await this.readTerminalScreen(target.address, 80).catch(() => null)
+      const screen = typeof snap?.screen === 'string' ? snap.screen : ''
+      const alive = snap?.session?.alive
+      if (output && (matcher ? matcher.test(screen) : screen.includes(output))) {
+        return { ok: true, terminal: target.address, matched: true, reason: 'output_matched' }
+      }
+      if (alive === false || snap?.state === 'finished') {
+        return {
+          ok: true,
+          terminal: target.address,
+          finished: true,
+          reason: 'finished',
+          exit_code: snap?.session?.exitCode ?? null,
+        }
+      }
+      await new Promise(resolveWait => {
+        const t = setTimeout(resolveWait, 250)
+        t.unref?.()
+      })
+    }
+    return { ok: true, terminal: target.address, timedOut: true, reason: 'timeout' }
   }
 
   async readTerminalScreen(rawAddr, lines = 80) {
@@ -613,9 +844,18 @@ export class DaemonPtyBridge extends EventEmitter {
       try {
         const res = await callPtyRpc(reg, target.machineId, method, { ptyId: target.ptyId, lines }, { workspaceRoot, grantTier: 'read_only' })
         if (typeof res === 'string') return { terminal: target.address, screen: res, lines }
-        const screen = typeof res?.screen === 'string'
+        const rawScreen = typeof res?.screen === 'string'
           ? res.screen
-          : (typeof res?.text === 'string' ? res.text : (typeof res?.output === 'string' ? res.output : (Array.isArray(res?.lines) ? res.lines.join('\n') : '')))
+          : (typeof res?.scrollback === 'string'
+            ? res.scrollback
+            : (typeof res?.text === 'string'
+              ? res.text
+              : (typeof res?.output === 'string'
+                ? res.output
+                : (Array.isArray(res?.lines) ? res.lines.join('\n') : ''))))
+        const screen = typeof lines === 'number' && lines > 0 && rawScreen
+          ? rawScreen.split('\n').slice(-Math.floor(lines)).join('\n')
+          : rawScreen
         return { terminal: target.address, screen, lines, ...(res && typeof res === 'object' ? res : {}) }
       } catch (err) {
         lastErr = err
@@ -761,7 +1001,23 @@ export class DaemonPtyBridge extends EventEmitter {
       },
       sendFocus: () => {},
       sendFacts: () => {},
-      sendCredit: () => {},
+      sendCredit: bytes => {
+        if (closed || typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return
+        const grant = Math.max(1, Math.floor(bytes))
+        if (typeof reg.sendPtyFrame === 'function') {
+          try {
+            reg.sendPtyFrame(target.machineId, target.ptyId, encodePtyV10CreditGrantFrame(target.ptyId, grant))
+            return
+          } catch {}
+        }
+        void callPtyRpc(
+          reg,
+          target.machineId,
+          'pty.credit',
+          { ptyId: target.ptyId, bytes: grant },
+          { workspaceRoot, grantTier: 'read_only' },
+        ).catch(() => {})
+      },
       detach: () => {
         if (closed) return
         closed = true
@@ -793,6 +1049,9 @@ export class DaemonPtyBridge extends EventEmitter {
             closed = true
             handlers.onClose?.('exited')
           }
+        } else if (ev?.kind === 'stream_end') {
+          closed = true
+          handlers.onClose?.(ev.reason || 'closed')
         } else if (ev?.data !== undefined) {
           handlers.onData?.(Buffer.isBuffer(ev.data) ? ev.data : Buffer.from(String(ev.data)))
         }

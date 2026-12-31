@@ -4,11 +4,36 @@ import { detectImageMimeType, getShellConfig, resolveToCwd } from './pi.js'
 import { findPaths, runLines } from './search.js'
 
 const MAX_TIMEOUT_MS = 2_147_483_647
+const SANDBOX_MODE_RANK = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 }
+const MAX_DENIAL_STDERR_CHARS = 8192
+
+function resolveEffectiveSandboxPolicy(sandboxPolicy, exec) {
+  const session = exec?.agent?.session
+  const parent = exec?.parent?.token
+  const base = sandboxPolicy.resolve({
+    ...(session !== undefined ? { session } : {}),
+    ...(parent !== undefined ? { parent } : {}),
+  })
+  if (exec?.token === undefined) return base
+  const own = sandboxPolicy.resolve({
+    ...(session !== undefined ? { session } : {}),
+    parent: exec.token,
+  })
+  return (SANDBOX_MODE_RANK[own?.mode] ?? -1) > (SANDBOX_MODE_RANK[base?.mode] ?? -1) ? own : base
+}
+
+function matchesSandboxDenial(stderrText, confined) {
+  if (!confined || !stderrText) return false
+  const signatures = Array.isArray(confined.denialSignatures) ? confined.denialSignatures : []
+  if (signatures.length === 0) return false
+  const lower = stderrText.toLowerCase()
+  return signatures.some(sig => typeof sig === 'string' && sig.length > 0 && lower.includes(sig.toLowerCase()))
+}
 
 export function createOperations(ctx, exec, cwd, config = {}) {
   const signal = exec.signal
   const sessionId = exec.agent?.session?.header?.id || exec.agent?.session?.id || ''
-  const policy = ctx.sandboxPolicy.resolve({ session: exec.agent?.session })
+  const policy = resolveEffectiveSandboxPolicy(ctx.sandboxPolicy, exec)
   const resolve = path => ctx.fs.resolve(path, { cwd, signal })
 
   async function file(path) {
@@ -141,8 +166,10 @@ async function runShell(ctx, command, cwd, { signal, timeout, onData }, policy, 
   const shell = getShellConfig()
   const stdin = shell.commandTransport === 'stdin'
   let argv = [shell.shell, ...shell.args, ...(stdin ? [] : [command])]
+  let confined = null
   if (policy.mode !== 'danger-full-access') {
-    argv = (await ctx.sandbox.confine(argv, policy, signal)).argv
+    confined = await ctx.sandbox.confine(argv, policy, signal)
+    argv = confined.argv
   }
   signal?.throwIfAborted()
   const process = ctx.subprocess.spawn({
@@ -159,21 +186,36 @@ async function runShell(ctx, command, cwd, { signal, timeout, onData }, policy, 
     signal,
   })
   let timedOut = false
+  let stderrTail = ''
+  const onStderr = chunk => {
+    if (confined) {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-MAX_DENIAL_STDERR_CHARS)
+    }
+    onData(chunk)
+  }
   const timer = timeout === undefined ? undefined : setTimeout(() => {
     timedOut = true
     process.terminate()
   }, timeout * 1000)
   process.stdout.on('data', onData)
-  process.stderr.on('data', onData)
+  process.stderr.on('data', onStderr)
   try {
     const result = await process.done
     if (timedOut || signal?.aborted) await process.waitForExit()
     if (signal?.aborted) throw new Error('aborted')
     if (timedOut) throw new Error(`timeout:${timeout}`)
-    return { exitCode: result.exitCode ?? (result.signal ? 128 + (constants.signals[result.signal] ?? 0) : null) }
+    const exitCode = result.exitCode ?? (result.signal ? 128 + (constants.signals[result.signal] ?? 0) : null)
+    if (confined && exitCode !== 0 && matchesSandboxDenial(stderrTail, confined)) {
+      onData(Buffer.from(
+        `\n[sandbox: file access denied under ${policy.mode} mode]\n`
+        + '[sandbox: escalation available — retry this exact command once with sandbox_permissions (the narrowest wider mode that suffices) + justification; the approval prompt asks the user]\n',
+        'utf8',
+      ))
+    }
+    return { exitCode }
   } finally {
     clearTimeout(timer)
     process.stdout.off('data', onData)
-    process.stderr.off('data', onData)
+    process.stderr.off('data', onStderr)
   }
 }

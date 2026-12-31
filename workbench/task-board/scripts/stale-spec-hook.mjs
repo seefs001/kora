@@ -43,6 +43,14 @@ async function readStdin() {
   return Buffer.concat(chunks).toString('utf8').trim()
 }
 
+function stripReadInlineSelectors(rawPath) {
+  const trimmed = String(rawPath ?? '').trim()
+  if (!trimmed) return ''
+  return trimmed
+    .replace(/\?\$.*$/, '')
+    .replace(/:(?:\d+.*|tail=.*|-\d+|conflicts)$/i, '')
+}
+
 function expandHome(rawPath) {
   if (typeof rawPath !== 'string') return ''
   const trimmed = rawPath.trim()
@@ -99,7 +107,7 @@ async function writeSessionAck(sessionFilePath, sessionId, binding) {
   } catch {}
 }
 
-async function matchSessionBinding(sessions, { sessionId, cwd }) {
+function matchSessionBinding(sessions, { sessionId }) {
   if (!sessions || typeof sessions !== 'object') return null
   const envSid = typeof process.env.DSH_SESSION_ID === 'string' ? process.env.DSH_SESSION_ID.trim() : ''
   for (const candidate of [envSid, sessionId]) {
@@ -107,26 +115,7 @@ async function matchSessionBinding(sessions, { sessionId, cwd }) {
       return { sessionId: candidate, binding: sessions[candidate].binding }
     }
   }
-  const targetCwd = await normalizePath(cwd || process.cwd())
-  if (!targetCwd) return null
-  let best = null
-  let bestLen = -1
-  let bestStale = false
-  for (const [sid, entry] of Object.entries(sessions)) {
-    const binding = entry?.binding
-    if (!binding || typeof binding.cwd !== 'string' || !binding.cwd.trim()) continue
-    const bindingCwd = await normalizePath(binding.cwd)
-    if (!bindingCwd) continue
-    const matches = targetCwd === bindingCwd || targetCwd.startsWith(`${bindingCwd}/`)
-    if (!matches) continue
-    const isStale = binding.stale === true && binding.staleGate === 'block' && binding.warnEmitted === true
-    if (bindingCwd.length > bestLen || (bindingCwd.length === bestLen && isStale && !bestStale)) {
-      best = { sessionId: sid, binding }
-      bestLen = bindingCwd.length
-      bestStale = isStale
-    }
-  }
-  return best
+  return null
 }
 
 async function main() {
@@ -162,7 +151,7 @@ async function main() {
     : (typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '')
   const cwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd.trim() : process.cwd()
 
-  const matched = await matchSessionBinding(runtimeDoc?.sessions, { sessionId, cwd })
+  const matched = matchSessionBinding(runtimeDoc?.sessions, { sessionId })
   const binding = matched?.binding ?? null
   if (!binding || binding.stale !== true || binding.staleGate !== 'block' || binding.warnEmitted !== true) {
     process.exit(0)
@@ -193,9 +182,10 @@ async function main() {
           : (typeof toolInput.filePath === 'string'
               ? toolInput.filePath
               : (typeof toolInput.Path === 'string' ? toolInput.Path : '')))
-    if (rawPath && binding.taskPath) {
+    const strippedPath = stripReadInlineSelectors(rawPath)
+    if (strippedPath && binding.taskPath) {
       const [resolvedTarget, resolvedTask] = await Promise.all([
-        normalizePath(rawPath, cwd),
+        normalizePath(strippedPath, cwd),
         normalizePath(binding.taskPath, cwd),
       ])
       if (resolvedTarget && resolvedTarget === resolvedTask) {

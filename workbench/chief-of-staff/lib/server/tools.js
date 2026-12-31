@@ -1,11 +1,14 @@
 import { resolve as resolvePath } from 'node:path'
-import { triageWorkerNotesForSynthesis } from '../decision-model.js'
+import { extractRecentOwnerMessages, judgeComboGrantAuthorization, triageWorkerNotesForSynthesis } from '../decision-model.js'
 import { PR_AUTO_HEAL_MODES } from '../pr-watch.js'
 import {
   AUTO_DONE_POLICIES,
   AUTO_RELAY_DENIED_TOOLS,
+  AUTO_RELAY_MAX_DENIALS_PER_TOOL,
   AUTO_RELAY_MAX_VERIFY_CALLS,
   AUTO_RELAY_SCOPED_FS_TOOLS,
+  CHAIN_MAX_TASKS,
+  CHAIN_WORKSPACE_STRATEGIES,
   CONSULT_SENSITIVE_PATH_RE,
   CONSULT_SIDECHAT_ALLOWED_TOOLS,
   DEFAULT_INSPECT_EVENTS,
@@ -16,22 +19,25 @@ import {
   DESK_MAIL_SUBJECT_MAX,
   DESK_SCOPES,
   DISPATCH_GRANT_TIERS,
+  evaluateAutoRelayToolPolicy,
+  evaluateLoopToolPolicy,
   EXECUTION_TARGET_VALUES,
   findDeskByActiveSession,
   findDeskById,
   isConsultSensitivePath,
-  LOOP_DENIED_TOOLS,
   MAX_ACP_MODE_LEN,
   MAX_ENGINE_LEN,
   MAX_INSPECT_EVENTS,
   MAX_INSPECT_MAX_CHARS,
   MAX_INSPECT_NEIGHBORS,
   MIN_INSPECT_MAX_CHARS,
+  normalizeDispatchDefaults,
+  READ_ONLY_WORKER_ALLOWED_BRANCH_ACTIONS,
   READ_ONLY_WORKER_DENIED_TOOLS,
   WORKER_TIERS,
 } from '../state.js'
 import { SUBSCRIPTION_ACTIONS, SUBSCRIPTION_SOURCES } from '../subscriptions.js'
-import { COS_TOOLS, CosHttpError, WATCH_VALUES } from './parsers.js'
+import { COS_TOOLS, CosHttpError, DISPATCH_PRIORITIES, MAX_DISPATCH_DEPENDS_ON, OFFLINE_POLICIES, parseDispatchIntentOrThrow, WATCH_VALUES } from './parsers.js'
 
 export function registerCosTools(cosRt) {
   const { ctx, trackedWorkersBySession, pendingConsultBySession, store } = cosRt
@@ -46,17 +52,32 @@ export function registerCosTools(cosRt) {
       }
       const sid = exec?.agent?.session?.id ?? exec?.agent?.id ?? ''
       const trackedWorker = sid ? trackedWorkersBySession.get(sid) : null
-      if (trackedWorker?.grantTier === 'read_only' && READ_ONLY_WORKER_DENIED_TOOLS.has(exec.name)) {
+      const boardDispatchMeta = !trackedWorker?.grantTier && sid
+        ? (cosRt.getTaskBoard?.()?.getDispatchMeta?.(sid) ?? null)
+        : null
+      const workerGrantTier = trackedWorker?.grantTier ?? boardDispatchMeta?.grantTier ?? null
+      const workerDeskId = trackedWorker?.deskId ?? boardDispatchMeta?.deskId ?? null
+      if (workerGrantTier === 'read_only') {
         const wArgs = exec.arguments ?? exec.args ?? {}
-        const targetPath = String(wArgs.path ?? wArgs.file_path ?? wArgs.filePath ?? wArgs.file ?? '')
-        const allowExempt = exec.name !== 'board_write' && (
-          cosRt.isWorkerNotesTarget(trackedWorker.deskId, targetPath)
-          || await cosRt.isSessionScratchTarget(sid, targetPath)
-        )
-        if (!allowExempt) {
-          return {
-            kind: 'deny',
-            reason: 'READ_ONLY_WORKER_WRITE_DENIED: This worker session was dispatched with grantTier "read_only" (writePaths: []). Do not edit repository files or board cards; return your findings in chat only.',
+        if (exec.name === 'branch_switcher') {
+          const action = typeof wArgs.action === 'string' ? wArgs.action.trim() : ''
+          if (!READ_ONLY_WORKER_ALLOWED_BRANCH_ACTIONS.has(action)) {
+            return {
+              kind: 'deny',
+              reason: `READ_ONLY_WORKER_WRITE_DENIED: branch_switcher action "${action || 'unknown'}" is blocked because this worker session was dispatched with grantTier "read_only" (writePaths: []).`,
+            }
+          }
+        } else if (READ_ONLY_WORKER_DENIED_TOOLS.has(exec.name)) {
+          const targetPath = String(wArgs.path ?? wArgs.file_path ?? wArgs.filePath ?? wArgs.file ?? '')
+          const allowExempt = exec.name !== 'board_write' && (
+            cosRt.isWorkerNotesTarget(workerDeskId, targetPath)
+            || await cosRt.isSessionScratchTarget(sid, targetPath)
+          )
+          if (!allowExempt) {
+            return {
+              kind: 'deny',
+              reason: 'READ_ONLY_WORKER_WRITE_DENIED: This worker session was dispatched with grantTier "read_only" (writePaths: []). Do not edit repository files or board cards; only assigned worker-notes and current session scratch paths are writable.',
+            }
           }
         }
       }
@@ -126,30 +147,33 @@ export function registerCosTools(cosRt) {
         && Boolean(modeEntry.dispatchGrant)
       if (modeEntry?.mode === 'auto-relay') {
         const args = exec.arguments ?? exec.args ?? {}
-        if (modeEntry.hardDenied || modeEntry.denied) {
+        if (!modeEntry.deniedToolCounts || typeof modeEntry.deniedToolCounts !== 'object') {
+          modeEntry.deniedToolCounts = {}
+        }
+        const recordToolDenial = (toolKey, reasonText) => {
+          const prevCount = Number.isInteger(modeEntry.deniedToolCounts[toolKey]) ? modeEntry.deniedToolCounts[toolKey] : 0
+          const nextCount = prevCount + 1
+          modeEntry.deniedToolCounts[toolKey] = nextCount
+          const repeatSuffix = nextCount > AUTO_RELAY_MAX_DENIALS_PER_TOOL
+            ? ` (denied ${nextCount}x for "${toolKey}"; stop retrying this tool)`
+            : ''
           return {
             kind: 'deny',
-            reason: 'AUTO_RELAY_READONLY: Stop. Do not retry or seek logs. Use the card summary or request human review. This is not a worker failure.',
+            reason: `${reasonText}${repeatSuffix}`,
           }
         }
-        const isScopedFs = AUTO_RELAY_SCOPED_FS_TOOLS.has(exec.name)
-        const isVerifyCall = exec.name === 'cos_worker_inspect' || exec.name === 'board_read' || isScopedFs
-        const directlyAllowed = hasL2CosDispatchGrant || (!AUTO_RELAY_DENIED_TOOLS.has(exec.name) && (
-          exec.name === 'cos_overview'
-          || exec.name === 'cos_worker_inspect'
-          || (exec.name === 'board_read' && ['get', 'list', 'summary'].includes(args.action))
-          || (exec.name === 'cos_wiki' && ['index', 'read', 'notes'].includes(args.action))
-          || (exec.name === 'cos_pr_watch' && args.action === 'list')
-          || (exec.name === 'cos_desk_send' && args.kind === 'reply' && modeEntry.deliveredInboxIds?.includes(args.replyToId))
-          || isScopedFs
-        ))
-        if (!directlyAllowed) {
-          modeEntry.hardDenied = true
-          return {
-            kind: 'deny',
-            reason: 'AUTO_RELAY_READONLY: Stop. Do not retry or seek logs. Use the card summary or request human review. This is not a worker failure.',
-          }
+        const policy = evaluateAutoRelayToolPolicy(exec.name, args, {
+          deliveredInboxIds: modeEntry.deliveredInboxIds,
+          hasL2DispatchGrant: hasL2CosDispatchGrant,
+        })
+        if (!policy.allowed) {
+          return recordToolDenial(
+            exec.name,
+            `AUTO_RELAY_READONLY: Tool "${exec.name}" (${policy.reason || 'denied'}) is blocked in background relay. Do not retry this tool; use allowed read-only checks or request human review. This is not a worker failure.`,
+          )
         }
+        const isScopedFs = policy.isScopedFs === true
+        const isVerifyCall = policy.isVerifyCall === true
         if (isVerifyCall) {
           const curCalls = Number.isInteger(modeEntry.verifyCallCount) ? modeEntry.verifyCallCount : 0
           if (curCalls >= AUTO_RELAY_MAX_VERIFY_CALLS) {
@@ -168,31 +192,28 @@ export function registerCosTools(cosRt) {
             baseCwd: deskBase,
           })
           if (!scopeCheck.ok) {
-            modeEntry.hardDenied = true
-            return {
-              kind: 'deny',
-              reason: `AUTO_RELAY_READONLY: Read path denied (${scopeCheck.reason}). Stop. Use the structured receipt or request human review.`,
-            }
+            return recordToolDenial(
+              exec.name,
+              `AUTO_RELAY_READONLY: Read path denied (${scopeCheck.reason}). Do not retry this path; use the structured receipt or request human review.`,
+            )
           }
         }
         if (isVerifyCall) {
           modeEntry.verifyCallCount = (Number.isInteger(modeEntry.verifyCallCount) ? modeEntry.verifyCallCount : 0) + 1
         }
       }
-      if (
-        modeEntry?.mode === 'loop'
-        && (
-          LOOP_DENIED_TOOLS.has(exec.name)
-          || (exec.name === 'cos_pr_watch' && (exec.arguments?.action ?? exec.args?.action) !== 'list')
-          || (exec.name === 'cos_wiki' && ['forget', 'undo'].includes(exec.arguments?.action ?? exec.args?.action))
-        )
-        && !hasL2CosDispatchGrant
-      ) {
-        return {
-          kind: 'deny',
-          reason: exec.name === 'cos_dispatch'
-            ? 'LOOP_REPORT_ONLY: This loop runs in report_only mode (or lacks a valid L2 project whitelist); cos_dispatch is host-blocked. Propose actions via an L3 Action Card or a decision brief submitted with cos_artifact.'
-            : `LOOP_GUARDRAIL_DENIED: Tool "${exec.name}" is host-blocked during scheduled loop turns.`,
+      if (modeEntry?.mode === 'loop') {
+        const loopArgs = exec.arguments && typeof exec.arguments === 'object'
+          ? exec.arguments
+          : (exec.args && typeof exec.args === 'object' ? exec.args : {})
+        const loopPolicy = evaluateLoopToolPolicy(exec.name, loopArgs, {
+          hasL2DispatchGrant: hasL2CosDispatchGrant,
+        })
+        if (!loopPolicy.allowed) {
+          return {
+            kind: 'deny',
+            reason: loopPolicy.reason,
+          }
         }
       }
       if (COS_TOOLS.has(exec.name)) {
@@ -222,7 +243,12 @@ export function registerCosTools(cosRt) {
               callerSessionId: sid,
             })
             if (!l2Check.ok) {
-              if (modeEntry.mode === 'auto-relay') modeEntry.hardDenied = true
+              if (modeEntry.mode === 'auto-relay') {
+                if (!modeEntry.deniedToolCounts || typeof modeEntry.deniedToolCounts !== 'object') {
+                  modeEntry.deniedToolCounts = {}
+                }
+                modeEntry.deniedToolCounts[exec.name] = (modeEntry.deniedToolCounts[exec.name] ?? 0) + 1
+              }
               return {
                 kind: 'deny',
                 reason: l2Check.message,
@@ -233,7 +259,10 @@ export function registerCosTools(cosRt) {
       }
       const result = await next()
       if (result?.kind === 'deny' && modeEntry?.mode === 'auto-relay' && !String(result.reason ?? '').startsWith('AUTO_RELAY_VERIFY_BUDGET_EXCEEDED')) {
-        modeEntry.hardDenied = true
+        if (!modeEntry.deniedToolCounts || typeof modeEntry.deniedToolCounts !== 'object') {
+          modeEntry.deniedToolCounts = {}
+        }
+        modeEntry.deniedToolCounts[exec.name] = (modeEntry.deniedToolCounts[exec.name] ?? 0) + 1
       }
       return result
     }), 'chief-of-staff: host tool guard')
@@ -285,7 +314,18 @@ export function registerCosTools(cosRt) {
           title: { type: 'string', description: 'Create a new task with this title when taskId is omitted.' },
           description: { type: 'string', description: 'Spec body when creating a new task.' },
           project: { type: 'string', description: 'Project id, key, or name (defaults to desk defaultProjectId).' },
-          priority: { type: 'string', enum: ['urgent', 'high', 'medium', 'low', 'none'] },
+          priority: { type: 'string', enum: DISPATCH_PRIORITIES },
+          dependsOn: {
+            type: 'array',
+            maxItems: MAX_DISPATCH_DEPENDS_ON,
+            items: { type: 'string', maxLength: 128 },
+            description: 'Prerequisite task IDs or identifiers when creating a new task (max 16).',
+          },
+          parentTaskId: {
+            type: 'string',
+            maxLength: 128,
+            description: 'Optional parent task ID or identifier when creating a new subtask.',
+          },
           brief: { type: 'string', description: 'Concise kickoff prompt with context pointers (wiki paths, files, goal, ruled-out items).' },
           readPaths: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 256 }, description: 'Planned input paths relative to the project (e.g. ["packages/chief-of-staff"]). In-project absolute paths are normalized; put cross-repo or external paths in brief. Does not grant access.' },
           writePaths: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 256 }, description: 'Planned edit paths relative to the project (e.g. ["src/app.js"]). Use [] for read-only work; put external paths in brief. Does not grant access.' },
@@ -305,6 +345,23 @@ export function registerCosTools(cosRt) {
             description: 'Optional execution target: local_worktree, local_direct, compute_cloud (when dsh-compute is active), or herdr_ssh (when dsh-herdr has SSH machines).',
           },
           targetHost: { type: 'string', maxLength: 120, description: 'Optional remote host id/label when executionTarget is compute_cloud or herdr_ssh.' },
+          targetMachineId: { type: 'string', maxLength: 128, description: 'Optional remote dshd machineId override.' },
+          targetMachineTags: { type: 'array', maxItems: 16, items: { type: 'string', maxLength: 64 }, description: 'Optional remote dshd machine tags selector.' },
+          machineSelector: {
+            type: 'object',
+            properties: {
+              machineId: { type: 'string', maxLength: 128 },
+              tags: { type: 'array', maxItems: 16, items: { type: 'string', maxLength: 64 } },
+              offlinePolicy: { type: 'string', enum: OFFLINE_POLICIES },
+            },
+            additionalProperties: false,
+            description: 'Optional remote daemon machine selector and offline queuing policy.',
+          },
+          offlinePolicy: {
+            type: 'string',
+            enum: OFFLINE_POLICIES,
+            description: 'Remote daemon offline handling: fail_fast (default) or queue_until_online (creates task card and persists full dispatch intent until machine reconnects).',
+          },
           force: { type: 'boolean', description: 'Override unmet prerequisite dependencies (unmet_dependencies) and dispatch anyway.' },
           allowDuplicate: { type: 'boolean', description: 'Allow dispatching another worker even when this task already has an active worker.' },
           idempotencyKey: { type: 'string', maxLength: 160, description: 'Optional desk-scoped retry key (60s window). Reuse only for the same task and parameters. Use a new key for intentional repeat work.' },
@@ -371,7 +428,8 @@ export function registerCosTools(cosRt) {
       async execute(args, exec) {
         const sid = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
         try {
-          return await cosRt.dispatchTask(args ?? {}, sid)
+          const normalized = parseDispatchIntentOrThrow(args ?? {}, { source: 'tool', requireTarget: false, deferPaths: true })
+          return await cosRt.dispatchTask(normalized, sid)
         } catch (err) {
           if (
             err instanceof CosHttpError
@@ -875,5 +933,156 @@ export function registerCosTools(cosRt) {
         return cosRt.extensions.proposeDesk(args ?? {}, sid)
       },
     }), 'chief-of-staff: cos_propose_desk tool')
+
+    toolCtx.effect(() => toolCtx.tools.register({
+      name: 'cos_chain',
+      host: 'independent',
+      description: 'Inspect, stop, or start a deterministic host-managed ChainGrant (status, stop, create_and_start). create_and_start requires high-confidence explicit owner combo authorization (same gate as edit_commit) or returns chain_grant_requires_action_card so CoS emits a start_chain Action Card.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['status', 'stop', 'create_and_start'] },
+          chainId: { type: 'string', maxLength: 80 },
+          reason: { type: 'string', maxLength: 180 },
+          taskIds: {
+            type: 'array',
+            items: { type: 'string', maxLength: 128 },
+            minItems: 1,
+            maxItems: CHAIN_MAX_TASKS,
+          },
+          maxGrantTier: { type: 'string', enum: DISPATCH_GRANT_TIERS },
+          workspaceStrategy: { type: 'string', enum: CHAIN_WORKSPACE_STRATEGIES },
+          ttlMinutes: { type: 'integer', minimum: 15, maximum: 1440 },
+          grantReason: { type: 'string', maxLength: 320 },
+          stepOverrides: { type: 'object' },
+          allowTerminalPushOrRestart: { type: 'boolean' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      output: {
+        schema: { type: 'object' },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+      },
+      async execute(args, exec) {
+        const sid = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
+        const ownerDesk = sid ? findDeskByActiveSession(cosRt.registry, sid) : null
+        if (!ownerDesk) {
+          return {
+            ok: false,
+            code: 'cos_scope_denied',
+            error: 'cos_chain is restricted to an active Chief of Staff desk session.',
+          }
+        }
+        const action = typeof args?.action === 'string' ? args.action.trim() : ''
+        if (action === 'status') {
+          const chains = await store.getChains(ownerDesk.id)
+          if (args?.chainId) {
+            const match = chains.find(c => c.chainId === String(args.chainId).trim()) ?? null
+            return { ok: Boolean(match), deskId: ownerDesk.id, chain: match }
+          }
+          return {
+            ok: true,
+            deskId: ownerDesk.id,
+            activeCount: chains.filter(c => c.status === 'active').length,
+            chains: chains.slice(-12).toReversed(),
+          }
+        }
+        const callerMode = sid ? cosRt.getActiveTurnMode(sid) : null
+        if (callerMode?.mode === 'auto-relay' || callerMode?.mode === 'loop') {
+          return {
+            ok: false,
+            code: 'chain_grant_owner_only',
+            error: `CHAIN_GRANT_OWNER_ONLY: cos_chain(${action}) is prohibited in background ${callerMode.mode} turns.`,
+          }
+        }
+        if (action === 'stop') {
+          try {
+            return await cosRt.stopChainGrant({
+              deskId: ownerDesk.id,
+              chainId: args?.chainId,
+              reason: args?.reason || 'owner_stopped',
+            })
+          } catch (err) {
+            if (err instanceof CosHttpError) {
+              return { ok: false, code: err.code, error: err.message, ...(err.extra ?? {}) }
+            }
+            throw err
+          }
+        }
+        if (action === 'create_and_start') {
+          const dispatchDefaults = ownerDesk.dispatchDefaults ?? normalizeDispatchDefaults({})
+          const maxGrantTier = typeof args?.maxGrantTier === 'string' && args.maxGrantTier.trim()
+            ? args.maxGrantTier.trim()
+            : 'edit_verify'
+          const grantReason = typeof args?.grantReason === 'string' ? args.grantReason.trim() : ''
+          if (dispatchDefaults.comboGrantPolicy === 'action_card_only') {
+            return {
+              ok: false,
+              code: 'chain_grant_requires_action_card',
+              error: `CHAIN_GRANT_REQUIRES_ACTION_CARD: desk "${ownerDesk.id}" requires owner Action Card sign-off for ChainGrant.`,
+              hint: 'Emit a start_chain Action Card for 1-click owner approval.',
+            }
+          }
+          if (!ownerDesk.decisionModelSelection) {
+            return {
+              ok: false,
+              code: 'chain_grant_requires_action_card',
+              error: 'CHAIN_GRANT_REQUIRES_ACTION_CARD: no decisionModelSelection configured to verify explicit owner combo authorization in this turn.',
+              hint: 'Emit a start_chain Action Card for 1-click owner approval.',
+            }
+          }
+          const judgeSid = sid || ownerDesk.activeSessionId || null
+          const callerEvents = judgeSid ? await cosRt.readWorkerEventsSnapshot(judgeSid) : null
+          const ownerMessages = extractRecentOwnerMessages(callerEvents)
+          const judgeResult = await judgeComboGrantAuthorization(ctx, {
+            modelSelection: ownerDesk.decisionModelSelection,
+            ownerMessages,
+            grantTier: maxGrantTier,
+            allowServiceRestart: args?.allowTerminalPushOrRestart === true,
+            taskTitle: `Chain (${Array.isArray(args?.taskIds) ? args.taskIds.join(', ') : ''})`,
+            grantReason,
+            sessionId: judgeSid,
+          })
+          if (judgeResult?.ok && judgeResult.decision === 'deny') {
+            return {
+              ok: false,
+              code: 'chain_grant_judge_denied',
+              error: `CHAIN_GRANT_JUDGE_DENIED: decision model rejected ChainGrant (${judgeResult.reason}).`,
+              decisionJudge: judgeResult,
+            }
+          }
+          if (!judgeResult?.ok || judgeResult.decision !== 'allow' || judgeResult.confidence !== 'high') {
+            return {
+              ok: false,
+              code: 'chain_grant_requires_action_card',
+              error: `CHAIN_GRANT_REQUIRES_ACTION_CARD: decision model could not confirm high-confidence explicit owner authorization (${judgeResult?.reason || 'low_confidence'}).`,
+              hint: 'Emit a start_chain Action Card for 1-click owner approval.',
+              decisionJudge: judgeResult,
+            }
+          }
+          try {
+            return await cosRt.startChainGrant({
+              desk: ownerDesk,
+              taskIds: args?.taskIds,
+              maxGrantTier,
+              workspaceStrategy: args?.workspaceStrategy ?? null,
+              ttlMinutes: args?.ttlMinutes ?? null,
+              stepOverrides: args?.stepOverrides ?? null,
+              grantReason: grantReason || judgeResult.reason || 'Owner approved chain in turn',
+              authorizedBy: 'owner_turn_judged',
+              allowTerminalPushOrRestart: args?.allowTerminalPushOrRestart === true,
+              callerSessionId: sid,
+            })
+          } catch (err) {
+            if (err instanceof CosHttpError) {
+              return { ok: false, code: err.code, error: err.message, ...(err.extra ?? {}) }
+            }
+            throw err
+          }
+        }
+        return { ok: false, code: 'invalid_action', error: `Unsupported cos_chain action "${action}"` }
+      },
+    }), 'chief-of-staff: cos_chain tool')
   })
 }

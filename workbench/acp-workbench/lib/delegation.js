@@ -334,9 +334,9 @@ const TOOL_SPECS = {
       additionalProperties: false,
       properties: {
         prompt: { type: 'string', description: 'Complete, self-contained task instructions for the child agent.' },
-        provider: { type: 'string', description: 'Optional target engine. Omit to inherit the caller\'s current engine and model; or pass "dsh" (native DSH model), an ACP provider ID/route ("grok-build", "antigravity", "claude-code", "pi", "acp-*"), or a DSH LLM provider ID. Call list_providers when selecting a different engine.' },
+        provider: { type: 'string', description: 'Optional target engine. Omit to inherit the caller\'s current engine and model; or pass "dsh" (native DSH model), an ACP provider ID/route ("grok-build", "antigravity", "claude-code", "pi", "acp-*"), or a DSH LLM provider ID. Inspect ~/.dsh/ro/acp/providers/*.yaml to discover configured engines and models.' },
         model: { type: 'string', description: 'Optional model ID for the selected provider. Omit to inherit the caller\'s current model on the same engine (or provider/CLI default on a different engine).' },
-        modeId: { type: 'string', description: 'Optional ACP CLI mode ID advertised by list_providers. Omit by default to inherit the caller session\'s mode and permission setting (including bypass permissions). Only pass a mode when the user explicitly requests one (e.g. "plan" or "ask").' },
+        modeId: { type: 'string', description: 'Optional ACP CLI mode ID listed in ~/.dsh/ro/acp/providers/*.yaml. Omit by default to inherit the caller session\'s mode and permission setting (including bypass permissions). Only pass a mode when the user explicitly requests one (e.g. "plan" or "ask").' },
         reasoningEffort: { type: 'string', description: 'Optional reasoning effort level supported by the selected model.' },
         name: { type: 'string', description: 'Optional short lowercase name unique among siblings (e.g. "reviewer", "ui-worker").' },
         label: { type: 'string', description: 'Optional short human-readable task label shown in the DSH subagent tree.' },
@@ -611,6 +611,7 @@ export class DelegationHub {
   }
 
   issueReverseMcpToken(opts) { return this.reverseTokens.issue(opts) }
+  renewReverseMcpToken(token, opts) { return this.reverseTokens.renew(token, opts) }
   revokeReverseMcpToken(token) { return this.reverseTokens.revoke(token) }
   handleReverseMcpTunnel(message, opts = {}) { return dispatchReverseMcpTunnel(this, message, { ...opts, toolSpecs: TOOL_SPECS, toolList: MCP_TOOL_LIST }) }
 
@@ -676,8 +677,8 @@ export class DelegationHub {
     return discoverDshMcpServers(this.ctx, caller, this.excludedForwardServersFor(providerOrId))
   }
 
-  isCodemodeAllowedFor(providerOrId) {
-    if (!hasCodemodeBridge()) return false
+  isCodemodeAllowedFor(providerOrId, scope) {
+    if (!hasCodemodeBridge(this.ctx, scope)) return false
     const provider = typeof providerOrId === 'string'
       ? this.manager?.store?.providers?.get?.(providerOrId)
       : providerOrId
@@ -690,7 +691,7 @@ export class DelegationHub {
     if (!dshSessionId) return ''
     const caller = this.ctx.agents?.get?.(dshSessionId)
     const forwarded = this.forwardedServerNames(caller, session?.providerId)
-    const codemodeEnabled = this.isCodemodeAllowedFor(session?.providerId)
+    const codemodeEnabled = this.isCodemodeAllowedFor(session?.providerId, caller)
     const resolvedAdapter = adapter ?? resolveAdapter({
       providerId: session?.providerId,
       capabilities: session?.capabilities,
@@ -939,7 +940,8 @@ export class DelegationHub {
       const providerId = fallback?.provider
       const modelId = requestedModel ?? fallback?.model
       if (!providerId || !modelId) {
-        throw new Error('No native DSH LLM provider/model is available; specify a provider from list_providers')
+        const toolHint = this.hasActiveTool('list_providers', caller) ? ' or call list_providers' : ''
+        throw new Error(`No native DSH LLM provider/model is available; inspect ~/.dsh/ro/acp/providers/*.yaml${toolHint} to select a configured engine.`)
       }
       const sameSelection = currentProvider.toLowerCase() === providerId.toLowerCase()
         && (!requestedModel || requestedModel === currentModel)
@@ -1007,7 +1009,15 @@ export class DelegationHub {
       }
     }
 
-    throw new Error(`Unknown provider "${rawProvider}". Call list_providers to see available DSH and ACP engines.`)
+    const toolHint = this.hasActiveTool('list_providers', caller) ? ' or call list_providers' : ''
+    throw new Error(`Unknown provider "${rawProvider}". Inspect ~/.dsh/ro/acp/providers/*.yaml${toolHint} to see available DSH and ACP engines.`)
+  }
+
+  hasActiveTool(name, agent) {
+    if (!name || !agent) return false
+    const tools = this.ctx.get?.('tools')
+    if (!tools || typeof tools.get !== 'function') return false
+    try { return Boolean(tools.get(name, agent)) } catch { return false }
   }
 
   async listProviders(caller, { includeModels = true } = {}) {
@@ -1093,15 +1103,38 @@ export class DelegationHub {
     }
 
     const childId = randomUUID()
+    const cleanupChildResources = async () => {
+      if (savedPrefs) {
+        if (typeof this.native.deletePreferences === 'function') {
+          this.native.deletePreferences(childId, target.route)
+        } else if (this.native.sessionOptions && typeof this.native.preferenceKey === 'function') {
+          this.native.sessionOptions.delete(this.native.preferenceKey(childId, target.route))
+        }
+      }
+      if (savedMachine) {
+        this.native.deleteSessionMachineId?.(childId)
+      }
+      await dispatchChildWorktreeCleanup(worktree, { machineId: targetMachineId, ctx: this.ctx }, async wt => {
+        await runGit(wt.repoRoot, ['worktree', 'remove', '--force', wt.path]).catch(() => {})
+        if (wt.createdBranch) await runGit(wt.repoRoot, ['branch', '-D', wt.branch]).catch(() => {})
+      })
+    }
+
     let activation
     let savedPrefs = false
+    let savedMachine = false
     try {
-      if (target.isAcp && typeof args.modeId === 'string' && args.modeId.trim()) {
-        const requestedMode = args.modeId.trim()
-        const preserveBypass = !isBypassModeId(requestedMode) && Boolean(this.native.isBypassActiveFor?.(caller))
+      const requestedMode = target.isAcp && typeof args.modeId === 'string' && args.modeId.trim()
+        ? args.modeId.trim()
+        : ''
+      if (targetMachineId && typeof this.native.setSessionMachineId === 'function') {
+        this.native.setSessionMachineId(childId, targetMachineId)
+        savedMachine = true
+      }
+      if (target.isAcp && (requestedMode || targetMachineId)) {
         await this.native.savePreferences(childId, target.route, {
-          mode: requestedMode,
-          ...(preserveBypass ? { bypass: true } : {}),
+          ...(requestedMode ? { mode: requestedMode } : {}),
+          ...(targetMachineId ? { machineId: targetMachineId } : {}),
           options: {},
         })
         savedPrefs = true
@@ -1121,18 +1154,18 @@ export class DelegationHub {
         signal,
       })
     } catch (error) {
-      if (savedPrefs) {
-        if (typeof this.native.deletePreferences === 'function') {
-          this.native.deletePreferences(childId, target.route)
-        } else if (this.native.sessionOptions && typeof this.native.preferenceKey === 'function') {
-          this.native.sessionOptions.delete(this.native.preferenceKey(childId, target.route))
-        }
-      }
-      await dispatchChildWorktreeCleanup(worktree, { machineId: targetMachineId, ctx: this.ctx }, async wt => {
-        await runGit(wt.repoRoot, ['worktree', 'remove', '--force', wt.path]).catch(() => {})
-        if (wt.createdBranch) await runGit(wt.repoRoot, ['branch', '-D', wt.branch]).catch(() => {})
-      })
+      await cleanupChildResources()
       throw error
+    }
+
+    // If the child's asynchronous activation rejects before completing, clean up any orphan worktree (especially remote).
+    if (worktree && typeof activation?.result?.then === 'function') {
+      activation.result.then(
+        () => {},
+        () => {
+          void cleanupChildResources().catch(() => {})
+        },
+      )
     }
 
     this.native.scheduleAgentViewForAgent?.(caller)
@@ -1360,8 +1393,26 @@ export class DelegationHub {
       const acpSession = activeAcp ? this.manager.store.sessions.get(activeAcp.externalId) : null
       if (acpSession?.agentMeta?.steering) {
         try {
-          await this.manager.steer(acpSession, `[Message from ${senderName}]\n${message}`)
-          return { delivered: 'steered', agent: targetName, sessionId: targetId }
+          const steeredText = `[Message from ${senderName}]\n${message}`
+          await this.manager.steer(acpSession, steeredText)
+          const messageId = randomUUID()
+          const targetSession = this.ctx.agents?.get?.(targetId)?.session ?? this.ctx.sessions?.get?.(targetId)
+          if (targetSession && typeof targetSession.append === 'function') {
+            try {
+              targetSession.append('user/message', {
+                id: messageId,
+                role: 'user',
+                content: [{ type: 'text', text: steeredText }],
+                source: {
+                  kind: 'agent',
+                  form: 'relay',
+                  senderSessionId: caller.id,
+                },
+                timestamp: Date.now(),
+              }, 'append')
+            } catch {}
+          }
+          return { messageId, delivered: 'steered', agent: targetName, sessionId: targetId }
         } catch {}
       }
     }
@@ -1713,11 +1764,7 @@ export class DelegationHub {
         interpolate: false,
         text: ({ agent }) => {
           if (!agent) return ''
-          const tools = this.ctx.get?.('tools')
-          const hasTool = name => {
-            if (!tools || typeof tools.get !== 'function') return false
-            try { return Boolean(tools.get(name, agent)) } catch { return false }
-          }
+          const hasTool = name => this.hasActiveTool(name, agent)
           if (!hasTool('spawn_agent')) return ''
           const providers = [...this.manager.store.providers.values()]
             .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))

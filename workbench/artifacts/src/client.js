@@ -16,10 +16,6 @@ window.__ModuleLoader__.load({
     const TAB = 'dsh-artifacts'
     const MAX_CHANNELS = 32
     const TURN_FOLD_LIMIT = 4
-    const DELIVERY_TOOLS = new Set([
-      'artifact_present', 'cos_artifact', 'dsh_propose', 'dsh_act',
-      'codemode', 'dsh_mcp', 'mcp__dsh_tools__artifact_present',
-    ])
     const valid = id => typeof id === 'string' && /^[\w-]{1,160}$/.test(id)
 
     const zh = {
@@ -179,50 +175,6 @@ window.__ModuleLoader__.load({
         width: size, height: size, viewBox: '0 0 20 20', fill: 'none',
         stroke: 'currentColor', strokeWidth: 1.25, strokeLinejoin: 'round', strokeLinecap: 'round', 'aria-hidden': true,
       }, h('path', { d: 'M2 6 10 2l8 4-8 4zM10 2l.6 4.5L18 6M2 10l8 4 8-4M2 14l8 4 8-4' }))
-    }
-
-    function getPanelNavBus() {
-      const root = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : null)
-      if (!root) return null
-      const key = Symbol.for('dsh-plugins.panel-nav.v1')
-      if (!root[key]) {
-        let seq = 0
-        const latest = new Map()
-        const listeners = new Map()
-        root[key] = {
-          version: 1,
-          navigate(panelId, target = null) {
-            if (typeof panelId !== 'string' || !panelId) return { seq: 0, handled: false }
-            seq += 1
-            const entry = { panelId, target: target && typeof target === 'object' ? { ...target } : null, seq, ts: Date.now() }
-            latest.set(panelId, entry)
-            let handled = false
-            const set = listeners.get(panelId)
-            if (set) {
-              for (const fn of Array.from(set)) {
-                try {
-                  if (fn(entry) === true) handled = true
-                } catch {}
-              }
-            }
-            return { seq, handled }
-          },
-          peek(panelId) {
-            return latest.get(panelId) ?? null
-          },
-          subscribe(panelId, fn) {
-            if (typeof panelId !== 'string' || !panelId || typeof fn !== 'function') return () => {}
-            let set = listeners.get(panelId)
-            if (!set) { set = new Set(); listeners.set(panelId, set) }
-            set.add(fn)
-            return () => {
-              set.delete(fn)
-              if (set.size === 0) listeners.delete(panelId)
-            }
-          },
-        }
-      }
-      return root[key]
     }
 
     function activeSession(ctx) {
@@ -532,23 +484,18 @@ window.__ModuleLoader__.load({
           ctx.get?.('uiWorkspace')?.openSession?.(sid)
           ctx.layout.selectPanel(null)
         }
-        const bus = getPanelNavBus()
-        const handlePanelNav = entry => {
-          if (!entry || entry.seq <= lastNavSeq) return false
-          const target = entry.target
-          if (target?.artifactId && !valid(target.artifactId)) return false
-          lastNavSeq = entry.seq
+        const handlePanelNav = navTarget => {
+          const target = navTarget?.params ?? null
+          if (target?.artifactId && !valid(target.artifactId)) return { handled: false }
           main({
             id: target?.artifactId,
             rev: Number.isSafeInteger(target?.rev) && target.rev > 0 ? target.rev : undefined,
             sessionId: target?.sessionId || activeSession(ctx),
           })
-          return true
+          return { handled: true }
         }
-        if (bus) {
-          ctx.effect(() => bus.subscribe(PANEL_ID, handlePanelNav))
-          const pendingNav = bus.peek(PANEL_ID)
-          if (pendingNav && Date.now() - pendingNav.ts < 5000) handlePanelNav(pendingNav)
+        if (typeof ctx.layout?.registerPanelNavigator === 'function') {
+          ctx.effect(() => ctx.layout.registerPanelNavigator(PANEL_ID, handlePanelNav), 'artifacts: panel navigator')
         }
 
         ctx.on('command/executed', (sessionId, name, result) => {
@@ -584,66 +531,106 @@ window.__ModuleLoader__.load({
         }
 
         ctx.effect(() => {
+          let opened = null
+          let closed = false
+          let es = null
+          let seenReady = false
+
+          const refreshChannelsFor = (targetSessionIds, presentedSessionId) => {
+            const ids = new Set((targetSessionIds || []).filter(Boolean))
+            if (presentedSessionId) ids.add(presentedSessionId)
+            const activeId = activeSession(ctx)
+            const handlePresented = item => {
+              if (!item || opened === item.updatedAt) return
+              opened = item.updatedAt
+              if (!closed && typeof document !== 'undefined' && !document.hidden && valid(item.id) && activeSession(ctx) === presentedSessionId) {
+                open({ ...deliveryTarget(item), sessionId: presentedSessionId })
+              }
+            }
+            if (ids.size === 0) {
+              for (const ch of channels.values()) {
+                if (!ch.idle()) ch.refresh()
+              }
+              return
+            }
+            const refreshed = new Set()
+            for (const sid of ids) {
+              const existing = channels.get(sid)
+              if (existing && !existing.idle()) {
+                refreshed.add(sid)
+                existing.refresh(sid === presentedSessionId ? handlePresented : undefined)
+              }
+            }
+            if (presentedSessionId && presentedSessionId === activeId && !refreshed.has(presentedSessionId)) {
+              getChannel(presentedSessionId).refresh(handlePresented)
+            }
+            const globalCh = channels.get('__global__')
+            if (globalCh && !globalCh.idle()) globalCh.refresh()
+          }
+
+          if (typeof EventSource === 'function') {
+            try {
+              es = new EventSource('artifacts/events')
+              es.addEventListener('ready', () => {
+                if (closed) return
+                if (seenReady) {
+                  for (const ch of channels.values()) {
+                    if (!ch.idle()) ch.refresh()
+                  }
+                }
+                seenReady = true
+              })
+              es.addEventListener('change', event => {
+                if (closed) return
+                let payload = null
+                try { payload = JSON.parse(event.data || '{}') } catch { return }
+                const targetIds = [
+                  ...(Array.isArray(payload?.sessionIds) ? payload.sessionIds : []),
+                  ...(typeof payload?.sessionId === 'string' && payload.sessionId ? [payload.sessionId] : []),
+                ]
+                const presentedSessionId = payload?.kind === 'presented' && typeof payload?.sessionId === 'string'
+                  ? payload.sessionId
+                  : ''
+                refreshChannelsFor(targetIds, presentedSessionId)
+              })
+            } catch {}
+          }
+
           const sessions = ctx.get?.('sessions')
-          if (!sessions?.binding) return
           let feed = null
           let off = null
-          function bind() {
-            const sessionId = activeSession(ctx)
-            const next = sessionId && sessions.binding(sessionId)?.eventSource
-            if (next === feed) return
-            off?.()
-            feed = next
-            if (!feed) return
-            let opened = null
-            let turnHadDeliveryTool = false
-            const calls = new Set()
-            off = feed.subscribe(() => {
-              const { change } = feed.getSnapshot()
-              if (change.kind === 'replace') {
-                turnHadDeliveryTool = false
-                calls.clear()
-                const existing = channels.get(sessionId)
-                if (existing && !existing.idle()) existing.refresh()
-                return
-              }
-              if (change.kind !== 'append') return
-              for (const { event } of change.entries) {
-                const { type, data } = event
-                if (type === 'tool/call') {
-                  if (DELIVERY_TOOLS.has(data.name)) {
-                    turnHadDeliveryTool = true
-                    calls.add(data.callId)
-                  }
-                  continue
+          let unsubList = null
+          let unsubActive = null
+          if (sessions?.binding) {
+            const bind = () => {
+              const sessionId = activeSession(ctx)
+              const next = sessionId && sessions.binding(sessionId)?.eventSource
+              if (next === feed) return
+              off?.()
+              feed = next
+              if (!feed) return
+              off = feed.subscribe(() => {
+                const { change } = feed.getSnapshot()
+                if (change.kind === 'replace') {
+                  const existing = channels.get(sessionId)
+                  if (existing && !existing.idle()) existing.refresh()
                 }
-                if (type === 'tool/ptc-dispatch' && DELIVERY_TOOLS.has(data.name)) {
-                  turnHadDeliveryTool = true
-                }
-                const delivery = type === 'tool/ptc-dispatch'
-                  ? DELIVERY_TOOLS.has(data.name) && !data.isError
-                  : type === 'tool/result' && calls.delete(data.message?.toolCallId) && !data.message?.isError
-                const isToolTurnEnd = type === 'turn/end' && turnHadDeliveryTool
-                if (type === 'turn/end') {
-                  turnHadDeliveryTool = false
-                  calls.clear()
-                }
-                if (!delivery && !isToolTurnEnd) continue
-                const ch = getChannel(sessionId)
-                ch.refresh(item => {
-                  if (!item || (!delivery && item.turn !== data.turn) || opened === item.updatedAt) return
-                  opened = item.updatedAt
-                  if (feed === next && !document.hidden && valid(item.id) && activeSession(ctx) === sessionId) {
-                    open({ ...deliveryTarget(item), sessionId })
-                  }
-                })
-              }
-            })
+              })
+            }
+            unsubList = sessions.list?.subscribe?.(bind)
+            unsubActive = sessions.activeSessionId?.subscribe?.(bind)
+            bind()
           }
-          const list = sessions.list.subscribe(bind)
-          const active = sessions.activeSessionId?.subscribe(bind)
-          bind()
-          return () => { list(); active?.(); off?.(); feed = null }
+
+          return () => {
+            closed = true
+            try { es?.close() } catch {}
+            es = null
+            unsubList?.()
+            unsubActive?.()
+            off?.()
+            feed = null
+          }
         })
 
         function Turn({ sessionId, turn }) {
@@ -656,8 +643,16 @@ window.__ModuleLoader__.load({
           const foldable = items.length > TURN_FOLD_LIMIT
           const visible = foldable && !expanded ? items.slice(0, TURN_FOLD_LIMIT) : items
           const openTask = (taskId, code) => {
-            const res = getPanelNavBus()?.navigate('task-board', { taskId })
-            if (!res?.handled) void writeClipboard?.(code || taskId)
+            const layout = ctx.get?.('layout') ?? ctx.layout
+            if (typeof layout?.navigatePanel !== 'function') {
+              void writeClipboard?.(code || taskId)
+              return
+            }
+            void Promise.resolve(layout.navigatePanel('task-board', { params: { taskId } })).then(res => {
+              if (!res?.handled) void writeClipboard?.(code || taskId)
+            }).catch(() => {
+              void writeClipboard?.(code || taskId)
+            })
           }
           return h('div', { className: 'sfa-turn-wrap' },
             h('div', { className: 'sfa-turn-grid', 'data-single': items.length === 1 ? 'true' : undefined },
@@ -836,11 +831,18 @@ window.__ModuleLoader__.load({
             void writeClipboard(text).then(ok => notify(ok ? okMsg : dict.copyFailed, ok ? 'success' : undefined))
           }
           const handleOpenTask = (taskId, code) => {
-            const res = getPanelNavBus()?.navigate('task-board', { taskId })
-            if (!res?.handled) {
+            const layout = ctx.get?.('layout') ?? ctx.layout
+            const fallback = () => {
               if (typeof writeClipboard === 'function') void writeClipboard(code || taskId)
               notify(dict.taskUnavailable)
             }
+            if (typeof layout?.navigatePanel !== 'function') {
+              fallback()
+              return
+            }
+            void Promise.resolve(layout.navigatePanel('task-board', { params: { taskId } })).then(res => {
+              if (!res?.handled) fallback()
+            }).catch(fallback)
           }
 
           const { id, rev, live } = selection

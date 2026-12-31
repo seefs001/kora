@@ -896,50 +896,6 @@ window.__ModuleLoader__.load({
 
     const markdownLabels = tr => ({ code: { copyLabel: tr('mdCp'), copiedLabel: tr('mdCpd') }, footnotes: tr('mdFn') })
 
-    function getPanelNavBus() {
-      const root = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : null)
-      if (!root) return null
-      const key = Symbol.for('dsh-plugins.panel-nav.v1')
-      if (!root[key]) {
-        let seq = 0
-        const latest = new Map()
-        const listeners = new Map()
-        root[key] = {
-          version: 1,
-          navigate(panelId, target = null) {
-            if (typeof panelId !== 'string' || !panelId) return { seq: 0, handled: false }
-            seq += 1
-            const entry = { panelId, target: target && typeof target === 'object' ? { ...target } : null, seq, ts: Date.now() }
-            latest.set(panelId, entry)
-            let handled = false
-            const set = listeners.get(panelId)
-            if (set) {
-              for (const fn of Array.from(set)) {
-                try {
-                  if (fn(entry) === true) handled = true
-                } catch {}
-              }
-            }
-            return { seq, handled }
-          },
-          peek(panelId) {
-            return latest.get(panelId) ?? null
-          },
-          subscribe(panelId, fn) {
-            if (typeof panelId !== 'string' || !panelId || typeof fn !== 'function') return () => {}
-            let set = listeners.get(panelId)
-            if (!set) { set = new Set(); listeners.set(panelId, set) }
-            set.add(fn)
-            return () => {
-              set.delete(fn)
-              if (set.size === 0) listeners.delete(panelId)
-            }
-          },
-        }
-      }
-      return root[key]
-    }
-
     function createDeskMainPage(api) {
       api.registerPageLocale(PAGE_NS, PAGE_COPY)
       const tPage = api.bindPageLocale(PAGE_NS)
@@ -952,7 +908,7 @@ window.__ModuleLoader__.load({
         IconCopyOutlineRegular, IconPauseOutlineRegular, IconPlayOutlineRegular, IconRightUpOutlineRegular,
         useLocaleRev, useSlice, useRowContextMenu, findViewById, deskBoardTarget,
         setSnap, refresh, fetchJson, loadModelCatalog, enterActivePanel, toastOk, toastErr,
-        openSession,
+        openSession, navigatePanel,
         openDeskChat, triggerShift, syncInbox, triggerRetro, togglePauseDesk,
       } = api
       const t = key => {
@@ -1148,7 +1104,7 @@ window.__ModuleLoader__.load({
       }
 
       const openEventRouter = () => {
-        getPanelNavBus()?.navigate?.('event-router', { tab: 'rules' })
+        navigatePanel?.('event-router', { tab: 'rules' })
       }
 
       const scheduleName = sc => {

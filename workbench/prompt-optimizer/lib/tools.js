@@ -66,11 +66,11 @@ export const OPTIMIZER_TOOL_SCHEMAS = Object.freeze([
   }),
   Object.freeze({
     name: 'read_file',
-    description: 'Read a text file from the current workspace, a loaded skill directory (such as references/prompting.md, references/recipes.md, docs/harness/dsh.md, sibling SKILL.md), or ~/.dsh/pstack-models.md.',
+    description: 'Read a text file from the current workspace or a loaded skill directory (such as references/prompting.md, references/recipes.md, docs/harness/dsh.md).',
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Absolute path, ~ path, or path relative to the workspace root.' },
+        path: { type: 'string', description: 'Absolute path or path relative to the workspace root.' },
         offset: { type: 'number', description: '1-based start line number (default 1).' },
         limit: { type: 'number', description: 'Maximum lines to read (default 140, max 250).' },
       },
@@ -136,12 +136,7 @@ function expandTilde(raw) {
   return s
 }
 
-function getDshHomeDir() {
-  const custom = typeof process.env.DSH_HOME === 'string' ? process.env.DSH_HOME.trim() : ''
-  return custom ? resolve(custom) : join(homedir(), '.dsh')
-}
-
-function isSensitivePath(absPath) {
+export function isSensitivePath(absPath) {
   return SENSITIVE_NAME_RE.test(absPath) || SENSITIVE_DIR_RE.test(absPath)
 }
 
@@ -386,16 +381,111 @@ async function fallbackSearch(rootDir, pattern, glob, signal) {
   return hits
 }
 
-export function createOptimizerToolbox({ cwd, sessionId, withSkillScope, initialSkillDirs = [] }) {
+async function fallbackSearchHostFs(hostFs, rootTarget, rootDisplayPath, pattern, glob, signal) {
+  const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const re = new RegExp(escaped, 'i')
+  const globMatch = compileSimpleGlob(glob)
+  const hits = []
+  const queue = [{ target: rootTarget, relPrefix: '' }]
+  let scannedFiles = 0
+
+  while (queue.length > 0 && hits.length < MAX_SEARCH_MATCHES && scannedFiles < 300) {
+    signal?.throwIfAborted()
+    const current = queue.shift()
+    let entries = []
+    try {
+      entries = await hostFs.listDir(current.target, signal)
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (hits.length >= MAX_SEARCH_MATCHES) break
+      if (!entry || typeof entry.name !== 'string') continue
+      if (entry.name.startsWith('.') && entry.name !== '.agents') continue
+      const rel = current.relPrefix ? `${current.relPrefix}/${entry.name}` : entry.name
+      const entryProc = typeof hostFs.processPath === 'function' ? hostFs.processPath(entry.target) : entry.target?.displayPath ?? rel
+      if (isSensitivePath(rel) || isSensitivePath(entryProc)) continue
+      if (entry.type === 'directory') {
+        if (!SKIP_DIRS.has(entry.name) && hostFs.contains(rootTarget, entry.target)) {
+          queue.push({ target: entry.target, relPrefix: rel })
+        }
+      } else if (entry.type === 'file') {
+        if (globMatch && !globMatch(rel)) continue
+        if (!hostFs.contains(rootTarget, entry.target)) continue
+        if (typeof entry.size === 'number' && entry.size > 256 * 1024) continue
+        scannedFiles += 1
+        try {
+          const rawBytes = await hostFs.readBytes(entry.target, signal, 256 * 1024)
+          const buf = Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+          if (buf.includes(0)) continue
+          const lines = buf.toString('utf8').split('\n')
+          for (let i = 0; i < lines.length && hits.length < MAX_SEARCH_MATCHES; i += 1) {
+            if (re.test(lines[i])) {
+              hits.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 220)}`)
+            }
+          }
+        } catch {}
+      }
+    }
+  }
+  void rootDisplayPath
+  return hits
+}
+
+function getHostFs(ctx) {
+  const fs = typeof ctx?.get === 'function' ? ctx.get('fs') : null
+  if (
+    fs
+    && typeof fs.resolve === 'function'
+    && typeof fs.contains === 'function'
+    && typeof fs.stat === 'function'
+    && typeof fs.listDir === 'function'
+    && typeof fs.readBytes === 'function'
+  ) {
+    return fs
+  }
+  return null
+}
+
+function resolvePolicyBoundary(ctx, session, rawCwd) {
+  const policySvc = typeof ctx?.get === 'function' ? ctx.get('sandboxPolicy') : null
+  let policy = null
+  if (typeof policySvc?.resolve === 'function') {
+    try {
+      policy = policySvc.resolve(session ? { session } : {})
+    } catch {
+      policy = null
+    }
+  }
+  const cleanCwd = typeof rawCwd === 'string' ? rawCwd.trim() : ''
+  const policyRoot = typeof policy?.workspaceRoot === 'string' ? policy.workspaceRoot.trim() : ''
+  // For a live session, sandboxPolicy.workspaceRoot is host-authoritative;
+  // for a cold session without live session object, prefer persisted session cwd, else policyRoot.
+  const workspaceRoot = session
+    ? (policyRoot || cleanCwd)
+    : (cleanCwd || policyRoot)
+  const extraRoots = []
+  if (Array.isArray(policy?.additionalWritableRoots)) {
+    for (const dir of policy.additionalWritableRoots) {
+      if (typeof dir === 'string' && dir.trim()) extraRoots.push(dir.trim())
+    }
+  }
+  return {
+    policy,
+    workspaceRoot,
+    extraRoots,
+  }
+}
+
+export function createOptimizerToolbox({ ctx = null, session = null, cwd, sessionId, withSkillScope, initialSkillDirs = [] }) {
+  const hostFs = getHostFs(ctx)
+  const { workspaceRoot: effectiveCwd, extraRoots } = resolvePolicyBoundary(ctx, session, cwd)
   const pendingRoots = new Set()
-  const pendingFiles = new Set()
   const realAllowedRoots = new Set()
-  const realAllowedFiles = new Set()
+  const allowedRootTargets = new Map()
   let rootsInitPromise = null
   let realCwdCache = null
-  const dshHome = getDshHomeDir()
-  pendingFiles.add(resolve(dshHome, 'pstack-models.md'))
-  pendingFiles.add(resolve(dshHome, 'AGENTS.md'))
+  let workspaceRootTarget = null
 
   const addRoot = dir => {
     if (typeof dir !== 'string' || !dir.trim()) return
@@ -403,35 +493,54 @@ export function createOptimizerToolbox({ cwd, sessionId, withSkillScope, initial
     if (!isSensitivePath(abs)) pendingRoots.add(abs)
   }
 
-  const resolveAndCacheRoot = async dir => {
+  const resolveAndCacheRoot = async (dir, signal) => {
     const abs = resolve(expandTilde(dir))
-    if (isSensitivePath(abs)) return
+    if (isSensitivePath(abs)) return null
+    if (hostFs) {
+      try {
+        const target = await hostFs.resolve(abs, { signal })
+        const procPath = typeof hostFs.processPath === 'function' ? hostFs.processPath(target) : abs
+        if (procPath && !isSensitivePath(procPath)) {
+          allowedRootTargets.set(String(target.targetKey ?? procPath), target)
+          realAllowedRoots.add(procPath)
+          return target
+        }
+      } catch {}
+      return null
+    }
     try {
       const real = await realpath(abs)
       if (real && !isSensitivePath(real)) realAllowedRoots.add(real)
     } catch {}
+    return null
   }
 
-  const resolveAndCacheFile = async filePath => {
-    const abs = resolve(expandTilde(filePath))
-    if (isSensitivePath(abs)) return
-    try {
-      const real = await realpath(abs)
-      if (real && !isSensitivePath(real)) realAllowedFiles.add(real)
-    } catch {}
-  }
-
-  const ensureAllowedResolved = async () => {
+  const ensureAllowedResolved = async signal => {
     if (!rootsInitPromise) {
       rootsInitPromise = (async () => {
-        const rootTasks = [...pendingRoots].map(dir => resolveAndCacheRoot(dir))
-        const fileTasks = [...pendingFiles].map(file => resolveAndCacheFile(file))
-        await Promise.all([...rootTasks, ...fileTasks])
-        if (cwd) {
-          try {
-            realCwdCache = await realpath(resolve(expandTilde(cwd)))
-          } catch {
-            realCwdCache = resolve(expandTilde(cwd))
+        const rootTasks = [...pendingRoots].map(dir => resolveAndCacheRoot(dir, signal))
+        await Promise.all(rootTasks)
+        if (effectiveCwd) {
+          const absCwd = resolve(expandTilde(effectiveCwd))
+          if (hostFs) {
+            try {
+              workspaceRootTarget = await hostFs.resolve(absCwd, { signal })
+              const procPath = typeof hostFs.processPath === 'function' ? hostFs.processPath(workspaceRootTarget) : absCwd
+              if (procPath && !isSensitivePath(procPath)) {
+                realCwdCache = procPath
+                allowedRootTargets.set(String(workspaceRootTarget.targetKey ?? procPath), workspaceRootTarget)
+                realAllowedRoots.add(procPath)
+              }
+            } catch {
+              workspaceRootTarget = null
+              realCwdCache = absCwd
+            }
+          } else {
+            try {
+              realCwdCache = await realpath(absCwd)
+            } catch {
+              realCwdCache = absCwd
+            }
           }
         }
       })()
@@ -439,53 +548,58 @@ export function createOptimizerToolbox({ cwd, sessionId, withSkillScope, initial
     await rootsInitPromise
   }
 
-  const addSkillTree = async dir => {
-    addRoot(dir)
-    await resolveAndCacheRoot(dir)
-    const parent = dirname(dir)
-    if (basename(parent) === 'skills') {
-      addRoot(parent)
-      await resolveAndCacheRoot(parent)
-      const grand = dirname(parent)
-      if (grand && grand !== homedir() && grand !== sep) {
-        addRoot(grand)
-        await resolveAndCacheRoot(grand)
-      }
-    }
-  }
-
-  const registerSkillBase = async skill => {
+  // Only grant the exact loaded skill resource directory — never walk up to parent/grandparent dirs.
+  const registerSkillBase = async (skill, signal) => {
     const baseDir = skill?.resourceBase?.kind === 'directory' && typeof skill.resourceBase.path === 'string'
       ? skill.resourceBase.path
       : (typeof skill?.path === 'string' && skill.path ? dirname(skill.path) : '')
     if (!baseDir) return ''
     const absBase = resolve(baseDir)
-    await addSkillTree(absBase)
-    try {
-      const realBase = await realpath(absBase)
-      if (realBase && realBase !== absBase) await addSkillTree(realBase)
-    } catch {}
+    if (isSensitivePath(absBase)) return ''
+    addRoot(absBase)
+    await resolveAndCacheRoot(absBase, signal)
     return absBase
   }
 
-  if (cwd) addRoot(cwd)
-  addRoot(join(homedir(), '.agents', 'skills'))
-  addRoot(join(homedir(), '.agents', 'docs'))
+  if (effectiveCwd) addRoot(effectiveCwd)
+  for (const dir of extraRoots) addRoot(dir)
   for (const dir of initialSkillDirs) addRoot(dir)
 
-  const checkReadable = async rawPath => {
-    await ensureAllowedResolved()
+  const checkReadable = async (rawPath, signal) => {
+    await ensureAllowedResolved(signal)
     const expanded = expandTilde(rawPath)
-    if (!expanded) throw new Error('Path is required.')
-    if (!isAbsolute(expanded) && !cwd) {
+    if (!expanded || expanded.includes('\0')) throw new Error('Path is required.')
+    if (!isAbsolute(expanded) && !effectiveCwd) {
       throw new Error('No workspace directory is attached to this session.')
     }
     const candidate = isAbsolute(expanded)
       ? resolve(expanded)
-      : resolve(cwd, expanded)
+      : resolve(effectiveCwd, expanded)
     if (isSensitivePath(candidate)) {
       throw new Error('Access denied for sensitive path.')
     }
+
+    if (hostFs) {
+      let target
+      try {
+        target = await hostFs.resolve(expanded, { ...(effectiveCwd ? { cwd: effectiveCwd } : {}), signal })
+      } catch (error) {
+        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR' || error?.code === 'FS_NOT_FOUND') {
+          throw new Error(`Path not found: ${rawPath}`, { cause: error })
+        }
+        throw error
+      }
+      const procPath = typeof hostFs.processPath === 'function' ? hostFs.processPath(target) : candidate
+      if (isSensitivePath(procPath) || isSensitivePath(target.displayPath ?? '')) {
+        throw new Error('Access denied for sensitive path.')
+      }
+      const allowed = [...allowedRootTargets.values()].some(root => hostFs.contains(root, target))
+      if (!allowed) {
+        throw new Error(`Path is outside allowed workspace and skill directories: ${rawPath}`)
+      }
+      return { hostFs, target, resolvedPath: procPath }
+    }
+
     let resolvedReal
     try {
       resolvedReal = await realpath(candidate)
@@ -498,19 +612,18 @@ export function createOptimizerToolbox({ cwd, sessionId, withSkillScope, initial
     if (isSensitivePath(resolvedReal)) {
       throw new Error('Access denied for sensitive path.')
     }
-    const allowed = realAllowedFiles.has(resolvedReal)
-      || [...realAllowedRoots].some(root => isWithinDir(root, resolvedReal))
+    const allowed = [...realAllowedRoots].some(root => isWithinDir(root, resolvedReal))
     if (!allowed) {
       throw new Error(`Path is outside allowed workspace and skill directories: ${rawPath}`)
     }
-    return resolvedReal
+    return { hostFs: null, target: null, resolvedPath: resolvedReal }
   }
 
   const describeCall = (name, args) => {
     if (name === 'skill') return `/${String(args.name ?? '').replace(/^\/+/, '')}`
     if (name === 'list_skills') return args.query ? String(args.query).trim().slice(0, 40) : ''
-    if (name === 'read_file') return shortPathLabel(expandTilde(args.path ?? ''), cwd) || String(args.path ?? '')
-    if (name === 'list_dir') return args.path ? shortPathLabel(expandTilde(args.path), cwd) : (cwd ? basename(cwd) : '.')
+    if (name === 'read_file') return shortPathLabel(expandTilde(args.path ?? ''), effectiveCwd) || String(args.path ?? '')
+    if (name === 'list_dir') return args.path ? shortPathLabel(expandTilde(args.path), effectiveCwd) : (effectiveCwd ? basename(effectiveCwd) : '.')
     if (name === 'search_files') return String(args.pattern ?? '').slice(0, 48)
     return name
   }
@@ -536,7 +649,7 @@ export function createOptimizerToolbox({ cwd, sessionId, withSkillScope, initial
       if (!skill) {
         return { isError: true, text: `Skill not found: ${skillName}`, summary: `not found: /${skillName}` }
       }
-      await registerSkillBase(skill)
+      await registerSkillBase(skill, signal)
       const formatted = formatSkillBlock(skill)
       return {
         isError: false,
@@ -566,7 +679,7 @@ export function createOptimizerToolbox({ cwd, sessionId, withSkillScope, initial
       const isProj = item =>
         item.source === 'project-dsh'
         || item.source === 'project-agents'
-        || Boolean(cwd && typeof item.path === 'string' && item.path && isWithinDir(cwd, item.path))
+        || Boolean(effectiveCwd && typeof item.path === 'string' && item.path && isWithinDir(effectiveCwd, item.path))
       let omittedPrinciples = 0
       const filtered = userInvocable
         .filter(item => {
@@ -599,35 +712,86 @@ export function createOptimizerToolbox({ cwd, sessionId, withSkillScope, initial
     }
 
     if (name === 'read_file') {
-      const target = await checkReadable(args.path)
-      const st = await lstat(target)
-      if (st.isDirectory()) {
-        const entries = await readdir(target, { withFileTypes: true })
-        const list = entries
-          .map(e => (e.isDirectory() ? `${e.name}/` : e.name))
-          .toSorted((a, b) => a.localeCompare(b))
-          .slice(0, MAX_DIR_ENTRIES)
-        return {
-          isError: false,
-          text: `Directory ${shortPathLabel(target, cwd)} (${list.length} entries):\n${list.join('\n')}`,
-          summary: `${list.length} entries`,
-          meta: { kind: 'entries', count: list.length },
+      const checked = await checkReadable(args.path, signal)
+      let buf
+      if (checked.hostFs && checked.target) {
+        const info = await checked.hostFs.stat(checked.target, signal)
+        if (!info) {
+          throw new Error(`Path not found: ${args.path}`)
         }
+        if (info.type === 'directory') {
+          const entries = await checked.hostFs.listDir(checked.target, signal)
+          const list = entries
+            .filter(e => !isSensitivePath(e.name))
+            .map(e => (e.type === 'directory' ? `${e.name}/` : e.name))
+            .toSorted((a, b) => a.localeCompare(b))
+            .slice(0, MAX_DIR_ENTRIES)
+          return {
+            isError: false,
+            text: `Directory ${shortPathLabel(checked.resolvedPath, effectiveCwd)} (${list.length} entries):\n${list.join('\n')}`,
+            summary: `${list.length} entries`,
+            meta: { kind: 'entries', count: list.length },
+          }
+        }
+        if (typeof info.size === 'number' && info.size > MAX_FILE_READ_BYTES) {
+          if (typeof checked.hostFs.readByteRange === 'function') {
+            const headBytes = await checked.hostFs.readByteRange(checked.target, { offset: 0, length: Math.min(info.size, BINARY_SNIFF_BYTES) }, signal)
+            const head = Buffer.from(headBytes.buffer, headBytes.byteOffset, headBytes.byteLength)
+            if (head.includes(0)) {
+              return { isError: true, text: `Cannot read binary file: ${shortPathLabel(checked.resolvedPath, effectiveCwd)}`, summary: 'binary file' }
+            }
+          }
+          return {
+            isError: true,
+            text: `File is too large to read (${info.size} bytes exceeds ${MAX_FILE_READ_BYTES} bytes limit). Use search_files to inspect specific matches.`,
+            summary: 'file too large',
+          }
+        }
+        try {
+          const rawBytes = await checked.hostFs.readBytes(checked.target, signal, MAX_FILE_READ_BYTES)
+          buf = Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+        } catch (error) {
+          if (error?.code === 'FS_TOO_LARGE') {
+            return {
+              isError: true,
+              text: `File is too large to read (exceeds ${MAX_FILE_READ_BYTES} bytes limit). Use search_files to inspect specific matches.`,
+              summary: 'file too large',
+            }
+          }
+          throw error
+        }
+      } else {
+        const target = checked.resolvedPath
+        const st = await lstat(target)
+        if (st.isDirectory()) {
+          const entries = await readdir(target, { withFileTypes: true })
+          const list = entries
+            .filter(e => !isSensitivePath(e.name))
+            .map(e => (e.isDirectory() ? `${e.name}/` : e.name))
+            .toSorted((a, b) => a.localeCompare(b))
+            .slice(0, MAX_DIR_ENTRIES)
+          return {
+            isError: false,
+            text: `Directory ${shortPathLabel(target, effectiveCwd)} (${list.length} entries):\n${list.join('\n')}`,
+            summary: `${list.length} entries`,
+            meta: { kind: 'entries', count: list.length },
+          }
+        }
+        if (st.size > MAX_FILE_READ_BYTES) {
+          const head = await readHeadBuffer(target, Math.min(st.size, BINARY_SNIFF_BYTES))
+          if (head.includes(0)) {
+            return { isError: true, text: `Cannot read binary file: ${shortPathLabel(target, effectiveCwd)}`, summary: 'binary file' }
+          }
+          return {
+            isError: true,
+            text: `File is too large to read (${st.size} bytes exceeds ${MAX_FILE_READ_BYTES} bytes limit). Use search_files to inspect specific matches.`,
+            summary: 'file too large',
+          }
+        }
+        buf = await readFile(target)
       }
-      if (st.size > MAX_FILE_READ_BYTES) {
-        const head = await readHeadBuffer(target, Math.min(st.size, BINARY_SNIFF_BYTES))
-        if (head.includes(0)) {
-          return { isError: true, text: `Cannot read binary file: ${shortPathLabel(target, cwd)}`, summary: 'binary file' }
-        }
-        return {
-          isError: true,
-          text: `File is too large to read (${st.size} bytes exceeds ${MAX_FILE_READ_BYTES} bytes limit). Use search_files to inspect specific matches.`,
-          summary: 'file too large',
-        }
-      }
-      const buf = await readFile(target)
       if (buf.includes(0)) {
-        return { isError: true, text: `Cannot read binary file: ${shortPathLabel(target, cwd)}`, summary: 'binary file' }
+        return { isError: true, text: `Cannot read binary file: ${shortPathLabel(checked.resolvedPath, effectiveCwd)}`, summary: 'binary file' }
       }
       const raw = buf.toString('utf8')
       const allLines = raw.split('\n')
@@ -653,15 +817,25 @@ export function createOptimizerToolbox({ cwd, sessionId, withSkillScope, initial
     }
 
     if (name === 'list_dir') {
-      const rawDir = typeof args.path === 'string' && args.path.trim() ? args.path : cwd
+      const rawDir = typeof args.path === 'string' && args.path.trim() ? args.path : effectiveCwd
       if (!rawDir) return { isError: true, text: 'No workspace directory is attached to this session.', summary: 'no workspace' }
-      const target = await checkReadable(rawDir)
-      const entries = await readdir(target, { withFileTypes: true })
-      const names = entries
-        .filter(e => !SKIP_DIRS.has(e.name))
-        .map(e => (e.isDirectory() ? `${e.name}/` : e.name))
-        .toSorted((a, b) => a.localeCompare(b))
-        .slice(0, MAX_DIR_ENTRIES)
+      const checked = await checkReadable(rawDir, signal)
+      let names
+      if (checked.hostFs && checked.target) {
+        const entries = await checked.hostFs.listDir(checked.target, signal)
+        names = entries
+          .filter(e => !SKIP_DIRS.has(e.name) && !isSensitivePath(e.name))
+          .map(e => (e.type === 'directory' ? `${e.name}/` : e.name))
+          .toSorted((a, b) => a.localeCompare(b))
+          .slice(0, MAX_DIR_ENTRIES)
+      } else {
+        const entries = await readdir(checked.resolvedPath, { withFileTypes: true })
+        names = entries
+          .filter(e => !SKIP_DIRS.has(e.name) && !isSensitivePath(e.name))
+          .map(e => (e.isDirectory() ? `${e.name}/` : e.name))
+          .toSorted((a, b) => a.localeCompare(b))
+          .slice(0, MAX_DIR_ENTRIES)
+      }
       return {
         isError: false,
         text: names.length > 0 ? names.join('\n') : '(empty directory)',
@@ -673,13 +847,19 @@ export function createOptimizerToolbox({ cwd, sessionId, withSkillScope, initial
     if (name === 'search_files') {
       const pattern = String(args.pattern ?? '').trim()
       if (!pattern) return { isError: true, text: 'Missing required parameter: pattern', summary: 'missing pattern' }
-      if (!cwd) return { isError: true, text: 'No workspace directory is attached to this session.', summary: 'no workspace' }
-      await ensureAllowedResolved()
-      const realCwd = realCwdCache ?? resolve(expandTilde(cwd))
-      const searchRoot = args.path ? await checkReadable(args.path) : realCwd
-      if (!isWithinDir(realCwd, searchRoot)) {
+      if (!effectiveCwd) return { isError: true, text: 'No workspace directory is attached to this session.', summary: 'no workspace' }
+      await ensureAllowedResolved(signal)
+      const realCwd = realCwdCache ?? resolve(expandTilde(effectiveCwd))
+      const checkedSearch = args.path
+        ? await checkReadable(args.path, signal)
+        : { hostFs, target: workspaceRootTarget, resolvedPath: realCwd }
+      const inWorkspace = hostFs && workspaceRootTarget && checkedSearch.target
+        ? hostFs.contains(workspaceRootTarget, checkedSearch.target)
+        : isWithinDir(realCwd, checkedSearch.resolvedPath)
+      if (!inWorkspace) {
         return { isError: true, text: 'search_files is limited to the current workspace directory.', summary: 'outside workspace' }
       }
+      const searchRoot = checkedSearch.resolvedPath
       const globFilter = typeof args.glob === 'string' && args.glob.trim() ? args.glob.trim() : ''
       const rgArgs = ['--no-heading', '--line-number', '--max-count', '8', '--max-columns', '220', '--color', 'never']
       for (const exclude of RG_SENSITIVE_EXCLUDES) {
@@ -690,45 +870,58 @@ export function createOptimizerToolbox({ cwd, sessionId, withSkillScope, initial
       }
       rgArgs.push('--', pattern, searchRoot)
       let lines = []
-      try {
-        const outcome = await spawnRgSearch(rgArgs, searchRoot, signal)
-        if (outcome.kind === 'timeout') {
-          if (outcome.hits.length > 0) {
-            lines = outcome.hits
+      const canUseLocalRg = isAbsolute(searchRoot) && isWithinDir(realCwd, searchRoot)
+      if (!canUseLocalRg && hostFs && checkedSearch.target) {
+        lines = await fallbackSearchHostFs(hostFs, checkedSearch.target, searchRoot, pattern, globFilter, signal)
+      } else {
+        try {
+          const outcome = await spawnRgSearch(rgArgs, searchRoot, signal)
+          if (outcome.kind === 'timeout') {
+            if (outcome.hits.length > 0) {
+              lines = outcome.hits
+            } else {
+              return {
+                isError: true,
+                text: 'Search timed out; narrow the path or glob pattern.',
+                summary: 'timed out',
+              }
+            }
+          } else if (outcome.kind === 'error') {
+            return {
+              isError: true,
+              text: outcome.stderr || `Search failed with exit code ${outcome.code}.`,
+              summary: 'search error',
+            }
           } else {
+            lines = outcome.hits
+          }
+        } catch (err) {
+          if (err?.code === 'ENOENT') {
+            lines = hostFs && checkedSearch.target
+              ? await fallbackSearchHostFs(hostFs, checkedSearch.target, searchRoot, pattern, globFilter, signal)
+              : await fallbackSearch(searchRoot, pattern, globFilter, signal)
+          } else if (err?.name === 'AbortError') {
+            if (signal?.aborted) throw err
             return {
               isError: true,
               text: 'Search timed out; narrow the path or glob pattern.',
               summary: 'timed out',
             }
-          }
-        } else if (outcome.kind === 'error') {
-          return {
-            isError: true,
-            text: outcome.stderr || `Search failed with exit code ${outcome.code}.`,
-            summary: 'search error',
-          }
-        } else {
-          lines = outcome.hits
-        }
-      } catch (err) {
-        if (err?.code === 'ENOENT') {
-          lines = await fallbackSearch(searchRoot, pattern, globFilter, signal)
-        } else if (err?.name === 'AbortError') {
-          if (signal?.aborted) throw err
-          return {
-            isError: true,
-            text: 'Search timed out; narrow the path or glob pattern.',
-            summary: 'timed out',
-          }
-        } else {
-          return {
-            isError: true,
-            text: err instanceof Error ? err.message : String(err),
-            summary: 'search error',
+          } else {
+            return {
+              isError: true,
+              text: err instanceof Error ? err.message : String(err),
+              summary: 'search error',
+            }
           }
         }
       }
+      lines = lines.filter(line => {
+        const colonIdx = line.indexOf(':')
+        const filePart = colonIdx > 0 ? line.slice(0, colonIdx) : line
+        const absFile = resolve(searchRoot, filePart)
+        return isWithinDir(realCwd, absFile) && !isSensitivePath(absFile)
+      })
       const text = lines.length > 0
         ? lines.join('\n').slice(0, MAX_SEARCH_CHARS)
         : 'No matches found.'

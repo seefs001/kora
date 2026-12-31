@@ -725,7 +725,59 @@ export class HubBridge {
     }
   }
 
-  async ensureSessionReady(sessionId, run) {
+  async refreshAndValidateRunCredentials(sessionId, run, message = null) {
+    if (!this.secrets) return { ok: true, refreshedHeaders: false }
+    const incomingHeaders = sanitizeHeaders(
+      message?.hubHeaders
+        ?? message?.hub?.headers
+        ?? message?.config?.mcpServers?.[HUB_SERVER]?.headers
+        ?? message?.credentials?.hubHeaders,
+    )
+    const incomingEnv = sanitizeEnv(message?.env ?? message?.credentials?.env)
+    const hasIncomingHeaders = Object.keys(incomingHeaders).length > 0
+    const hasIncomingEnv = Object.keys(incomingEnv).length > 0
+
+    let storedHeaders = await this.secrets.getHubHeaders(sessionId)
+    let storedEnv = await this.secrets.getEnv(sessionId)
+
+    if (hasIncomingHeaders || hasIncomingEnv) {
+      storedHeaders = { ...storedHeaders, ...incomingHeaders }
+      storedEnv = { ...storedEnv, ...incomingEnv }
+      await this.secrets.set(sessionId, { hubHeaders: storedHeaders, env: storedEnv })
+      if (hasIncomingEnv) {
+        const nextEnvKeys = [...new Set([
+          ...(Array.isArray(run.envKeys) ? run.envKeys : []),
+          ...Object.keys(storedEnv),
+        ])]
+        await this.updateRun(sessionId, () => ({ envKeys: nextEnvKeys }))
+      }
+    }
+
+    const requiresHubAuth = run.hub != null
+    const requiredEnvKeys = Array.isArray(run.envKeys)
+      ? run.envKeys.filter(key => typeof key === 'string' && key.length > 0)
+      : []
+    const missingHubHeaders = requiresHubAuth && Object.keys(storedHeaders).length === 0
+    const missingEnvKeys = requiredEnvKeys.filter(key => !Object.hasOwn(storedEnv, key))
+
+    if (missingHubHeaders || missingEnvKeys.length > 0) {
+      const reasons = []
+      if (missingHubHeaders) reasons.push('Hub MCP authorization headers are missing')
+      if (missingEnvKeys.length > 0) reasons.push(`run environment credentials are missing (${missingEnvKeys.join(', ')})`)
+      return {
+        ok: false,
+        refreshedHeaders: hasIncomingHeaders,
+        reason: `Cannot restore or resume Hub run ${sessionId}: ${reasons.join('; ')}. Supply refreshed short-lived credentials or start a new run.`,
+      }
+    }
+    return { ok: true, refreshedHeaders: hasIncomingHeaders }
+  }
+
+  async ensureSessionReady(sessionId, run, message = null) {
+    const creds = await this.refreshAndValidateRunCredentials(sessionId, run, message)
+    if (!creds.ok) {
+      throw new RpcError(creds.reason, 'missing_run_credentials')
+    }
     let restored = false
     const archivedInRegistry = this.ctx.workspaceRegistry?.archivedSessionIds?.includes(sessionId) === true
     if (archivedInRegistry) {
@@ -745,7 +797,15 @@ export class HubBridge {
     }
     const latestRun = this.store.bySession(sessionId) ?? run
     if (latestRun.hub != null && this.ensureHubMcp) {
-      await this.ensureHubMcp(sessionId, this.ctx.agents.get(sessionId))
+      const mounted = await this.ensureHubMcp(sessionId, this.ctx.agents.get(sessionId), {
+        forceRemount: creds.refreshedHeaders,
+      })
+      if (mounted === false) {
+        throw new RpcError(
+          `Cannot resume Hub run ${sessionId}: authenticated Hub MCP tools failed to mount. Supply refreshed short-lived credentials and retry.`,
+          'hub_mcp_unavailable',
+        )
+      }
     }
     if (restored) {
       this.journal.add({ kind: 'run.restored', message: 'Hub woke the run for an incoming message', sessionId })
@@ -779,7 +839,7 @@ export class HubBridge {
   }
 
   async deliverMessage(message, run, mode, messageId) {
-    const restored = await this.ensureSessionReady(message.agentId, run)
+    const restored = await this.ensureSessionReady(message.agentId, run, message)
     const liveAgent = this.ctx.agents.get(message.agentId)
     const running = liveAgent?.status === 'running'
     const active = running || hasPendingInbox(liveAgent) || hasActiveSubagents(this.ctx, liveAgent)
@@ -872,7 +932,8 @@ export class HubBridge {
       await this.ctx.workspaceController.archiveSession({ sessionId, stopActivity: true })
     }
     await this.updateRun(sessionId, () => ({ archivedAt: new Date().toISOString() }))
-    await this.secrets?.delete(sessionId).catch(() => {})
+    // Keep RunSecretStore intact across reversible archive/restore; secrets are only
+    // destroyed on irreversible forget or failed creation rollback.
     this.onSessionArchived?.(sessionId)
     this.journal.add({ kind: 'run.archived', message: 'Hub archived the run', sessionId })
     this.onFacetsChange?.()
@@ -883,10 +944,22 @@ export class HubBridge {
   inspectRecovery(message) {
     const sessionId = message.workspaceId
     const archived = this.ctx.workspaceRegistry?.archivedSessionIds?.includes(sessionId) === true
-    const known = this.store.bySession(sessionId) !== undefined
-    const state = !known
-      ? { kind: 'unavailable', reason: 'workspace_not_found' }
-      : archived ? { kind: 'recoverable' } : { kind: 'unavailable', reason: 'workspace_not_archived' }
+    const run = this.store.bySession(sessionId)
+    const known = run !== undefined
+    let state
+    if (!known) {
+      state = { kind: 'unavailable', reason: 'workspace_not_found' }
+    } else if (!archived) {
+      state = { kind: 'unavailable', reason: 'workspace_not_archived' }
+    } else {
+      const cached = this.secrets?.getSync?.(sessionId)
+      const missingHub = Boolean(this.secrets) && run.hub != null && Object.keys(cached?.hubHeaders ?? {}).length === 0
+      const requiredEnv = Array.isArray(run.envKeys) ? run.envKeys.filter(Boolean) : []
+      const missingEnv = Boolean(this.secrets) && requiredEnv.some(key => !Object.hasOwn(cached?.env ?? {}, key))
+      state = (missingHub || missingEnv)
+        ? { kind: 'recoverable', requiresCredentialRefresh: true }
+        : { kind: 'recoverable' }
+    }
     this.reply('workspace.recovery.inspect.response', message.requestId, { state })
   }
 
@@ -894,6 +967,16 @@ export class HubBridge {
     const sessionId = message.workspaceId
     const run = this.store.bySession(sessionId)
     if (run === undefined) throw new RpcError(`Workspace ${sessionId} is not a Hub workspace on this host`, 'workspace_not_found')
+    const creds = await this.refreshAndValidateRunCredentials(sessionId, run, message)
+    if (!creds.ok) {
+      this.journal.add({ kind: 'run.restore_rejected', level: 'warn', message: creds.reason, sessionId })
+      this.reply('workspace.recovery.restore.response', message.requestId, {
+        workspaceId: sessionId,
+        accepted: false,
+        error: creds.reason,
+      })
+      return
+    }
     if (this.ctx.workspaceRegistry?.archivedSessionIds?.includes(sessionId)) {
       await this.ctx.workspaceController.unarchiveSession({ sessionId })
     }
@@ -906,10 +989,23 @@ export class HubBridge {
       })
       return
     }
-    await this.updateRun(sessionId, () => ({ archivedAt: null }))
-    if (run.hub != null && this.ensureHubMcp) {
-      await this.ensureHubMcp(sessionId, this.ctx.agents.get(sessionId))
+    const latestRun = this.store.bySession(sessionId) ?? run
+    if (latestRun.hub != null && this.ensureHubMcp) {
+      const mounted = await this.ensureHubMcp(sessionId, this.ctx.agents.get(sessionId), {
+        forceRemount: creds.refreshedHeaders,
+      })
+      if (mounted === false) {
+        const error = `Cannot restore Hub run ${sessionId}: authenticated Hub MCP tools failed to mount. Supply refreshed short-lived credentials and retry.`
+        this.journal.add({ kind: 'run.restore_rejected', level: 'warn', message: error, sessionId })
+        this.reply('workspace.recovery.restore.response', message.requestId, {
+          workspaceId: sessionId,
+          accepted: false,
+          error,
+        })
+        return
+      }
     }
+    await this.updateRun(sessionId, () => ({ archivedAt: null }))
     this.journal.add({ kind: 'run.restored', message: 'Hub restored the run', sessionId })
     this.onFacetsChange?.()
     this.reply('workspace.recovery.restore.response', message.requestId, { workspaceId: sessionId, accepted: true, error: null })

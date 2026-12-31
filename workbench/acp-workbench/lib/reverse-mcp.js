@@ -11,6 +11,7 @@ import {
   removeRemoteWorktree,
   resolveCoreDshFs,
   resolveDaemonRegistry,
+  resolveSessionLease,
 } from './daemon-acp.js'
 import { acpRoDir, getDshHomeDir, isWithinDir, safePathSegment } from './dsh-fs.js'
 import { handleMcpBridgeRequest } from './mcp-bridge.js'
@@ -67,7 +68,40 @@ export class ReverseMcpTokenStore {
     return record
   }
 
-  verify(token, { machineId = null, nowMs = Date.now() } = {}) {
+  renew(token, { ttlMs = REVERSE_MCP_DEFAULT_TTL_MS, leaseEpoch = undefined, nowMs = Date.now() } = {}) {
+    if (typeof token !== 'string' || !token) return null
+    let matched = null
+    for (const [key, entry] of this.tokens) {
+      if (safeTokenEqual(key, token)) {
+        matched = entry
+        break
+      }
+    }
+    if (!matched) return null
+    if (matched.expiresAtMs <= nowMs) {
+      this.tokens.delete(matched.token)
+      return null
+    }
+    if (typeof leaseEpoch === 'number' && Number.isSafeInteger(leaseEpoch)) {
+      if (matched.leaseEpoch !== null && matched.leaseEpoch !== leaseEpoch) {
+        return null
+      }
+      matched.leaseEpoch = leaseEpoch
+    }
+    const boundedTtl = typeof ttlMs === 'number' && Number.isFinite(ttlMs) && ttlMs > 0
+      ? Math.min(Math.floor(ttlMs), 60 * 60_000)
+      : REVERSE_MCP_DEFAULT_TTL_MS
+    matched.expiresAtMs = nowMs + boundedTtl
+    return matched
+  }
+
+  verify(token, {
+    machineId = null,
+    leaseEpoch = undefined,
+    currentLeaseEpoch = undefined,
+    resolveLeaseEpoch = null,
+    nowMs = Date.now(),
+  } = {}) {
     if (typeof token !== 'string' || !token) return null
     let matched = null
     for (const [key, entry] of this.tokens) {
@@ -83,6 +117,17 @@ export class ReverseMcpTokenStore {
     }
     if (machineId && isRemoteMachineId(machineId) && matched.machineId !== machineId.trim()) {
       return null
+    }
+    const explicitEpoch = typeof leaseEpoch === 'number' && Number.isSafeInteger(leaseEpoch)
+      ? leaseEpoch
+      : (typeof currentLeaseEpoch === 'number' && Number.isSafeInteger(currentLeaseEpoch) ? currentLeaseEpoch : null)
+    const expectedEpoch = explicitEpoch !== null
+      ? explicitEpoch
+      : (typeof resolveLeaseEpoch === 'function' ? resolveLeaseEpoch(matched) : null)
+    if (typeof expectedEpoch === 'number' && Number.isSafeInteger(expectedEpoch)) {
+      if (matched.leaseEpoch === null || matched.leaseEpoch !== expectedEpoch) {
+        return null
+      }
     }
     return matched
   }
@@ -401,9 +446,37 @@ export function buildRemoteSessionMcpServers(hub, session, adapter, reverseMcp) 
   return buildRemoteMcpServers(reverseMcp, serverNames, { hubBaseUrl })
 }
 
-export async function dispatchReverseMcpTunnel(hub, message, { token = '', serverName = 'dsh_agents', machineId = null, signal, toolSpecs = {}, toolList = [] } = {}) {
+export async function dispatchReverseMcpTunnel(hub, message, {
+  token = '',
+  serverName = 'dsh_agents',
+  machineId = null,
+  leaseEpoch = undefined,
+  signal,
+  toolSpecs = {},
+  toolList = [],
+} = {}) {
   const id = message?.id ?? null
-  const binding = hub.reverseTokens?.verify(token, { machineId })
+  const binding = hub.reverseTokens?.verify(token, {
+    machineId,
+    ...(typeof leaseEpoch === 'number' && Number.isSafeInteger(leaseEpoch) ? { leaseEpoch } : {}),
+    resolveLeaseEpoch: (entry) => {
+      if (entry.leaseEpoch === null) return null
+      const sessionLease = resolveSessionLease(hub.ctx)
+      if (!sessionLease || typeof sessionLease.getLeaseState !== 'function') return null
+      const sid = entry.dshSessionId ?? entry.sessionId
+      if (!sid) return null
+      try {
+        const state = sessionLease.getLeaseState(sid)
+        if (!state || typeof state.leaseEpoch !== 'number' || !Number.isSafeInteger(state.leaseEpoch)) return null
+        if (state.state === 'master_owned' || (state.workerMachineId && state.workerMachineId !== entry.machineId)) {
+          return -1
+        }
+        return state.leaseEpoch
+      } catch {
+        return null
+      }
+    },
+  })
   if (!binding) {
     return {
       status: 401,

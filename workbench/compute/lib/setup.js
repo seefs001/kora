@@ -1,18 +1,13 @@
-import { createRequire } from 'node:module'
+import execHostPkg from '@deepseek-ai/dsh-exec-host/package.json' with { type: 'json' }
 
 const fallbackVersion = '0.4.0-alpha.2'
 const nodeVersion = '24.22.3'
 const reasons = new Set(['npm', 'node', 'install', 'runtime', 'workspace', 'network'])
 
 function detectVersion() {
-  const require = createRequire(import.meta.url)
-  for (const id of ['@deepseek-ai/dsh-exec-host/package.json', '@deepseek-ai/dsh/package.json']) {
-    try {
-      const pkg = require(id)
-      if (typeof pkg?.version === 'string' && /^[0-9A-Za-z.+-]+$/.test(pkg.version)) return pkg.version
-    } catch {}
-  }
-  return fallbackVersion
+  return typeof execHostPkg?.version === 'string' && /^[0-9A-Za-z.+-]+$/.test(execHostPkg.version)
+    ? execHostPkg.version
+    : fallbackVersion
 }
 
 export const runtimeVersion = detectVersion()

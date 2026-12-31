@@ -24,8 +24,6 @@ window.__ModuleLoader__.load({
     const CHANNEL_NAME = 'dsh-model-favorites'
     const FAV_PREFIX = 'fav:'
     const WAKE_COOLDOWN_MS = 15_000
-    const COMMAND_RETRY_MS = 500
-    const COMMAND_MAX_RETRIES = 20
 
     const DICTS = {
       en: {
@@ -1062,44 +1060,16 @@ window.__ModuleLoader__.load({
           inject: sessionId => ({ directory: directoryFor(sessionId) }),
         }, FavoritesDetailPane))
 
-        // external: The host can register /model after plugin activation.
         ctx.effect(() => {
-          let patched = null
-          const tryPatch = () => {
-            if (patched) return true
-            const cmdUi = ctx.get?.('commandUi')
-            const contrib = cmdUi?.live?.contributions?.get?.('model')
-            if (!contrib?.ui || contrib.ui.kind !== 'popupSelect') return false
-            const originalOptions = contrib.ui.options
-            const originalOnSelect = contrib.ui.onSelect
-            contrib.ui.options = async (session, signal) => {
-              const [rows] = await Promise.all([
-                originalOptions(session, signal),
-                store.ensureLoaded().catch(() => store.get().favorites),
-              ])
+          if (typeof ctx.modelDirectories?.registerCommandOptionsHook !== 'function') return undefined
+          return ctx.modelDirectories.registerCommandOptionsHook({
+            order: -10,
+            transformOptions: async rows => {
+              await store.ensureLoaded().catch(() => store.get().favorites)
               return reorderCommandOptions(rows, store.get().favorites, t('favorites'))
-            }
-            contrib.ui.onSelect = async (option, session) => {
-              const normalized = typeof option?.id === 'string' && option.id.startsWith(FAV_PREFIX)
-                ? { ...option, id: option.id.slice(FAV_PREFIX.length) }
-                : option
-              return originalOnSelect(normalized, session)
-            }
-            patched = { ui: contrib.ui, originalOptions, originalOnSelect }
-            return true
-          }
-          let tries = 0
-          const timer = tryPatch() ? null : setInterval(() => {
-            if (tryPatch() || ++tries >= COMMAND_MAX_RETRIES) clearInterval(timer)
-          }, COMMAND_RETRY_MS)
-          return () => {
-            if (timer) clearInterval(timer)
-            if (patched) {
-              patched.ui.options = patched.originalOptions
-              patched.ui.onSelect = patched.originalOnSelect
-              patched = null
-            }
-          }
+            },
+            resolveOptionId: id => (typeof id === 'string' && id.startsWith(FAV_PREFIX) ? id.slice(FAV_PREFIX.length) : id),
+          })
         }, 'model-favorites: /model command order')
 
         function ModelFavoritesToolView({ phase, block, inspect, useDisclosure }) {

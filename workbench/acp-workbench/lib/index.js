@@ -205,6 +205,9 @@ export async function apply(ctx, config = {}) {
     checkRemoteHealth: (providerId, opts) => manager.checkHealth(providerId, opts?.cwd, { machineId: opts?.machineId }),
     handleReverseMcpTunnel: (message, opts) => native.delegation.handleReverseMcpTunnel(message, opts),
   })
+  if (typeof ctx.provide === 'function') {
+    ctx.provide('acpWorkbench', acpWorkbenchBridge)
+  }
   globalThis[ACP_WORKBENCH_BRIDGE_KEY] = acpWorkbenchBridge
   ctx.effect(() => () => {
     if (globalThis[ACP_WORKBENCH_BRIDGE_KEY] === acpWorkbenchBridge) {

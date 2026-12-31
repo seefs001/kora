@@ -190,17 +190,35 @@ export function registerCosDeskLifecycle(cosRt) {
       }
     }
 
+    const resolveEventRouterMaxHop = () => {
+      const er = cosRt.getEventRouterBridge?.()
+      let rawMaxHop = null
+      try {
+        rawMaxHop = er?.getPolicy?.()?.maxHop
+      } catch {}
+      if (!Number.isInteger(rawMaxHop)) {
+        try {
+          rawMaxHop = er?.getState?.()?.policy?.maxHop
+        } catch {}
+      }
+      if (Number.isInteger(rawMaxHop) && rawMaxHop >= 1) {
+        return Math.min(rawMaxHop, DESK_MAIL_MAX_HOP)
+      }
+      return 1
+    }
+
     let effectiveDelivery = requestedDelivery
     let downgradeReason = null
     const pairKey = `${fromDeskId || source}->${targetDesk.id}`
 
     if (requestedDelivery === 'wake_once') {
+      const maxWakeHop = resolveEventRouterMaxHop()
       if (isDeskMail && mailKind === 'reply') {
         effectiveDelivery = 'inbox'
         downgradeReason = 'reply_silent_inbox'
-      } else if (hop !== 1 && (isDeskMail || hop > 1)) {
+      } else if (hop > maxWakeHop || (isDeskMail && hop < 1)) {
         effectiveDelivery = 'inbox'
-        downgradeReason = 'hop_gt_1'
+        downgradeReason = maxWakeHop === 1 ? 'hop_gt_1' : 'hop_gt_max'
       } else if (isDeskMail && (!mailKind || !DESK_MAIL_WAKE_ALLOWED_KINDS.has(mailKind))) {
         effectiveDelivery = 'inbox'
         downgradeReason = 'kind_not_wakeable'
@@ -349,18 +367,31 @@ export function registerCosDeskLifecycle(cosRt) {
             ...(activeDispatchGrant ? { dispatchGrant: activeDispatchGrant } : {}),
           })
           try {
-            await cosRt.enqueueNoticeMessage(
-              targetSid,
-              promptLines.join('\n'),
-              {
-                kind: AUTO_RELAY_SOURCE_KIND,
-                form: 'notice',
-                summary: isDeskMail
-                  ? `Desk mail from ${fromDeskName || fromDeskId || source}: ${cleanSingleLine(subject || summary, 60)}`
-                  : `Desk event (${source}, ${activeDispatchGrant ? 'L2' : 'L3'}): ${cleanSingleLine(subject || summary, 60)}`,
-              },
-              { requestId },
-            )
+            const curTurnMode = cosRt.getActiveTurnMode?.(targetSid)
+            const isolateL2Turn = Boolean(activeDispatchGrant && curTurnMode?.mode === 'auto-relay' && !curTurnMode.dispatchGrant)
+            const noticeSource = {
+              kind: AUTO_RELAY_SOURCE_KIND,
+              form: 'notice',
+              summary: isDeskMail
+                ? `Desk mail from ${fromDeskName || fromDeskId || source}: ${cleanSingleLine(subject || summary, 60)}`
+                : `Desk event (${source}, ${activeDispatchGrant ? 'L2' : 'L3'}): ${cleanSingleLine(subject || summary, 60)}`,
+            }
+            if (isolateL2Turn && typeof ctx.sessionController?.prompt === 'function') {
+              await ctx.sessionController.prompt({
+                requestId,
+                sessionId: targetSid,
+                mode: 'queue',
+                content: [{ type: 'text', text: promptLines.join('\n') }],
+                source: noticeSource,
+              }, AbortSignal.timeout(PROMPT_TIMEOUT_MS))
+            } else {
+              await cosRt.enqueueNoticeMessage(
+                targetSid,
+                promptLines.join('\n'),
+                noticeSource,
+                { requestId },
+              )
+            }
             wokeSessionId = targetSid
             if (!isDeskMail) {
               setBoundedMap(grantTierByInboxId, savedEntry.id, activeDispatchGrant ? 'L2' : 'L3', MAX_SESSION_CACHE)

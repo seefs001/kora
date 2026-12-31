@@ -107,6 +107,18 @@ function buildRunnerPayload(body, req) {
     if (typeof body.repaired === 'boolean') {
       payload.repaired = body.repaired
     }
+    if (Array.isArray(body.state) && body.state.length <= 128) {
+      const safeState = []
+      for (const entry of body.state) {
+        if (Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && entry[0].length > 0 && entry[0].length <= 256) {
+          safeState.push([entry[0], entry[1]])
+        }
+      }
+      if (safeState.length > 0) payload.state = safeState
+    }
+    if (typeof body.dirty === 'boolean') {
+      payload.dirty = body.dirty
+    }
   } else if (op === 'event') {
     if (typeof body.handlerId !== 'string' || body.handlerId.length === 0 || body.handlerId.length > MAX_INSTANCE_ID_LEN) {
       throw Object.assign(new Error('Valid handlerId is required'), { status: 400 })
@@ -126,6 +138,10 @@ export function apply(ctx) {
 
   ctx.inject(['webServer', 'connection'], scope => {
     const runner = new MoeLiveUiRunner()
+    const startupAvailability = runner.getAvailability()
+    if (!startupAvailability.available) {
+      ctx.logger?.warn?.(`live-ui: ${startupAvailability.reason ?? 'MoeJS runner binary unavailable'}`)
+    }
 
     scope.effect(() => () => {
       void runner.close()
@@ -145,8 +161,9 @@ export function apply(ctx) {
           res.end()
           return
         }
+        const availability = runner.getAvailability()
         let activeInstances = 0
-        if (runner.isRunning()) {
+        if (availability.available && runner.isRunning()) {
           try {
             const stats = await runner.call({ op: 'stats' })
             if (stats.ok && typeof stats.active === 'number') {
@@ -158,6 +175,8 @@ export function apply(ctx) {
           ok: true,
           engine: 'moejs',
           moejsVersion: MOEJS_VERSION,
+          available: availability.available,
+          ...(availability.reason ? { unavailableReason: availability.reason } : {}),
           running: runner.isRunning(),
           activeInstances,
         })
@@ -184,14 +203,39 @@ export function apply(ctx) {
           payload = buildRunnerPayload(body, req)
         } catch (err) {
           const status = typeof err?.status === 'number' ? err.status : 400
-          sendJson(res, status, { ok: false, error: err instanceof Error ? err.message : String(err) })
+          sendJson(res, status, { ok: false, errorKind: 'bad_request', error: err instanceof Error ? err.message : String(err) })
+          return
+        }
+        const availability = runner.getAvailability()
+        if (!availability.available) {
+          sendJson(res, 503, {
+            ok: false,
+            errorKind: 'engine_unavailable',
+            error: availability.reason ?? 'MoeJS runner binary unavailable',
+          })
           return
         }
         try {
           const reply = await runner.call(payload)
-          sendJson(res, 200, reply)
+          if (reply.ok) {
+            sendJson(res, 200, reply)
+            return
+          }
+          if (reply.error === 'Sandbox initialization failed') {
+            sendJson(res, 503, { ...reply, errorKind: 'engine_unavailable' })
+            return
+          }
+          const errorKind = reply.error === 'Sandbox instance not initialized'
+            ? 'instance_not_initialized'
+            : 'code_error'
+          sendJson(res, 422, { ...reply, errorKind })
         } catch (err) {
-          sendJson(res, 200, { ok: false, error: err instanceof Error ? err.message : String(err) })
+          const status = typeof err?.status === 'number' ? err.status : 503
+          sendJson(res, status, {
+            ok: false,
+            errorKind: 'engine_unavailable',
+            error: err instanceof Error ? err.message : String(err),
+          })
         }
       },
     }), 'live-ui: op endpoint')

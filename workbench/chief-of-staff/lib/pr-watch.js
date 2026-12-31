@@ -662,6 +662,58 @@ export function evaluatePrWatchSnapshot(watchInput, snapshot, opts = {}) {
   return { nextWatch: next, effects }
 }
 
+async function resolveGitCommitSha(cwd, ref) {
+  if (typeof cwd !== 'string' || !cwd.trim() || typeof ref !== 'string' || !ref.trim()) return ''
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${ref.trim()}^{commit}`], {
+      cwd: cwd.trim(),
+      timeout: 5000,
+      encoding: 'utf8',
+    })
+    const sha = stdout.trim()
+    return VALID_SHA_RE.test(sha) ? sha : ''
+  } catch {
+    return ''
+  }
+}
+
+async function resolveRemotePrHeadBaseRef(cwd, { headSha = '', headRefName = '', prNumber = 0 } = {}) {
+  const cleanSha = VALID_SHA_RE.test(cleanStr(headSha, 64)) ? cleanStr(headSha, 64) : ''
+  const cleanBranch = cleanStr(headRefName, 160)
+  const dir = typeof cwd === 'string' ? cwd.trim() : ''
+  if (dir) {
+    if (cleanSha) {
+      const localSha = await resolveGitCommitSha(dir, cleanSha)
+      if (localSha) return localSha
+    }
+    const fetchSpecs = []
+    if (cleanBranch && !cleanBranch.startsWith('-') && !cleanBranch.includes('..')) {
+      fetchSpecs.push(cleanBranch)
+    }
+    if (Number.isInteger(prNumber) && prNumber > 0) {
+      fetchSpecs.push(`refs/pull/${prNumber}/head`)
+    }
+    for (const spec of fetchSpecs) {
+      try {
+        await execFileAsync('git', ['fetch', '--no-tags', 'origin', spec], {
+          cwd: dir,
+          timeout: 15_000,
+          encoding: 'utf8',
+        })
+      } catch {}
+      if (cleanSha) {
+        const fetchedSha = await resolveGitCommitSha(dir, cleanSha)
+        if (fetchedSha) return fetchedSha
+      }
+    }
+    if (cleanBranch) {
+      const remoteTipSha = await resolveGitCommitSha(dir, `origin/${cleanBranch}`)
+      if (remoteTipSha) return remoteTipSha
+    }
+  }
+  return cleanSha || (cleanBranch ? `origin/${cleanBranch}` : '')
+}
+
 async function readGitHeadSha(cwd) {
   if (typeof cwd !== 'string' || !cwd.trim()) return ''
   try {
@@ -944,6 +996,12 @@ export function createPrWatchController({
         }
         try {
           const brief = buildHealBrief(updatedWatch, eff, matchedProject)
+          const isPushPrBranch = eff.mode === 'push_pr_branch'
+          const prHeadBaseRef = await resolveRemotePrHeadBaseRef(matchedProject?.cwd, {
+            headSha: eff.headSha,
+            headRefName: eff.headRefName,
+            prNumber: updatedWatch.number,
+          })
           const dispatched = await dispatchTask({
             deskId: desk.id,
             ...(updatedWatch.taskId ? { taskId: updatedWatch.taskId } : { title: `Fix PR #${updatedWatch.number} (${eff.trigger}) in ${updatedWatch.repo}` }),
@@ -951,7 +1009,14 @@ export function createPrWatchController({
             ...(matchedProject?.cwd ? { cwd: matchedProject.cwd } : {}),
             useWorktree: true,
             branchName: eff.headRefName || undefined,
-            baseRef: eff.baseRefName || undefined,
+            baseRef: prHeadBaseRef || undefined,
+            ...(isPushPrBranch
+              ? {
+                  grantTier: 'edit_commit_push',
+                  allowedBranch: eff.headRefName || undefined,
+                  grantReason: `Owner-approved PR Watch push_pr_branch auto-heal for ${updatedWatch.repo}#${updatedWatch.number} (${eff.trigger}, round ${eff.round})`,
+                }
+              : {}),
             ...(updatedWatch.healEngine ? { engine: updatedWatch.healEngine } : {}),
             brief,
             watch: 'inbox',

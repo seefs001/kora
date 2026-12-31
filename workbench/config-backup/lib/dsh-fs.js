@@ -1,8 +1,22 @@
-import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { lstat, readdir, readFile } from 'node:fs/promises'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import {
+  assertRealpathWithin,
+  BUS_KEY,
+  canonicalizeNearest,
+  getDshHomeDir,
+  hasNulByte,
+  isWithinDir,
+} from '../../_shared/dsh-fs.js'
 
-export const BUS_KEY = Symbol.for('dsh-plugins.dsh-fs.bus.v1')
+export {
+  assertRealpathWithin,
+  BUS_KEY,
+  canonicalizeNearest,
+  getDshHomeDir,
+  hasNulByte,
+  isWithinDir,
+}
 export const MAX_DSH_FS_EXPORT_BYTES = 6 * 1024 * 1024
 
 const BOARD_SCHEMA_FILES = new Set([
@@ -77,11 +91,66 @@ export const DSH_FS_AREAS = [
     migratedDir: 'snippets',
     migratedTokens: null,
   },
+  {
+    id: 'router',
+    prefix: 'router/',
+    mountIds: ['router', 'event-router'],
+    plugin: 'dsh-event-router',
+    entryId: 'event-router',
+    domain: 'event_router',
+    migratedDir: 'router',
+    migratedTokens: null,
+  },
+  {
+    id: 'paseo',
+    prefix: 'paseo/',
+    mountIds: ['paseo', 'paseo-hub'],
+    plugin: 'dsh-paseo-hub',
+    entryId: 'paseo-hub',
+    domain: 'paseo_hub',
+    migratedDir: 'paseo',
+    migratedTokens: null,
+  },
   ...PREFS_FILES.values(),
 ]
 
 const AREA_BY_ID = new Map(DSH_FS_AREAS.map(area => [area.id, area]))
 const AREA_BY_DOMAIN = new Map(DSH_FS_AREAS.map(area => [area.domain, area]))
+const DYNAMIC_DSH_FS_AREAS = new Map()
+
+const ROUTER_FILES = new Set(['rules.yaml', 'state.yaml'])
+const SAFE_DYNAMIC_EXT_RE = /\.(?:ya?ml|md|json)$/i
+
+export function registerDshFsArea(area) {
+  if (!area || typeof area.id !== 'string' || !area.id || typeof area.prefix !== 'string' || !area.prefix) {
+    return () => {}
+  }
+  const normalized = {
+    id: area.id,
+    prefix: area.prefix,
+    mountIds: Array.isArray(area.mountIds) && area.mountIds.length > 0 ? [...area.mountIds] : [area.id],
+    plugin: typeof area.plugin === 'string' && area.plugin ? area.plugin : `dsh-${area.id}`,
+    entryId: typeof area.entryId === 'string' && area.entryId ? area.entryId : area.id,
+    domain: typeof area.domain === 'string' ? area.domain : null,
+    migratedDir: typeof area.migratedDir === 'string' ? area.migratedDir : area.id,
+    migratedTokens: Array.isArray(area.migratedTokens) ? [...area.migratedTokens] : null,
+    defaultSelected: area.defaultSelected !== false,
+    ...(typeof area.match === 'function' ? { match: area.match } : {}),
+    ...(typeof area.scan === 'function' ? { scan: area.scan } : {}),
+  }
+  DYNAMIC_DSH_FS_AREAS.set(normalized.id, normalized)
+  return () => {
+    if (DYNAMIC_DSH_FS_AREAS.get(normalized.id) === normalized) {
+      DYNAMIC_DSH_FS_AREAS.delete(normalized.id)
+    }
+  }
+}
+
+export function listDshFsAreas() {
+  const merged = new Map(DSH_FS_AREAS.map(area => [area.id, area]))
+  for (const [id, area] of DYNAMIC_DSH_FS_AREAS) merged.set(id, area)
+  return [...merged.values()]
+}
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/
 const MIGRATED_FILE_RE = /^\.migrated(?:[.-][^/]+)?\.json$/
@@ -94,59 +163,14 @@ const EXCLUDED_SEGMENTS = new Set([
   'decision.json',
   'revisions',
   'sessions',
-  'paseo',
+  'action-displays',
+  'receipts',
+  'worker-notes',
 ])
-
-export function getDshHomeDir() {
-  const custom = typeof process.env.DSH_HOME === 'string' ? process.env.DSH_HOME.trim() : ''
-  return custom ? resolve(custom) : join(homedir(), '.dsh')
-}
 
 export function resolveDshHome(ctx) {
   const configured = typeof ctx?.profileContext?.home === 'string' ? ctx.profileContext.home.trim() : ''
   return configured ? resolve(configured) : getDshHomeDir()
-}
-
-export function hasNulByte(value) {
-  return typeof value !== 'string' || value.includes('\0')
-}
-
-export function isWithinDir(root, target) {
-  if (hasNulByte(root) || hasNulByte(target)) return false
-  const resolvedRoot = resolve(root)
-  const resolvedTarget = resolve(target)
-  const rel = relative(resolvedRoot, resolvedTarget)
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
-}
-
-export async function canonicalizeNearest(candidate) {
-  if (hasNulByte(candidate)) throw new Error('Invalid path containing NUL byte')
-  const abs = resolve(candidate)
-  const trailing = []
-  let cursor = abs
-  for (;;) {
-    try {
-      const real = await realpath(cursor)
-      return trailing.length === 0 ? real : join(real, ...trailing.toReversed())
-    } catch {
-      const parent = dirname(cursor)
-      if (parent === cursor) return abs
-      trailing.push(basename(cursor))
-      cursor = parent
-    }
-  }
-}
-
-export async function assertRealpathWithin(root, candidate) {
-  if (hasNulByte(root) || hasNulByte(candidate)) {
-    throw new Error('Path contains invalid NUL byte')
-  }
-  const canonicalRoot = await canonicalizeNearest(root)
-  const resolvedTarget = await canonicalizeNearest(isAbsolute(candidate) ? candidate : resolve(canonicalRoot, candidate))
-  if (!isWithinDir(canonicalRoot, resolvedTarget)) {
-    throw new Error(`Path escapes boundary: ${candidate}`)
-  }
-  return resolvedTarget
 }
 
 function isBannedSegment(segment) {
@@ -162,14 +186,17 @@ export function matchDshFsAllowlist(relPath) {
   if (typeof relPath !== 'string' || !relPath || relPath.includes('\0') || relPath.includes('\\')) return null
   if (relPath.startsWith('/') || relPath.endsWith('/')) return null
   const parts = relPath.split('/')
-  if (parts.length < 2 || parts.length > 5) return null
-  for (const segment of parts) {
+  if (parts.length < 2 || parts.length > 6) return null
+  const [root, second, third, fourth, fifth, sixth] = parts
+  for (let i = 0; i < parts.length; i += 1) {
+    const segment = parts[i]
+    // Allow legacy `.paseo` bundle directory specifically under `paseo/projects/<slug>/.paseo/<file>`
+    if (root === 'paseo' && second === 'projects' && i === 3 && segment === '.paseo') continue
     if (isBannedSegment(segment)) return null
   }
-  const [root, second, third, fourth, fifth] = parts
 
   if (root === 'board') {
-    const area = AREA_BY_ID.get('board')
+    const area = areaById('board')
     if (parts.length === 3 && second === 'schema' && BOARD_SCHEMA_FILES.has(third)) {
       return { relPath, area: area.id, plugin: area.plugin, domain: area.domain, priority: 0 }
     }
@@ -188,11 +215,22 @@ export function matchDshFsAllowlist(relPath) {
         return { relPath, area: area.id, plugin: area.plugin, domain: area.domain, priority: 1 }
       }
     }
+    if (second === 'chief-of-staff') {
+      if (parts.length === 3 && third === 'desks.yaml') {
+        return { relPath, area: area.id, plugin: area.plugin, domain: area.domain, priority: 0 }
+      }
+      if (parts.length === 5 && third === 'desks' && fourth && SAFE_DYNAMIC_EXT_RE.test(fifth)) {
+        return { relPath, area: area.id, plugin: area.plugin, domain: area.domain, priority: 1 }
+      }
+      if (parts.length === 6 && third === 'desks' && fourth && fifth === 'wiki' && sixth && sixth.endsWith('.md')) {
+        return { relPath, area: area.id, plugin: area.plugin, domain: area.domain, priority: 1 }
+      }
+    }
     return null
   }
 
   if (root === 'roles') {
-    const area = AREA_BY_ID.get('roles')
+    const area = areaById('roles')
     if (parts.length === 2 && second === '_order.yaml') {
       return { relPath, area: area.id, plugin: area.plugin, domain: area.domain, priority: 0 }
     }
@@ -206,11 +244,30 @@ export function matchDshFsAllowlist(relPath) {
   }
 
   if (root === 'snippets') {
-    const area = AREA_BY_ID.get('snippets')
+    const area = areaById('snippets')
     if (parts.length === 2 && second === '_meta.yaml') {
       return { relPath, area: area.id, plugin: area.plugin, domain: area.domain, priority: 0 }
     }
     if (parts.length === 2 && second.endsWith('.md') && second.length > 3) {
+      return { relPath, area: area.id, plugin: area.plugin, domain: area.domain, priority: 1 }
+    }
+    return null
+  }
+
+  if (root === 'router') {
+    const area = areaById('router')
+    if (parts.length === 2 && ROUTER_FILES.has(second)) {
+      return { relPath, area: area.id, plugin: area.plugin, domain: area.domain, priority: second === 'rules.yaml' ? 0 : 1 }
+    }
+    return null
+  }
+
+  if (root === 'paseo') {
+    const area = areaById('paseo')
+    if (parts.length === 3 && second === 'triggers' && (third.endsWith('.yaml') || third.endsWith('.yml')) && third.length > 5) {
+      return { relPath, area: area.id, plugin: area.plugin, domain: area.domain, priority: 0 }
+    }
+    if (parts.length === 5 && second === 'projects' && third && fourth === '.paseo' && fifth && SAFE_DYNAMIC_EXT_RE.test(fifth)) {
       return { relPath, area: area.id, plugin: area.plugin, domain: area.domain, priority: 1 }
     }
     return null
@@ -223,15 +280,39 @@ export function matchDshFsAllowlist(relPath) {
     }
   }
 
+  for (const area of DYNAMIC_DSH_FS_AREAS.values()) {
+    if (!relPath.startsWith(area.prefix)) continue
+    if (typeof area.match === 'function') {
+      const custom = area.match(relPath, parts)
+      if (custom) {
+        return {
+          relPath,
+          area: area.id,
+          plugin: area.plugin,
+          domain: area.domain,
+          priority: Number.isInteger(custom.priority) ? custom.priority : 1,
+        }
+      }
+      continue
+    }
+    const leaf = parts.at(-1)
+    if (leaf && SAFE_DYNAMIC_EXT_RE.test(leaf)) {
+      return { relPath, area: area.id, plugin: area.plugin, domain: area.domain, priority: 1 }
+    }
+  }
+
   return null
 }
 
 export function areaForDomain(domainName) {
+  for (const area of DYNAMIC_DSH_FS_AREAS.values()) {
+    if (area.domain === domainName) return area
+  }
   return AREA_BY_DOMAIN.get(domainName) ?? null
 }
 
 export function areaById(id) {
-  return AREA_BY_ID.get(id) ?? null
+  return DYNAMIC_DSH_FS_AREAS.get(id) ?? AREA_BY_ID.get(id) ?? null
 }
 
 async function readDirEntries(dirPath) {
@@ -269,9 +350,10 @@ export async function detectInstalledDshFsPlugins(ctx, dshHome, openDomains) {
   const installed = new Set()
   const fsRoot = join(dshHome, 'fs')
 
+  const areas = listDshFsAreas()
   const matchMount = mount => {
     if (!mount || typeof mount !== 'object') return
-    for (const area of DSH_FS_AREAS) {
+    for (const area of areas) {
       if (mount.plugin === area.plugin || (typeof mount.id === 'string' && area.mountIds.includes(mount.id))) {
         installed.add(area.plugin)
       }
@@ -304,14 +386,14 @@ export async function detectInstalledDshFsPlugins(ctx, dshHome, openDomains) {
   }
 
   if (openDomains && typeof openDomains.has === 'function') {
-    for (const area of DSH_FS_AREAS) {
-      if (openDomains.has(area.domain)) installed.add(area.plugin)
+    for (const area of areas) {
+      if (area.domain && openDomains.has(area.domain)) installed.add(area.plugin)
     }
   } else {
     const storageDomain = ctx?.get?.('storageDomain')
     if (storageDomain && typeof storageDomain.get === 'function') {
-      for (const area of DSH_FS_AREAS) {
-        if (storageDomain.get(area.domain)) installed.add(area.plugin)
+      for (const area of areas) {
+        if (area.domain && storageDomain.get(area.domain)) installed.add(area.plugin)
       }
     }
   }
@@ -319,7 +401,7 @@ export async function detectInstalledDshFsPlugins(ctx, dshHome, openDomains) {
   const checkEntry = entry => {
     const opts = entry?.options
     if (!opts || opts.disabled === true) return
-    for (const area of DSH_FS_AREAS) {
+    for (const area of areas) {
       if (opts.name === area.plugin || opts.id === area.entryId || opts.id === area.plugin) {
         installed.add(area.plugin)
       }
@@ -353,7 +435,7 @@ export async function detectMigratedAreas(dshHome) {
     return files
   }
 
-  for (const area of DSH_FS_AREAS) {
+  for (const area of listDshFsAreas()) {
     const markerFiles = await getEntries(area.migratedDir)
     if (markerFiles.length === 0) continue
     if (!area.migratedTokens) {
@@ -438,6 +520,31 @@ export async function scanAllowlistedDshFs(dshHome, installedPlugins) {
         await addCandidate(`board/routines/${entry.name}`)
       }
     }
+    const cosRootDir = join(fsRoot, 'board', 'chief-of-staff')
+    if (await isSafeDirectory(fsRoot, cosRootDir)) {
+      await addCandidate('board/chief-of-staff/desks.yaml')
+      const desksDir = join(cosRootDir, 'desks')
+      if (await isSafeDirectory(fsRoot, desksDir)) {
+        for (const deskEntry of await readDirEntries(desksDir)) {
+          if (!deskEntry.isDirectory() || isBannedSegment(deskEntry.name)) continue
+          const deskDir = join(desksDir, deskEntry.name)
+          if (!(await isSafeDirectory(fsRoot, deskDir))) continue
+          for (const item of await readDirEntries(deskDir)) {
+            if (item.isFile()) {
+              await addCandidate(`board/chief-of-staff/desks/${deskEntry.name}/${item.name}`)
+            } else if (item.isDirectory() && item.name === 'wiki') {
+              const wikiDir = join(deskDir, 'wiki')
+              if (await isSafeDirectory(fsRoot, wikiDir)) {
+                for (const wikiFile of await readDirEntries(wikiDir)) {
+                  if (!wikiFile.isFile()) continue
+                  await addCandidate(`board/chief-of-staff/desks/${deskEntry.name}/wiki/${wikiFile.name}`)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   if (!installedPlugins || installedPlugins.has('dsh-roles')) {
@@ -477,6 +584,55 @@ export async function scanAllowlistedDshFs(dshHome, installedPlugins) {
     for (const [fileName, area] of PREFS_FILES) {
       if (installedPlugins && !installedPlugins.has(area.plugin)) continue
       await addCandidate(`prefs/${fileName}`)
+    }
+  }
+
+  if (!installedPlugins || installedPlugins.has('dsh-event-router')) {
+    const routerDir = join(fsRoot, 'router')
+    if (await isSafeDirectory(fsRoot, routerDir)) {
+      for (const fileName of ROUTER_FILES) {
+        await addCandidate(`router/${fileName}`)
+      }
+    }
+  }
+
+  if (!installedPlugins || installedPlugins.has('dsh-paseo-hub')) {
+    const paseoDir = join(fsRoot, 'paseo')
+    if (await isSafeDirectory(fsRoot, paseoDir)) {
+      const triggersDir = join(paseoDir, 'triggers')
+      if (await isSafeDirectory(fsRoot, triggersDir)) {
+        for (const entry of await readDirEntries(triggersDir)) {
+          if (!entry.isFile()) continue
+          await addCandidate(`paseo/triggers/${entry.name}`)
+        }
+      }
+      const projectsDir = join(paseoDir, 'projects')
+      if (await isSafeDirectory(fsRoot, projectsDir)) {
+        for (const projEntry of await readDirEntries(projectsDir)) {
+          if (!projEntry.isDirectory() || isBannedSegment(projEntry.name)) continue
+          const bundleDir = join(projectsDir, projEntry.name, '.paseo')
+          if (!(await isSafeDirectory(fsRoot, bundleDir))) continue
+          for (const fileEntry of await readDirEntries(bundleDir)) {
+            if (!fileEntry.isFile()) continue
+            await addCandidate(`paseo/projects/${projEntry.name}/.paseo/${fileEntry.name}`)
+          }
+        }
+      }
+    }
+  }
+
+  for (const area of DYNAMIC_DSH_FS_AREAS.values()) {
+    if (installedPlugins && !installedPlugins.has(area.plugin)) continue
+    if (typeof area.scan === 'function') {
+      await area.scan(fsRoot, addCandidate)
+      continue
+    }
+    const baseDirRel = area.prefix.replace(/\/+$/, '')
+    const baseDir = join(fsRoot, ...baseDirRel.split('/'))
+    if (!(await isSafeDirectory(fsRoot, baseDir))) continue
+    for (const entry of await readDirEntries(baseDir)) {
+      if (!entry.isFile()) continue
+      await addCandidate(`${baseDirRel}/${entry.name}`)
     }
   }
 

@@ -26,6 +26,7 @@ export function createRuntimeTracker(ctx, options = {}) {
   const beforeTurnReady = typeof options.beforeTurnReady === 'function' ? options.beforeTurnReady : null
   const onTurnStart = typeof options.onTurnStart === 'function' ? options.onTurnStart : null
   const onTurnReady = typeof options.onTurnReady === 'function' ? options.onTurnReady : null
+  const shouldRunTurnReady = typeof options.shouldRunTurnReady === 'function' ? options.shouldRunTurnReady : null
   const onTurnAttention = typeof options.onTurnAttention === 'function' ? options.onTurnAttention : null
   const onStateChange = typeof options.onStateChange === 'function' ? options.onStateChange : null
   const onChange = typeof options.onChange === 'function' ? options.onChange : null
@@ -126,7 +127,9 @@ export function createRuntimeTracker(ctx, options = {}) {
         return
       }
       setEntry(sid, { state: 'ready' })
-      if (onTurnReady) void onTurnReady(sid)
+      if (onTurnReady && (!shouldRunTurnReady || shouldRunTurnReady(sid) !== false)) {
+        void onTurnReady(sid)
+      }
     }
     if (!skipBeforeTurnReady && beforeTurnReady && beforeTurnReady(sid, live, markReady) === true) {
       setEntry(sid, { state: 'running' })

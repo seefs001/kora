@@ -752,6 +752,36 @@ function applyDeliveredEntry(target, entry) {
   else target[entry.key] = entry.hash
 }
 
+/**
+ * Reconcile plugin-mode sections (such as `roles:active-role`) after resuming an
+ * ACP session: `manager.connect` re-applies `frozenSystemPromptAppend` (captured
+ * in `connectSystemSections`), so resetting plugin-mode hashes in
+ * `deliveredSystemSections` to that re-applied baseline ensures any role switch
+ * or retirement made before or after resume is immediately synced via delta rules.
+ */
+function reconcileResumedSystemSections(session) {
+  if (!session || !session.systemPromptAppendApplied) return
+  const connectSections = Array.isArray(session.connectSystemSections) ? session.connectSystemSections : []
+  const connectPluginHashes = new Map()
+  for (const entry of connectSections) {
+    if (entry && typeof entry.name === 'string' && typeof entry.hash === 'string' && (entry.pluginMode || isPluginModeSection(entry.name))) {
+      connectPluginHashes.set(entry.name, entry.hash)
+    }
+  }
+  const next = session.deliveredSystemSections && typeof session.deliveredSystemSections === 'object'
+    ? { ...session.deliveredSystemSections }
+    : {}
+  for (const key of Object.keys(next)) {
+    if (isPluginModeSection(key) && !connectPluginHashes.has(key)) {
+      delete next[key]
+    }
+  }
+  for (const [name, hash] of connectPluginHashes) {
+    next[name] = hash
+  }
+  session.deliveredSystemSections = next
+}
+
 function messageTextChars(message) {
   let total = 0
   for (const block of message?.content ?? []) {
@@ -1877,6 +1907,7 @@ class AcpTurn {
           yoloMode: this.native.isBypassPreferences(prefs),
         }
         await this.native.manager.connect(this.session, connectOptions)
+        if (wasResuming) reconcileResumedSystemSections(this.session)
       }
       signal.throwIfAborted()
       await this.native.applyModel(this.session, this.model, this.effort)
@@ -2519,6 +2550,7 @@ export class NativeAcp {
     this.closing = false
     this.traces = new Map()
     this.sessionOptions = new Map()
+    this.sessionMachines = new Map()
     this.suppressedContext = new Map()
     this.finishedTurns = new Map()
     this.dshFsInjectedSessions = new Set()
@@ -3058,8 +3090,15 @@ export class NativeAcp {
     }
   }
 
+  isNonExecutionMode(modeId) {
+    if (typeof modeId !== 'string') return false
+    const normalized = modeId.trim().toLowerCase()
+    return normalized === 'plan' || normalized === 'ask'
+  }
+
   isBypassPreferences(prefs) {
-    return Boolean(prefs && (prefs.bypass === true || isBypassModeId(prefs.mode)))
+    if (!prefs || this.isNonExecutionMode(prefs.mode)) return false
+    return prefs.bypass === true || isBypassModeId(prefs.mode)
   }
 
   isNativePresetBypass(agent) {
@@ -3128,7 +3167,7 @@ export class NativeAcp {
           const altBinding = ancestorSessions.findLast(s => s.native.route === ancestorRoute && !s.native.retired)
           const altOwn = this.sessionOptions.get(this.preferenceKey(cursor, ancestorRoute)) ?? altBinding?.native?.preferences
           const altMode = altOwn?.mode ?? this.providerDefaultsOf(ancestorRoute, ancestorAgent?.model.current()?.model).mode
-          if (isBypassModeId(altMode) || altOwn?.bypass === true) crossRouteBypass = true
+          if (!this.isNonExecutionMode(altMode) && (isBypassModeId(altMode) || altOwn?.bypass === true)) crossRouteBypass = true
         } else if (!isRoute(ancestorRoute) && this.isNativePresetBypass(ancestorAgent)) {
           crossRouteBypass = true
         }
@@ -3140,7 +3179,7 @@ export class NativeAcp {
     const targetModes = providerRecord?.advertised?.modes ?? this.adapterDefaultModes(providerRecord, binding)
     const crossBypassMode = crossRouteBypass ? preferredBypassModeId(targetModes) : undefined
     const mode = inheritedMode ?? crossBypassMode ?? providerDefaults.mode
-    const bypass = inheritedBypass || crossRouteBypass
+    const bypass = !this.isNonExecutionMode(mode) && (inheritedBypass || crossRouteBypass)
     return {
       mode,
       ...(bypass && !isBypassModeId(mode) ? { bypass: true } : {}),
@@ -3155,11 +3194,13 @@ export class NativeAcp {
     const fallback = binding?.native?.preferences
     const own = stored ?? fallback
     const mode = own?.mode ?? inherited.mode
-    const bypass = own?.bypass !== undefined
-      ? own.bypass === true
-      : own?.mode
-        ? false
-        : inherited.bypass === true
+    const bypass = this.isNonExecutionMode(mode)
+      ? false
+      : own?.bypass !== undefined
+        ? own.bypass === true
+        : own?.mode
+          ? false
+          : inherited.bypass === true
     return {
       mode,
       ...(bypass && !isBypassModeId(mode) ? { bypass: true } : {}),
@@ -3210,7 +3251,7 @@ export class NativeAcp {
       modePatch = { modeId: targetMode }
     }
     const runtime = this.manager.runtimes.get(session.id)
-    const wantYolo = bypass === true || isBypassModeId(modeId)
+    const wantYolo = !this.isNonExecutionMode(modeId) && !this.isNonExecutionMode(targetMode) && (bypass === true || isBypassModeId(modeId))
     const isGrokBuild = isGrokBuildProtocol(session.capabilities) || Boolean(session.agentMeta?.grokBuild)
     const needsYolo = Boolean(
       runtime
@@ -3231,9 +3272,12 @@ export class NativeAcp {
     const owner = session?.native?.sessionId
     const route = session?.native?.route
     if (!owner || !route) return null
+    const liveMode = session.configOptions?.find(item => item?.category === 'mode' && item.type === 'select')?.currentValue
+      ?? session.modes?.currentModeId
+    if (this.isNonExecutionMode(liveMode)) return null
     const agent = this.ctx.agents.get(owner)
     const prefs = this.preferencesOf(owner, route, session, agent?.model.current()?.model)
-    if (!this.isBypassPreferences(prefs)) return null
+    if (this.isNonExecutionMode(prefs?.mode) || !this.isBypassPreferences(prefs)) return null
     if (isInteractivePermission(params)) return null
     const options = Array.isArray(params?.options) ? params.options : []
     const allowOnce = options.find(option => option?.kind === 'allow_once')
@@ -3271,13 +3315,63 @@ export class NativeAcp {
     }
   }
 
+  setSessionMachineId(sessionId, machineId) {
+    if (typeof sessionId !== 'string' || !sessionId) return null
+    const normalized = normalizeMachineId(machineId)
+    if (!normalized) {
+      this.sessionMachines.delete(sessionId)
+      return null
+    }
+    this.sessionMachines.delete(sessionId)
+    this.sessionMachines.set(sessionId, normalized)
+    while (this.sessionMachines.size > 256) {
+      const oldest = this.sessionMachines.keys().next().value
+      if (oldest === undefined) break
+      this.sessionMachines.delete(oldest)
+    }
+    return normalized
+  }
+
+  deleteSessionMachineId(sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId) return
+    this.sessionMachines.delete(sessionId)
+  }
+
+  sessionMachineIdFor(sessionId, route = null) {
+    if (typeof sessionId !== 'string' || !sessionId) return null
+    if (route) {
+      const exact = normalizeMachineId(this.sessionOptions.get(this.preferenceKey(sessionId, route))?.machineId)
+      if (exact) return exact
+    }
+    const direct = normalizeMachineId(this.sessionMachines.get(sessionId))
+    if (direct) return direct
+    const prefix = `${sessionId}:`
+    for (const [key, value] of this.sessionOptions) {
+      if (key.startsWith(prefix)) {
+        const fromOpt = normalizeMachineId(value?.machineId)
+        if (fromOpt) return fromOpt
+      }
+    }
+    return null
+  }
+
   async savePreferences(sessionId, route, next, binding) {
+    const key = this.preferenceKey(sessionId, route)
+    const prev = this.sessionOptions.get(key)
+    const explicitMachineId = next?.machineId !== undefined
+      ? normalizeMachineId(next.machineId)
+      : normalizeMachineId(prev?.machineId ?? this.sessionMachines.get(sessionId))
     const clean = {
       ...(next.mode ? { mode: next.mode } : {}),
       ...(next.bypass === true && !isBypassModeId(next.mode) ? { bypass: true } : {}),
+      ...(explicitMachineId ? { machineId: explicitMachineId } : {}),
       options: { ...next.options },
     }
-    const key = this.preferenceKey(sessionId, route)
+    if (explicitMachineId) {
+      this.setSessionMachineId(sessionId, explicitMachineId)
+    } else if (next?.machineId === null) {
+      this.deleteSessionMachineId(sessionId)
+    }
     this.sessionOptions.delete(key)
     this.sessionOptions.set(key, clean)
     while (this.sessionOptions.size > 256) {
@@ -3287,17 +3381,39 @@ export class NativeAcp {
     }
     if (binding?.native) {
       binding.native.preferences = structuredClone(clean)
+      if (explicitMachineId) {
+        binding.native.machineId = explicitMachineId
+        binding.machineId = explicitMachineId
+      }
       await this.manager.store.saveSession(binding)
     }
   }
 
   deletePreferences(sessionId, route) {
     this.sessionOptions.delete(this.preferenceKey(sessionId, route))
+    const prefix = `${sessionId}:`
+    let hasRemainingMachine = false
+    for (const [key, value] of this.sessionOptions) {
+      if (key.startsWith(prefix) && normalizeMachineId(value?.machineId)) {
+        hasRemainingMachine = true
+        break
+      }
+    }
+    if (!hasRemainingMachine) this.sessionMachines.delete(sessionId)
   }
 
   route(providerId) { return ACP_ROUTE_PREFIX + providerId }
   cwd(agent) { return this.ctx.get('workingDirectory')?.get(agent.session) ?? agent.session.header.cwd }
-  machineIdFor(agent, session = null) { return normalizeMachineId(session?.machineId ?? session?.native?.machineId ?? resolveRemoteTarget({ ctx: this.ctx, agent, session })?.machineId) }
+  machineIdFor(agent, session = null, route = null) {
+    const prebound = this.sessionMachineIdFor(agent?.id ?? session?.native?.sessionId, route ?? session?.native?.route ?? null)
+    return normalizeMachineId(
+      session?.machineId
+      ?? session?.native?.machineId
+      ?? session?.native?.preferences?.machineId
+      ?? prebound
+      ?? resolveRemoteTarget({ ctx: this.ctx, agent, session })?.machineId,
+    )
+  }
 
   async guardDirectory(agent, cwd, signal) {
     const projections = this.ctx.get('sessionProjections'), fs = this.ctx.get('fs')
@@ -4133,6 +4249,7 @@ export class NativeAcp {
               return configured
             }
             if (!this.manager.runtimes.has(session.id)) {
+              const wasResuming = Boolean(session.remoteId)
               const prefs = this.preferencesOf(sessionId, route, session, agent.model.current()?.model)
               const additionalDirectories = await this.dshFsAdditionalDirectoriesFor(session)
               signal.throwIfAborted()
@@ -4140,6 +4257,7 @@ export class NativeAcp {
                 ...(additionalDirectories.length ? { additionalDirectories } : {}),
                 yoloMode: this.isBypassPreferences(prefs),
               })
+              if (wasResuming) reconcileResumedSystemSections(session)
             }
             else if (session.state !== 'idle') throw new Error('The external connection is busy')
             signal.throwIfAborted()
@@ -4183,7 +4301,7 @@ export class NativeAcp {
           options: { ...effective.options },
         }
       : null
-    const machineId = this.machineIdFor(agent)
+    const machineId = this.machineIdFor(agent, null, route)
     return {
       sessionId: agent.id,
       parentSessionId: agent.session.header.origin === 'subagent' ? agent.session.header.parentSession : undefined,
@@ -5418,6 +5536,7 @@ export class NativeAcp {
     this.traces.clear()
     this.finishedTurns.clear()
     this.sessionOptions.clear()
+    this.sessionMachines.clear()
     this.suppressedContext.clear()
     this.dshFsInjectedSessions.clear()
     this.agentViewDigests.clear()

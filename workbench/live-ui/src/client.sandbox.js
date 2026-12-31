@@ -35,6 +35,8 @@ window.__ModuleLoader__.load({
             controller: null,
             queue: [],
             lastGoodCode: null,
+            lastState: null,
+            lastDirty: false,
             lastHadTree: false,
             disposed: false,
           }
@@ -120,10 +122,14 @@ window.__ModuleLoader__.load({
         return { res, data }
       }
 
-      function emitRender(instanceId, rec, seq, data, recovered) {
+      function emitRender(instanceId, rec, seq, data, recovered, stateRestored = false) {
         const result = data.result && typeof data.result === 'object' ? data.result : {}
         const tree = Object.hasOwn(result, 'tree') ? result.tree : null
         rec.lastHadTree = tree != null
+        if (Array.isArray(result.state)) {
+          rec.lastState = result.state
+        }
+        rec.lastDirty = Boolean(result.dirty)
         const payload = {
           type: 'render',
           instanceId,
@@ -134,45 +140,63 @@ window.__ModuleLoader__.load({
           warnings: Array.isArray(result.warnings) ? result.warnings : [],
           intents: Array.isArray(result.intents) ? result.intents : [],
         }
-        if (recovered) payload.recovered = true
+        if (recovered) {
+          payload.recovered = true
+          if (stateRestored) payload.stateRestored = true
+        }
         notify(instanceId, rec, payload)
       }
 
-      function dropStaleQueuedEvents(rec, baseSeq) {
-        let maxSeq = typeof baseSeq === 'number' ? baseSeq : 0
-        const kept = []
-        for (const item of rec.queue) {
-          if (item.op === 'event') {
-            if (typeof item.seq === 'number' && item.seq > maxSeq) maxSeq = item.seq
-          } else {
-            kept.push(item)
-          }
-        }
-        rec.queue = kept
-        return maxSeq
-      }
-
-      async function recoverInstance(instanceId, rec, seq, controller, markRecovered) {
-        if (typeof rec.lastGoodCode !== 'string' || rec.lastGoodCode.length === 0) return
-        const signal = controller ? controller.signal : undefined
-        const { res, data } = await postOp(
-          { op: 'update', instanceId, clientId, code: rec.lastGoodCode, seq },
-          signal,
-        )
-        if (!isAlive(instanceId, rec)) return
-        if (res.ok && data && data.ok === true) {
-          emitRender(instanceId, rec, seq, data, markRecovered)
-          return
-        }
+      function emitError(instanceId, rec, seq, res, data) {
         const errMsg = typeof data?.error === 'string' && data.error
           ? data.error
-          : (res.ok ? 'Sandbox execution failed' : `Sandbox request failed (${res.status})`)
+          : (res?.ok ? 'Sandbox execution failed' : `Sandbox request failed (${res?.status ?? 0})`)
+        const errorKind = typeof data?.errorKind === 'string' && data.errorKind
+          ? data.errorKind
+          : (res?.status === 503 ? 'engine_unavailable' : 'code_error')
         notify(instanceId, rec, {
           type: 'error',
           instanceId,
           seq,
           error: errMsg,
+          status: typeof res?.status === 'number' ? res.status : 0,
+          errorKind,
         })
+      }
+
+      async function recoverInstance(instanceId, rec, seq, controller, markRecovered, replayReq = null) {
+        if (typeof rec.lastGoodCode !== 'string' || rec.lastGoodCode.length === 0) return
+        const signal = controller ? controller.signal : undefined
+        const hasSavedState = Array.isArray(rec.lastState) && rec.lastState.length > 0
+        const updateBody = {
+          op: 'update',
+          instanceId,
+          clientId,
+          code: rec.lastGoodCode,
+          seq,
+          ...(hasSavedState ? { state: rec.lastState, dirty: rec.lastDirty } : {}),
+        }
+        const { res, data } = await postOp(updateBody, signal)
+        if (!isAlive(instanceId, rec)) return
+        if (!res.ok || !data || data.ok !== true) {
+          emitError(instanceId, rec, seq, res, data)
+          return
+        }
+        if (data.result && typeof data.result === 'object') {
+          if (Array.isArray(data.result.state)) rec.lastState = data.result.state
+          rec.lastDirty = Boolean(data.result.dirty)
+        }
+        if (replayReq && replayReq.op === 'event') {
+          const replayRes = await postOp(buildBody(instanceId, replayReq), signal)
+          if (!isAlive(instanceId, rec)) return
+          if (replayRes.res.ok && replayRes.data && replayRes.data.ok === true) {
+            emitRender(instanceId, rec, replayReq.seq, replayRes.data, markRecovered, hasSavedState)
+            return
+          }
+          emitError(instanceId, rec, replayReq.seq, replayRes.res, replayRes.data)
+          return
+        }
+        emitRender(instanceId, rec, seq, data, markRecovered, hasSavedState)
       }
 
       async function pump(instanceId, rec, req) {
@@ -196,8 +220,14 @@ window.__ModuleLoader__.load({
               && typeof rec.lastGoodCode === 'string'
               && rec.lastGoodCode.length > 0
             if (isBlankReset) {
-              await recoverInstance(instanceId, rec, req.seq, controller, false)
+              rec.lastState = null
+              rec.lastDirty = false
+              await recoverInstance(instanceId, rec, req.seq, controller, false, null)
               return
+            }
+            if (req.op === 'reset') {
+              rec.lastState = Array.isArray(result.state) ? result.state : null
+              rec.lastDirty = false
             }
             emitRender(instanceId, rec, req.seq, data, false)
           } else {
@@ -206,20 +236,14 @@ window.__ModuleLoader__.load({
               : (res.ok ? 'Sandbox execution failed' : `Sandbox request failed (${res.status})`)
             if (
               req.op === 'event'
-              && errMsg === NOT_INITIALIZED_ERROR
+              && (errMsg === NOT_INITIALIZED_ERROR || data?.errorKind === 'instance_not_initialized')
               && typeof rec.lastGoodCode === 'string'
               && rec.lastGoodCode.length > 0
             ) {
-              const recoverySeq = dropStaleQueuedEvents(rec, req.seq)
-              await recoverInstance(instanceId, rec, recoverySeq, controller, true)
+              await recoverInstance(instanceId, rec, req.seq, controller, true, req)
               return
             }
-            notify(instanceId, rec, {
-              type: 'error',
-              instanceId,
-              seq: req.seq,
-              error: errMsg,
-            })
+            emitError(instanceId, rec, req.seq, res, data)
           }
         } catch (err) {
           if (!isAlive(instanceId, rec) || controller?.signal?.aborted) return
@@ -228,6 +252,8 @@ window.__ModuleLoader__.load({
             instanceId,
             seq: req.seq,
             error: err instanceof Error && err.message ? err.message : 'Sandbox request failed',
+            status: 503,
+            errorKind: 'engine_unavailable',
           })
         } finally {
           if (rec.controller === controller) rec.controller = null
@@ -344,6 +370,8 @@ window.__ModuleLoader__.load({
             rec.disposed = true
             rec.queue.length = 0
             rec.lastGoodCode = null
+            rec.lastState = null
+            rec.lastDirty = false
             rec.lastHadTree = false
             if (rec.controller) {
               try { rec.controller.abort() } catch {}
@@ -365,6 +393,8 @@ window.__ModuleLoader__.load({
             rec.disposed = true
             rec.queue.length = 0
             rec.lastGoodCode = null
+            rec.lastState = null
+            rec.lastDirty = false
             rec.lastHadTree = false
             if (rec.controller) {
               try { rec.controller.abort() } catch {}

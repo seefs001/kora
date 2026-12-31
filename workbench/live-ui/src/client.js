@@ -363,7 +363,7 @@ window.__ModuleLoader__.load({
                   tree: nextTree,
                   error: '',
                 }))
-                if (msg.recovered) {
+                if (msg.recovered && !msg.stateRestored) {
                   showToastRef.current(trRef.current('stateResetNotice'), 'warning')
                 }
                 if (Array.isArray(msg.intents)) {
@@ -371,7 +371,8 @@ window.__ModuleLoader__.load({
                 }
               } else if (msg.type === 'error') {
                 if (typeof msg.seq === 'number' && msg.seq < seqRef.current) return
-                if (streamingRef.current) {
+                const engineUnavailable = msg.errorKind === 'engine_unavailable' || msg.status === 503
+                if (streamingRef.current && !engineUnavailable) {
                   if (lastTreeRef.current != null) return
                   setStatus(prev => ({ ...prev, phase: 'streaming-empty' }))
                   return

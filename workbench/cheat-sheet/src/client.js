@@ -19,8 +19,6 @@ window.__ModuleLoader__.load({
     const SESSION_SKILLS_PATH = 'cheat-sheet/session-skills'
     const SKILL_DETAIL_PATH = 'cheat-sheet/skill'
     const CACHE_TTL_MS = 5000
-    const SKILL_PATCH_RETRY_MS = 500
-    const SKILL_PATCH_MAX_RETRIES = 60
     const PANEL_FOLD_LIMIT = 6
     const SKILL_CJK_PUNCT = '，。？！；：、（）【】「」『』《》〈〉“”‘’'
     const SKILL_LEAD = `(?<=^|[\\s,;!?([{${SKILL_CJK_PUNCT}])`
@@ -72,7 +70,7 @@ window.__ModuleLoader__.load({
         title: 'Skill Hub',
         panel: 'Skills',
         dockAria: 'Active and suggested skills',
-        stickyOnTip: 'Sticky in this session (auto-prepends /{name} on send). Click to pause here.',
+        stickyOnTip: 'Sticky in this session (injected automatically on send). Click to pause here.',
         stickyPausedTip: 'Global sticky paused here. Click to resume.',
         stickySessionTip: 'Sticky for this session only. Click to turn off.',
         oneShotTip: 'Attached for next message. Click to remove.',
@@ -125,7 +123,7 @@ window.__ModuleLoader__.load({
         title: '技能中心',
         panel: '技能中心',
         dockAria: '常驻与建议技能',
-        stickyOnTip: '本会话常驻（发送时自动附带 /{name}），点击在本会话暂停',
+        stickyOnTip: '本会话常驻（发送时由服务端自动注入），点击在本会话暂停',
         stickyPausedTip: '全局常驻已在本会话暂停，点击恢复',
         stickySessionTip: '仅本会话常驻，点击关闭',
         oneShotTip: '仅下条消息附带，点击移除',
@@ -720,9 +718,39 @@ window.__ModuleLoader__.load({
         return body
       }
 
+      const insertSkillTokens = (sessionId, names) => {
+        if (!sessionId) return false
+        const list = (Array.isArray(names) ? names : [names]).filter(name => typeof name === 'string' && name)
+        if (list.length === 0) return false
+        try {
+          const actx = ctx.get('sessions')?.scope?.(sessionId)
+          const input = actx ? ctx.get('conversation')?.input?.for?.(actx) : null
+          if (!input) return false
+          const snap = input.state?.getSnapshot?.()
+          const existing = typeof snap?.draft === 'string' ? snap.draft : ''
+          const existingTokens = extractExplicitTokens(existing)
+          const toAdd = []
+          const seen = new Set()
+          for (const name of list) {
+            if (seen.has(name) || existingTokens.has(name)) continue
+            seen.add(name)
+            toAdd.push(name)
+          }
+          if (toAdd.length === 0) return false
+          const prefix = toAdd.map(name => `/${name}`).join(' ')
+          const next = existing.trim() ? `${prefix} ${existing}` : `${prefix} `
+          input.setDraft(next)
+          input.focus?.()
+          return true
+        } catch {
+          return false
+        }
+      }
+
       const getOneShot = sessionId => (sessionId ? (oneShot.get(sessionId) ?? []) : [])
       const addOneShot = (sessionId, names) => {
         if (!sessionId) return
+        if (insertSkillTokens(sessionId, names)) return
         const list = Array.isArray(names) ? names : [names]
         const prev = oneShot.get(sessionId) ?? []
         const next = [...prev]
@@ -825,7 +853,7 @@ window.__ModuleLoader__.load({
         if (!preview?.available.length) return false
         const activeSticky = new Set(effectiveSticky(state, sid))
         const toAttach = preview.available.filter(name => !activeSticky.has(name))
-        if (toAttach.length > 0) addOneShot(sid, toAttach)
+        if (toAttach.length > 0) insertSkillTokens(sid, toAttach)
         if (recipe.prompt) insertPromptText(sid, recipe.prompt)
         focusSession(sid)
         return true
@@ -1670,114 +1698,6 @@ window.__ModuleLoader__.load({
             document.removeEventListener('visibilitychange', onWake)
           }
         }, 'cheat-sheet: wake & fs events')
-
-        // external: Wrap conversation.sendSession to auto-prepend active sticky and one-shot skills cleanly on send.
-        ctx.effect(() => {
-          let patched = null
-          const tryPatchSend = () => {
-            if (patched) return true
-            const conv = ctx.get('conversation')
-            if (!conv || typeof conv.sendSession !== 'function') return false
-            const originalSend = conv.sendSession
-            conv.sendSession = function (session, text, attachmentIds, mode, signal, accept) {
-              const sid = session?.sessionId ?? null
-              const state = store.getState()
-              const stickyList = effectiveSticky(state, sid)
-              const oneShotList = store.getOneShot(sid)
-              const catalog = store.getCatalog(sid)
-              const catalogSet = catalog.phase === 'ready' ? new Set(catalog.skills.map(s => s.name)) : null
-              const finalText = buildSendText(text, stickyList, oneShotList, catalogSet)
-              const res = originalSend.call(this, session, finalText, attachmentIds, mode, signal, accept)
-              if (res && typeof res.then === 'function') {
-                return res.then(outcome => {
-                  if (outcome?.kind === 'success' && sid) {
-                    if (oneShotList.length > 0) store.clearOneShot(sid)
-                    store.markSessionDirty(sid)
-                  }
-                  return outcome
-                })
-              }
-              return res
-            }
-            patched = { conv, originalSend }
-            return true
-          }
-          let tries = 0
-          const timer = tryPatchSend() ? null : setInterval(() => {
-            if (typeof document !== 'undefined' && document.hidden) return
-            if (tryPatchSend() || ++tries >= SKILL_PATCH_MAX_RETRIES) clearInterval(timer)
-          }, SKILL_PATCH_RETRY_MS)
-          return () => {
-            if (timer) clearInterval(timer)
-            if (patched) {
-              patched.conv.sendSession = patched.originalSend
-              patched = null
-            }
-          }
-        }, 'cheat-sheet: sticky send hook')
-
-        // external: The host skill trigger can register after this plugin.
-        ctx.effect(() => {
-          let patched = null
-          const tryPatch = () => {
-            if (patched) return true
-            const src = ctx.inputTriggers.live?.sources?.find(s => s.trigger === '/' && s.name === SKILL_SOURCE)
-            if (!src) return false
-            const originalCandidates = src.candidates
-            const originalOnPick = src.onPick
-            src.candidates = async function (session, req) {
-              const query = req?.query ?? ''
-              const [rows, meta] = await Promise.all([
-                originalCandidates.call(this, session, req),
-                store.loadMenuMeta(),
-              ])
-              if (req?.signal?.aborted || !Array.isArray(rows)) return rows
-              let combined = rows
-              const trimmed = query.trim().toLowerCase()
-              if (trimmed && meta?.descriptions && Object.keys(meta.descriptions).length > 0) {
-                const existingNames = new Set(rows.map(r => r?.name))
-                const terms = trimmed.split(/\s+/u).filter(Boolean)
-                const hasNonAscii = /[^\x20-\x7e]/u.test(trimmed)
-                if (hasNonAscii || rows.length < 8) {
-                  try {
-                    const allRows = await originalCandidates.call(this, session, { ...req, query: '' })
-                    if (!req?.signal?.aborted && Array.isArray(allRows)) {
-                      const extras = allRows.filter(row => {
-                        if (!row?.name || existingNames.has(row.name)) return false
-                        const hay = `${row.name} ${meta.descriptions[row.name] ?? ''} ${row.description ?? ''}`.toLowerCase()
-                        return terms.every(term => hay.includes(term))
-                      })
-                      if (extras.length > 0) combined = [...rows, ...extras]
-                    }
-                  } catch {}
-                }
-              }
-              return sortSkillCandidates(combined, query, meta)
-                .map(row => enrichCandidateDescription(row, meta, t))
-            }
-            if (typeof originalOnPick === 'function') {
-              src.onPick = function (...args) {
-                store.markAllDirty()
-                return originalOnPick.apply(this, args)
-              }
-            }
-            patched = { src, originalCandidates, originalOnPick }
-            return true
-          }
-          let tries = 0
-          const timer = tryPatch() ? null : setInterval(() => {
-            if (typeof document !== 'undefined' && document.hidden) return
-            if (tryPatch() || ++tries >= SKILL_PATCH_MAX_RETRIES) clearInterval(timer)
-          }, SKILL_PATCH_RETRY_MS)
-          return () => {
-            if (timer) clearInterval(timer)
-            if (patched) {
-              patched.src.candidates = patched.originalCandidates
-              if (typeof patched.originalOnPick === 'function') patched.src.onPick = patched.originalOnPick
-              patched = null
-            }
-          }
-        }, 'cheat-sheet: / skill order')
       },
       _internal: { sortSkillCandidates, buildSendText, matchDraftSuggestions, effectiveSticky },
     }

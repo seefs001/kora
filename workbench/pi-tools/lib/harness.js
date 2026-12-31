@@ -1,31 +1,22 @@
-import { existsSync, realpathSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { ToolNotFoundError, SANDBOX_ESCALATION_SCHEMA_FIELDS } from '@deepseek-ai/dsh-tools'
+import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
+import Schema from '@deepseek-ai/schemastery'
+import { scopeOf, scopeChainOf, scopeTarget } from '@deepseek-ai/dsh-scope'
+import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
+import { z } from 'zod'
 
-const monorepoCliPkg = resolve(dirname(fileURLToPath(import.meta.url)), '../../../apps/cli/package.json')
-const anchor = process.env.DSH_INSTALL_DIR
-  ? join(process.env.DSH_INSTALL_DIR, 'package.json')
-  : (existsSync(monorepoCliPkg) ? monorepoCliPkg : process.argv[1])
-if (!anchor) throw new Error('Pi tools must run inside a DSH installation')
-const require = createRequire(realpathSync(anchor))
-// external: The source CLI uses tsx aliases. Loading lib/ alongside src/ creates a second DSH scope symbol.
-const load = process.argv[1]?.endsWith('.ts')
-  ? specifier => import(specifier)
-  : (specifier, resolveFrom = require) => import(pathToFileURL(resolveFrom.resolve(specifier)).href)
-const tools = await load('@deepseek-ai/dsh-tools')
-const pipeline = await load('@deepseek-ai/dsh-tools/pipeline')
-const schema = await load('@deepseek-ai/schemastery')
-const toolsRequire = createRequire(require.resolve('@deepseek-ai/dsh-tools/package.json'))
-const { scopeOf, scopeChainOf, scopeTarget } = await load('@deepseek-ai/dsh-scope', toolsRequire)
-const { appendPluginRecord, pluginRecordOf } = await load('@deepseek-ai/dsh-session-store')
-const projectionRequire = createRequire(require.resolve('@deepseek-ai/dsh-session-projection/package.json'))
-const { z } = await import(pathToFileURL(projectionRequire.resolve('zod')).href)
-
-export const { ToolExecutionPipeline } = pipeline
-export const { ToolNotFoundError } = tools
-export const Schema = schema.default
-export { z, scopeOf, scopeChainOf, scopeTarget, appendPluginRecord, pluginRecordOf }
+export {
+  ToolExecutionPipeline,
+  ToolNotFoundError,
+  SANDBOX_ESCALATION_SCHEMA_FIELDS,
+  Schema,
+  z,
+  scopeOf,
+  scopeChainOf,
+  scopeTarget,
+  appendPluginRecord,
+  pluginRecordOf,
+}
 
 export const DEFAULT_EXCLUDED_GLOBAL_TOOLS = [
   'read',

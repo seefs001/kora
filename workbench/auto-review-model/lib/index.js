@@ -1,11 +1,10 @@
-import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomBytes } from 'node:crypto'
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path'
 
 export const name = 'auto-review-model'
-export const inject = ['llm', 'storageDomain']
+export const inject = ['storageDomain']
 
 export const PURPOSE = 'auto-review'
 export const STATE_PATH = '/auto-review-model/state'
@@ -407,10 +406,7 @@ export function ruleModeOf(config) {
 
 export function apply(ctx, config) {
   const route = routeOf(config)
-  const prompt = promptOf(config)
   const ruleMode = ruleModeOf(config)
-  const rerouted = new WeakSet()
-  let warnedMissing = false
 
   const exportConfigMirrors = cfg => {
     const dir = join(getDshHomeDir(), 'ro', 'config', 'auto-review')
@@ -531,102 +527,126 @@ export function apply(ctx, config) {
     await exportSessionLogMirror(sessionId, next.entries)
   })
 
-  // external: DSH auto-review triggers llm/stream inside tools/pre-execute without passing callId
-  const pendingCall = new AsyncLocalStorage()
-  ctx.on('tools/pre-execute', async (exec, next) => {
-    const slot = { exec, sessionId: '', entry: undefined }
-    const decision = await pendingCall.run(slot, next)
-    const entry = slot.entry
-    const implied = entry?.status === 'ok' ? entry.decision : 'deny'
-    if (entry !== undefined && EFFECTIVE.includes(decision?.kind) && decision.kind !== implied) {
-      void settle(slot.sessionId, entry.id, decision.kind).catch(() => {})
+  // Passive observer of host experimental/auto-review durable records.
+  // Host AuxiliaryModel.bindSlot('auto-review') and packages/experimental/auto-review
+  // are the sole authorities for review model selection, prompt/tool protocol, and compaction.
+  const failedEntriesByMessage = new Map()
+  const recordHostAutoReview = (sessionId, event) => {
+    const data = event?.data
+    if (!data || typeof data !== 'object') return
+    const at = typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : Date.now()
+    if (data.kind === 'reviewed' && Array.isArray(data.calls)) {
+      const provider = typeof data.route?.provider === 'string' ? data.route.provider : ''
+      const model = typeof data.route?.model === 'string' ? data.route.model : ''
+      const effort = typeof data.route?.reasoningEffort === 'string' ? data.route.reasoningEffort : ''
+      for (const call of data.calls) {
+        if (!call || typeof call !== 'object') continue
+        const entry = normalizeEntry({
+          id: newEntryId(),
+          at,
+          ms: 0,
+          tool: typeof call.name === 'string' ? call.name : '',
+          mode: 'auto',
+          args: '',
+          provider,
+          model,
+          effort,
+          routed: false,
+          callId: typeof call.callId === 'string' ? call.callId : '',
+          rootCallId: typeof call.callId === 'string' ? call.callId : '',
+          status: 'ok',
+          risk: call.risk,
+          decision: call.outcome,
+          ...(typeof call.rationale === 'string' && call.rationale !== '' ? { reason: call.rationale } : {}),
+        })
+        if (entry) void append(sessionId, entry).catch(() => {})
+      }
+      return
     }
-    return decision
-  }, { prepend: true })
+    if (data.kind === 'exempt' && Array.isArray(data.calls)) {
+      for (const call of data.calls) {
+        if (!call || typeof call !== 'object') continue
+        const entry = normalizeEntry({
+          id: newEntryId(),
+          at,
+          ms: 0,
+          tool: typeof call.name === 'string' ? call.name : '',
+          mode: 'auto',
+          args: '',
+          provider: '',
+          model: '',
+          effort: '',
+          routed: false,
+          callId: typeof call.callId === 'string' ? call.callId : '',
+          rootCallId: typeof call.callId === 'string' ? call.callId : '',
+          status: 'ok',
+          risk: 'low',
+          decision: 'allow',
+          rule: 'applied',
+        })
+        if (entry) void append(sessionId, entry).catch(() => {})
+      }
+      return
+    }
+    if (data.kind === 'failed' && Array.isArray(data.calls)) {
+      const code = typeof data.failure?.code === 'string' ? data.failure.code : ''
+      const message = typeof data.failure?.message === 'string' ? data.failure.message : ''
+      const errText = `${code}${code && message ? ': ' : ''}${message}`.trim() || 'auto-review failed'
+      const ids = []
+      for (const call of data.calls) {
+        if (!call || typeof call !== 'object') continue
+        const id = newEntryId()
+        ids.push(id)
+        const entry = normalizeEntry({
+          id,
+          at,
+          ms: 0,
+          tool: typeof call.name === 'string' ? call.name : '',
+          mode: 'auto',
+          args: '',
+          provider: '',
+          model: '',
+          effort: '',
+          routed: false,
+          callId: typeof call.callId === 'string' ? call.callId : '',
+          rootCallId: typeof call.callId === 'string' ? call.callId : '',
+          status: 'error',
+          error: errText,
+        })
+        if (entry) void append(sessionId, entry).catch(() => {})
+      }
+      if (typeof data.message === 'string' && data.message !== '' && ids.length > 0) {
+        const key = `${sessionId}\0${data.message}`
+        failedEntriesByMessage.set(key, ids)
+        if (failedEntriesByMessage.size > MAX_ENTRIES) {
+          const oldest = failedEntriesByMessage.keys().next().value
+          if (oldest !== undefined) failedEntriesByMessage.delete(oldest)
+        }
+      }
+      return
+    }
+    if (data.kind === 'user-decision' && typeof data.message === 'string') {
+      const key = `${sessionId}\0${data.message}`
+      const ids = failedEntriesByMessage.get(key)
+      if (!ids) return
+      failedEntriesByMessage.delete(key)
+      const mapped = data.decision === 'allowed'
+        ? 'allow'
+        : data.decision === 'cancelled'
+          ? 'cancel'
+          : 'deny'
+      for (const id of ids) {
+        void settle(sessionId, id, mapped).catch(() => {})
+      }
+    }
+  }
 
-  ctx.on('llm/stream', (options, next) => {
-    if (options?.purpose !== PURPOSE || rerouted.has(options)) return next()
-    if (typeof options.system === 'string' && options.system !== '') observedDefaultPrompt = options.system
-    const sessionId = typeof options.sessionId === 'string' ? options.sessionId : ''
-    const extraRoots = []
-    if (sessionId) {
-      const seenRoots = new Set()
-      const addRoot = value => {
-        if (typeof value !== 'string' || !isAbsolute(value) || seenRoots.has(value)) return
-        seenRoots.add(value)
-        extraRoots.push(value)
-      }
-      const wsReg = ctx.get?.('workspaceRegistry')
-      if (typeof wsReg?.environments?.get === 'function') {
-        try {
-          const ws = typeof wsReg.resolveBySession === 'function'
-            ? wsReg.resolveBySession(sessionId)
-            : (wsReg.list?.() ?? []).find(item => Array.isArray(item?.sessionIds) && item.sessionIds.includes(sessionId))
-          const env = ws?.defaultEnvironmentId ? wsReg.environments.get(ws.defaultEnvironmentId) : null
-          const resources = Array.isArray(env?.resources) ? env.resources : []
-          for (const resource of resources) {
-            if (resource?.kind && resource.kind !== 'dir') continue
-            addRoot(resource?.path)
-          }
-        } catch {}
-      }
-      const lookup = globalThis[Symbol.for('dsh-plugins.workspace-projects.v1')]
-      if (typeof lookup === 'function') {
-        try {
-          const dirs = lookup(sessionId)
-          if (Array.isArray(dirs)) {
-            for (const dir of dirs) addRoot(dir)
-          }
-        } catch {}
-      }
-    }
-    const rule = ruleMode !== 'off' && ruleAllows(options.messages, extraRoots) ? (ruleMode === 'enforce' ? 'applied' : 'shadow') : undefined
-    let useRoute = rule === 'applied' ? undefined : route
-    if (useRoute !== undefined && !ctx.llm.listProviders().some(p => p.id === useRoute.provider)) {
-      if (!warnedMissing) {
-        warnedMissing = true
-        ctx.logger?.warn?.(`auto-review-model: provider "${useRoute.provider}" is not available; Auto review keeps the Session model`)
-      }
-      useRoute = undefined
-    } else warnedMissing = false
-    let stream
-    let sent = options
-    if (rule === 'applied') {
-      sent = {}
-      stream = ruleAllowStream()
-    } else if (useRoute === undefined && prompt === undefined) stream = next()
-    else {
-      // external: DSH llm/stream next() takes no args and auto-review freezes options, so re-dispatch via ctx.llm.stream
-      sent = reroute(options, useRoute, prompt)
-      rerouted.add(sent)
-      stream = ctx.llm.stream(sent)
-    }
-    if (sessionId === '') return stream
-    const started = Date.now()
-    const pending = pendingCallOf(options.messages)
-    const slot = pendingCall.getStore()
-    const call = slot?.exec !== undefined && slot.exec.name === pending.tool ? slot.exec : undefined
-    const base = {
-      callId: typeof call?.callId === 'string' ? call.callId : '',
-      rootCallId: typeof (call?.rootCallId ?? call?.callId) === 'string' ? (call.rootCallId ?? call.callId) : '',
-      id: newEntryId(),
-      at: started,
-      ...pending,
-      provider: sent.provider ?? '',
-      model: sent.model ?? '',
-      effort: typeof sent.reasoningEffort === 'string' ? sent.reasoningEffort : '',
-      routed: useRoute !== undefined,
-      ...(rule === undefined ? {} : { rule }),
-    }
-    return observeReview(stream, outcome => {
-      const entry = normalizeEntry({ ...base, ms: Date.now() - started, ...outcome })
-      if (call !== undefined && slot.entry === undefined) {
-        slot.entry = entry
-        slot.sessionId = sessionId
-      }
-      void append(sessionId, entry).catch(() => {})
-    })
-  }, { prepend: true })
+  ctx.on('session/event', (session, event) => {
+    if (event?.ignorable !== true || event?.type !== 'plugin:auto-review/review') return
+    const sessionId = typeof session?.id === 'string' ? session.id : ''
+    if (!isSessionId(sessionId)) return
+    recordHostAutoReview(sessionId, event)
+  })
 
   const rejected = (res, peer) => {
     if (peer?.principal?.kind === 'owner') return false

@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 
 export const EPHEMERAL_JOIN_TOKEN_TTL_MS = 300_000
 export const DEFAULT_IDLE_SLEEP_MS = 15 * 60 * 1000
@@ -6,10 +6,14 @@ export const DEFAULT_SANDBOX_TTL_MS = 30 * 60 * 1000
 export const DEFAULT_JOIN_TIMEOUT_MS = 30_000
 export const DEFAULT_SANDBOX_IMAGE = 'ghcr.io/deepseek-ai/dshd-lite:latest'
 export const DEFAULT_SANDBOX_TAGS = ['sandbox', 'linux', 'ephemeral']
-const DEFAULT_SWEEP_INTERVAL_MS = 30_000
-const MAX_ARCHIVED_HISTORY = 64
-const WELL_KNOWN_PROVIDER_IDS = ['default', 'docker', 'agent37', 'compute', 'e2b', 'modal', 'daytona', 'fly']
 const SAFE_MACHINE_ID_RE = /^mch_[a-z0-9][a-z0-9_-]{3,63}$/
+const VALID_DESTROY_REASONS = new Set([
+  'manual_destroy',
+  'idle_ttl',
+  'session_disposed',
+  'provider_failure',
+  'policy_revoked',
+])
 
 export function isSafeGitRef(value) {
   if (typeof value !== 'string' || value.length === 0 || value.length > 256) return false
@@ -72,11 +76,11 @@ const DAEMON_REGISTRY_FN_KEYS = [
 
 export function isSandboxProviderLike(value) {
   if (!value || typeof value !== 'object') return false
-  const create = readServiceProbe(value, 'create')
-  if (create === cordisDenied || typeof create !== 'function') return false
-  const destroy = readServiceProbe(value, 'destroy')
-  if (destroy === cordisDenied) return false
-  return typeof destroy === 'function'
+  for (const key of ['createSandbox', 'sleep', 'wake', 'destroy', 'listSandboxes']) {
+    const fn = readServiceProbe(value, key)
+    if (fn === cordisDenied || typeof fn !== 'function') return false
+  }
+  return true
 }
 
 export function isDaemonRegistryLike(value) {
@@ -91,36 +95,9 @@ export function resolveDaemonRegistry(ctx) {
   return isDaemonRegistryLike(svc) ? svc : null
 }
 
-export function resolveSandboxProvider(ctx, daemonRegistry = resolveDaemonRegistry(ctx), preferredProviderId = '') {
+export function resolveSandboxProvider(ctx) {
   const direct = getOptionalService(ctx, 'sandboxProvider')
-  if (isSandboxProviderLike(direct)) return direct
-  if (daemonRegistry) {
-    if (typeof daemonRegistry.getSandboxProvider === 'function') {
-      const candidates = []
-      if (typeof preferredProviderId === 'string' && preferredProviderId.trim()) {
-        candidates.push(preferredProviderId.trim())
-      }
-      for (const id of WELL_KNOWN_PROVIDER_IDS) {
-        if (!candidates.includes(id)) candidates.push(id)
-      }
-      for (const id of candidates) {
-        try {
-          const found = daemonRegistry.getSandboxProvider(id)
-          if (isSandboxProviderLike(found)) return found
-        } catch {}
-      }
-    }
-    if (typeof daemonRegistry.listSandboxProviders === 'function') {
-      try {
-        const listed = daemonRegistry.listSandboxProviders()
-        if (Array.isArray(listed)) {
-          const found = listed.find(item => isSandboxProviderLike(item))
-          if (found) return found
-        }
-      } catch {}
-    }
-  }
-  return null
+  return isSandboxProviderLike(direct) ? direct : null
 }
 
 function positiveMs(value, fallback) {
@@ -151,15 +128,17 @@ function normalizeTags(input) {
   return out
 }
 
-function normalizeMachineId(raw) {
-  const cleaned = cleanString(raw, 128)
-  if (cleaned && SAFE_MACHINE_ID_RE.test(cleaned)) return cleaned
-  return `mch_${randomBytes(12).toString('hex')}`
-}
-
-async function signPatchExportPolicy(registry, machineId, workspaceRoot) {
+async function signPolicyEnvelope(registry, {
+  machineId,
+  sessionId = 'compute-sandbox',
+  grantTier = 'read_only',
+  workspaceRoot,
+  writePaths = [],
+  allowNetwork = false,
+  ttlMs = 60_000,
+}) {
   if (!workspaceRoot || workspaceRoot === '/') {
-    throw new Error('Concrete repoPath is required to sign patch export policy envelope.')
+    throw new Error('Concrete workspaceRoot is required to sign Execution World policy envelope.')
   }
   const signer = typeof registry?.signPolicyEnvelope === 'function'
     ? registry.signPolicyEnvelope.bind(registry)
@@ -167,65 +146,68 @@ async function signPatchExportPolicy(registry, machineId, workspaceRoot) {
   if (!signer) return undefined
   return signer({
     machineId,
-    sessionId: 'compute-sandbox',
-    grantTier: 'read_only',
+    sessionId,
+    grantTier,
     workspaceRoot,
-    writePaths: [],
-    allowNetwork: false,
+    writePaths,
+    allowNetwork,
     nmemEnvScrub: { scrubKeys: ['NMEM_AGENT_ID'] },
-    ttlMs: 60_000,
-    expiresAtMs: Date.now() + 60_000,
+    ttlMs,
+    expiresAtMs: Date.now() + ttlMs,
   })
 }
 
-function normalizeHubUrl(raw) {
-  const cleaned = cleanString(raw, 512)
-  if (cleaned && /^https?:\/\//iu.test(cleaned)) return cleaned.replace(/\/+$/u, '')
-  return 'https://hub.local'
-}
+async function callDaemonRpc(registry, machineId, domain, method, params, options = {}) {
+  if (!registry) {
+    throw new Error(`DaemonRegistry is not available to invoke ${method} on ${machineId}.`)
+  }
+  const policyEnvelope = options.policyEnvelope
+    ?? (options.workspaceRoot
+      ? await signPolicyEnvelope(registry, {
+          machineId,
+          sessionId: options.sessionId ?? 'compute-sandbox',
+          grantTier: options.grantTier ?? 'read_only',
+          workspaceRoot: options.workspaceRoot,
+          writePaths: options.writePaths ?? [],
+          allowNetwork: options.allowNetwork ?? false,
+          ttlMs: options.timeoutMs ? Math.max(60_000, options.timeoutMs + 10_000) : 60_000,
+        })
+      : undefined)
 
-async function issueEphemeralJoinToken(daemonRegistry, {
-  machineId,
-  destroyEpoch,
-  hubUrl,
-  tags,
-  suggestedName,
-  explicitToken,
-}) {
-  if (typeof explicitToken === 'string' && explicitToken.trim()) {
-    return { token: explicitToken.trim(), hubUrl: normalizeHubUrl(hubUrl) }
+  if (typeof registry.invoke === 'function') {
+    const raw = await registry.invoke(machineId, method, params, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
+      ...(policyEnvelope ? { policyEnvelope } : {}),
+    })
+    return raw && typeof raw === 'object' && 'result' in raw ? raw.result : raw
   }
-  const tokenInput = {
-    kind: 'ephemeral',
-    preallocatedMachineId: machineId,
-    destroyEpoch,
-    ttlMs: EPHEMERAL_JOIN_TOKEN_TTL_MS,
-    defaultTags: tags,
-    ...(suggestedName ? { suggestedName } : {}),
-    ...(hubUrl ? { hubUrl } : {}),
+  if (typeof registry.dispatchRpc === 'function') {
+    const res = await registry.dispatchRpc(
+      machineId,
+      {
+        requestId: `compute_${randomUUID()}`,
+        domain,
+        method,
+        params,
+        ...(policyEnvelope ? { policyEnvelope } : {}),
+      },
+      options.signal,
+    )
+    if (res && typeof res === 'object' && res.ok === false) {
+      const msg = res.error?.message ?? `Execution World RPC ${method} failed.`
+      throw Object.assign(new Error(msg), { code: res.error?.code })
+    }
+    return res && typeof res === 'object' && 'result' in res ? res.result : res
   }
-  let issued = null
-  if (typeof daemonRegistry?.issuePairingToken === 'function') {
-    issued = await daemonRegistry.issuePairingToken(tokenInput)
-  } else if (typeof daemonRegistry?.issueEphemeralJoinToken === 'function') {
-    issued = await daemonRegistry.issueEphemeralJoinToken(tokenInput)
-  } else if (typeof daemonRegistry?.mintEphemeralJoinToken === 'function') {
-    issued = await daemonRegistry.mintEphemeralJoinToken(tokenInput)
+  if (typeof registry.rpc === 'function') {
+    const res = await registry.rpc(machineId, method, params, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(policyEnvelope ? { policyEnvelope } : {}),
+    })
+    return res && typeof res === 'object' && 'result' in res ? res.result : res
   }
-  const token = typeof issued === 'string'
-    ? issued.trim()
-    : (typeof issued?.token === 'string' ? issued.token.trim() : '')
-  if (!token) {
-    throw new Error('DaemonRegistry did not issue a 5-minute ephemeral DSH_JOIN_TOKEN.')
-  }
-  const resolvedHubUrl = normalizeHubUrl(
-    hubUrl
-      || issued?.payload?.hubUrl
-      || issued?.hubUrl
-      || (typeof daemonRegistry?.getHubUrl === 'function' ? daemonRegistry.getHubUrl() : '')
-      || process.env.DSH_HUB_URL,
-  )
-  return { token, hubUrl: resolvedHubUrl, tokenId: issued?.tokenId ?? null }
+  throw new Error(`DaemonRegistry exposes no RPC transport (invoke/dispatchRpc/rpc) for ${method}.`)
 }
 
 function extractPatchPayload(response) {
@@ -251,38 +233,42 @@ function isMachineOnline(machine) {
   return machine.status === 'online' || machine.online === true
 }
 
+function normalizeDestroyReason(raw) {
+  const cleaned = cleanString(raw ?? '', 64)
+  if (VALID_DESTROY_REASONS.has(cleaned)) return cleaned
+  return 'manual_destroy'
+}
+
 export function createSandboxBridge(ctx, options = {}) {
   const defaultProviderId = cleanString(options.providerId ?? '', 64)
-  const sandboxes = new Map()
-  const byInstanceId = new Map()
-  const destroyEpochs = new Map()
-  const archivedOrder = []
-  let unsubscribeMachineChange = null
-  let sweepTimer = null
   let disposed = false
 
   function currentDaemonRegistry() {
     return resolveDaemonRegistry(ctx)
   }
 
-  function currentProvider(preferredProviderId = defaultProviderId) {
-    return resolveSandboxProvider(ctx, currentDaemonRegistry(), preferredProviderId)
+  function currentProvider() {
+    return resolveSandboxProvider(ctx)
   }
 
-  function nextDestroyEpoch(machineId, floor = 0) {
-    const prev = destroyEpochs.get(machineId) ?? 0
-    const next = Math.max(prev, floor) + 1
-    destroyEpochs.set(machineId, next)
-    return next
-  }
-
-  function lookupRecord(idOrMachineId) {
+  function resolveSandboxRecord(provider, idOrMachineId) {
+    if (!provider) return null
     const key = cleanString(idOrMachineId, 200)
     if (!key) return null
-    const direct = sandboxes.get(key)
-    if (direct) return direct
-    const mapped = byInstanceId.get(key)
-    if (mapped) return sandboxes.get(mapped) ?? null
+    if (typeof provider.getSandbox === 'function') {
+      const direct = provider.getSandbox(key)
+      if (direct) return direct
+    }
+    const listed = typeof provider.listSandboxes === 'function' ? provider.listSandboxes() : []
+    for (const rec of Array.isArray(listed) ? listed : []) {
+      if (
+        rec?.sandboxId === key
+        || rec?.machineId === key
+        || rec?.providerRef?.instanceId === key
+      ) {
+        return rec
+      }
+    }
     return null
   }
 
@@ -290,12 +276,18 @@ export function createSandboxBridge(ctx, options = {}) {
     if (!record) return null
     const registry = currentDaemonRegistry()
     const machine = typeof registry?.getMachine === 'function' ? registry.getMachine(record.machineId) : undefined
+    const workspacePath = cleanString(record.workspacePath ?? '/workspace', 512) || '/workspace'
+    const archive = record.archive ?? null
+    const isOnline = isMachineOnline(machine) || record.state === 'running'
     return {
       mode: 'unified-dshd',
+      id: record.sandboxId,
+      sandboxId: record.sandboxId,
       state: record.state,
+      ...(record.vmStatus ? { vmStatus: record.vmStatus } : {}),
       machineId: record.machineId,
-      instanceId: record.providerRef?.instanceId ?? null,
-      providerId: record.providerRef?.providerId ?? null,
+      instanceId: record.providerRef?.instanceId ?? record.sandboxId,
+      providerId: record.providerRef?.providerId ?? record.providerId ?? null,
       region: record.providerRef?.region ?? null,
       destroyEpoch: record.destroyEpoch,
       idleSleepMs: record.idleSleepMs,
@@ -304,82 +296,20 @@ export function createSandboxBridge(ctx, options = {}) {
       ...(record.lastActivityAtMs !== undefined ? { lastActivityAtMs: record.lastActivityAtMs } : {}),
       ...(record.sleptAtMs !== undefined ? { sleptAtMs: record.sleptAtMs } : {}),
       ...(record.expiresAtMs !== undefined ? { expiresAtMs: record.expiresAtMs } : {}),
-      ...(record.archivedAtMs !== undefined ? { archivedAtMs: record.archivedAtMs } : {}),
-      ...(record.patchArtifactUri ? { patchArtifactUri: record.patchArtifactUri } : {}),
-      ...(record.finalHeadSha ? { finalHeadSha: record.finalHeadSha } : {}),
-      ...(record.archive ? { archive: record.archive } : {}),
-      ...(record.reason ? { reason: record.reason } : {}),
-      online: isMachineOnline(machine) || record.state === 'online',
-      machineStatus: machine?.status ?? (record.state === 'online' ? 'online' : record.state),
-      tags: record.tags,
-      repoPath: record.repoPath,
+      ...(record.destroyedAtMs !== undefined ? { destroyedAtMs: record.destroyedAtMs } : {}),
+      ...((archive?.archivedAtMs ?? record.destroyedAtMs) !== undefined
+        ? { archivedAtMs: archive?.archivedAtMs ?? record.destroyedAtMs }
+        : {}),
+      ...(archive?.patchFilePath ? { patchArtifactUri: archive.patchFilePath } : {}),
+      ...(archive?.headSha ? { finalHeadSha: archive.headSha } : {}),
+      ...(archive ? { archive } : {}),
+      ...(record.destroyReason ? { reason: record.destroyReason } : {}),
+      online: isOnline,
+      machineStatus: machine?.status ?? (record.state === 'running' ? 'online' : record.state),
+      tags: Array.isArray(machine?.tags) ? machine.tags : DEFAULT_SANDBOX_TAGS,
+      repoPath: workspacePath,
+      workspacePath,
     }
-  }
-
-  function markArchivedBound(machineId) {
-    const existingIdx = archivedOrder.indexOf(machineId)
-    if (existingIdx !== -1) archivedOrder.splice(existingIdx, 1)
-    archivedOrder.push(machineId)
-    while (archivedOrder.length > MAX_ARCHIVED_HISTORY) {
-      const oldest = archivedOrder.shift()
-      if (!oldest) break
-      const oldRec = sandboxes.get(oldest)
-      if (oldRec?.state === 'archived') {
-        if (oldRec.providerRef?.instanceId && byInstanceId.get(oldRec.providerRef.instanceId) === oldest) {
-          byInstanceId.delete(oldRec.providerRef.instanceId)
-        }
-        sandboxes.delete(oldest)
-      }
-    }
-  }
-
-  function hasActiveSandboxes() {
-    for (const rec of sandboxes.values()) {
-      if (rec.state !== 'archived') return true
-    }
-    return false
-  }
-
-  function stopSweepIfIdle() {
-    if (sweepTimer && !hasActiveSandboxes()) {
-      clearInterval(sweepTimer)
-      sweepTimer = null
-    }
-  }
-
-  function ensureMachineListener() {
-    if (disposed || unsubscribeMachineChange) return
-    const registry = currentDaemonRegistry()
-    if (typeof registry?.onMachineChange !== 'function') return
-    const unsub = registry.onMachineChange(event => {
-      if (disposed || !event?.machine?.machineId) return
-      const record = sandboxes.get(event.machine.machineId)
-      if (!record || record.state === 'harvesting' || record.state === 'archived') return
-      if (event.kind === 'revoked' || event.kind === 'archived') {
-        record.state = 'archived'
-        record.archivedAtMs = Date.now()
-        markArchivedBound(record.machineId)
-        stopSweepIfIdle()
-        return
-      }
-      if (isMachineOnline(event.machine)) {
-        const now = Date.now()
-        record.state = 'online'
-        record.lastActivityAtMs = now
-        record.expiresAtMs ??= now + record.ttlMs
-      }
-    })
-    if (typeof unsub === 'function') unsubscribeMachineChange = unsub
-  }
-
-  function ensureSweepTimer() {
-    if (disposed || sweepTimer) return
-    const intervalMs = positiveMs(options.sweepIntervalMs, DEFAULT_SWEEP_INTERVAL_MS)
-    sweepTimer = setInterval(() => {
-      if (disposed) return
-      void sweepExpired(Date.now()).catch(() => {})
-    }, intervalMs)
-    sweepTimer.unref?.()
   }
 
   async function waitForDaemonJoin(registry, machineId, timeoutMs, signal) {
@@ -424,152 +354,95 @@ export function createSandboxBridge(ctx, options = {}) {
 
   async function provision(specInput = {}, signal) {
     if (disposed) throw new Error('Sandbox bridge is disposed.')
-    const registry = currentDaemonRegistry()
-    const provider = currentProvider(specInput.providerId)
+    const provider = currentProvider()
     if (!provider) {
-      throw new Error('Core SandboxProvider is not mounted on this host.')
+      throw new Error('Core SandboxProvider (EphemeralSandboxManager) is not mounted on this host.')
     }
-    const machineId = normalizeMachineId(specInput.machineId)
-    const destroyEpoch = nextDestroyEpoch(machineId)
-    const idleSleepMs = positiveMs(specInput.idleSleepMs, DEFAULT_IDLE_SLEEP_MS)
-    const ttlMs = positiveMs(specInput.ttlMs, DEFAULT_SANDBOX_TTL_MS)
-    const tags = normalizeTags(specInput.tags)
+    const providerId = cleanString(specInput.providerId ?? defaultProviderId, 64) || undefined
     const imageRef = cleanString(specInput.imageRef, 256)
       || cleanString(process.env.DSH_SANDBOX_IMAGE, 256)
       || DEFAULT_SANDBOX_IMAGE
-    const repoPath = cleanString(specInput.repoPath ?? specInput.cwd ?? '/workspace', 512) || '/workspace'
-    const idleShutdownSec = Math.max(60, Math.ceil(idleSleepMs / 1000))
+    const workspacePath = cleanString(specInput.workspacePath ?? specInput.repoPath ?? specInput.cwd ?? '/workspace', 512) || '/workspace'
+    const explicitMachineId = cleanString(specInput.machineId, 128)
+    const machineId = explicitMachineId && SAFE_MACHINE_ID_RE.test(explicitMachineId) ? explicitMachineId : undefined
+    const idleSleepMs = specInput.idleSleepMs !== undefined
+      ? positiveMs(specInput.idleSleepMs, DEFAULT_IDLE_SLEEP_MS)
+      : undefined
+    const ttlMs = specInput.ttlMs !== undefined
+      ? positiveMs(specInput.ttlMs, DEFAULT_SANDBOX_TTL_MS)
+      : undefined
+    const tags = specInput.tags !== undefined ? normalizeTags(specInput.tags) : undefined
+    const hubUrl = cleanString(specInput.hubUrl, 512) || undefined
 
-    const { token, hubUrl } = await issueEphemeralJoinToken(registry, {
-      machineId,
-      destroyEpoch,
-      hubUrl: specInput.hubUrl,
-      tags,
-      suggestedName: cleanString(specInput.name ?? specInput.suggestedName ?? '', 64) || undefined,
-      explicitToken: specInput.joinToken,
-    })
-
-    const joinEnv = {
-      DSH_HUB_URL: hubUrl,
-      DSH_JOIN_TOKEN: token,
-      DSH_DAEMON_MODE: 'ephemeral',
-      DSH_IDLE_SHUTDOWN_SEC: String(idleShutdownSec),
-      DSH_MACHINE_TAGS: tags.join(','),
-    }
-
-    const createSpec = {
-      machineId,
-      destroyEpoch,
+    const spec = {
+      ...(providerId ? { providerId } : {}),
       imageRef,
-      joinEnv,
-      idleSleepMs,
-      ttlMs,
+      ...(machineId ? { machineId } : {}),
+      workspacePath,
+      ...(hubUrl ? { hubUrl } : {}),
+      ...(idleSleepMs !== undefined ? { idleSleepMs } : {}),
+      ...(ttlMs !== undefined ? { ttlMs } : {}),
       ...(typeof specInput.cpuMillis === 'number' && Number.isFinite(specInput.cpuMillis) && specInput.cpuMillis > 0
         ? { cpuMillis: Math.floor(specInput.cpuMillis) }
         : {}),
       ...(typeof specInput.memoryMiB === 'number' && Number.isFinite(specInput.memoryMiB) && specInput.memoryMiB > 0
         ? { memoryMiB: Math.floor(specInput.memoryMiB) }
         : {}),
+      ...(tags ? { tags } : {}),
       ...(specInput.labels && typeof specInput.labels === 'object' ? { labels: specInput.labels } : {}),
+      ...(specInput.permissionCeiling ? { permissionCeiling: specInput.permissionCeiling } : {}),
     }
 
-    const createdAtMs = Date.now()
-    const record = {
-      state: 'provisioning',
-      machineId,
-      providerRef: null,
-      providerId: provider.providerId || cleanString(specInput.providerId, 64) || 'sandbox',
-      destroyEpoch,
-      idleSleepMs,
-      ttlMs,
-      createdAtMs,
-      lastActivityAtMs: createdAtMs,
-      expiresAtMs: createdAtMs + ttlMs,
-      tags,
-      repoPath,
-      archive: null,
-    }
-    sandboxes.set(machineId, record)
-    ensureMachineListener()
+    let record = await provider.createSandbox(spec)
 
-    let providerRef
-    try {
-      providerRef = await provider.create(createSpec)
-    } catch (error) {
-      sandboxes.delete(machineId)
-      throw error
-    }
-
-    const normalizedRef = {
-      providerId: cleanString(providerRef?.providerId, 64) || record.providerId,
-      instanceId: cleanString(providerRef?.instanceId ?? providerRef?.id, 200) || machineId,
-      ...(cleanString(providerRef?.region, 64) ? { region: cleanString(providerRef.region, 64) } : {}),
-    }
-    record.providerRef = normalizedRef
-    record.providerId = normalizedRef.providerId
-    byInstanceId.set(normalizedRef.instanceId, machineId)
-
-    const currentMachine = typeof registry?.getMachine === 'function' ? registry.getMachine(machineId) : undefined
-    if (isMachineOnline(currentMachine)) {
-      record.state = 'online'
-      record.lastActivityAtMs = Date.now()
-    } else if (specInput.waitForJoin === true) {
+    if (specInput.waitForJoin === true) {
+      const registry = currentDaemonRegistry()
       const joined = await waitForDaemonJoin(
         registry,
-        machineId,
+        record.machineId,
         positiveMs(specInput.joinTimeoutMs, DEFAULT_JOIN_TIMEOUT_MS),
         signal,
       )
-      if (joined && record.state === 'provisioning') {
-        record.state = 'online'
-        record.lastActivityAtMs = Date.now()
+      if (joined) {
+        if (typeof provider.markRunning === 'function' && record.state === 'provisioning') {
+          try {
+            record = provider.markRunning(record.sandboxId, record.destroyEpoch)
+          } catch {}
+        }
+        record = resolveSandboxRecord(provider, record.sandboxId) ?? record
       }
     }
 
-    ensureSweepTimer()
     return publicSnapshot(record)
   }
 
   async function idleSleep(idOrMachineId) {
-    const record = lookupRecord(idOrMachineId)
+    const provider = currentProvider()
+    if (!provider) throw new Error('Core SandboxProvider is not mounted on this host.')
+    const record = resolveSandboxRecord(provider, idOrMachineId)
     if (!record) throw new Error(`Unknown ephemeral sandbox: ${idOrMachineId}`)
-    if (record.state === 'harvesting' || record.state === 'archived') {
-      throw new Error(`Sandbox ${record.machineId} is already ${record.state}.`)
-    }
-    if (record.state === 'idle_sleeping') return publicSnapshot(record)
-    const provider = currentProvider(record.providerId)
-    if (provider?.supportsPauseResume && typeof provider.pause === 'function' && record.providerRef) {
-      await provider.pause(record.providerRef, record.destroyEpoch)
-    }
-    record.state = 'idle_sleeping'
-    record.sleptAtMs = Date.now()
-    return publicSnapshot(record)
+    const slept = await provider.sleep(record.sandboxId)
+    return publicSnapshot(slept)
   }
 
   async function resume(idOrMachineId) {
-    const record = lookupRecord(idOrMachineId)
+    const provider = currentProvider()
+    if (!provider) throw new Error('Core SandboxProvider is not mounted on this host.')
+    const record = resolveSandboxRecord(provider, idOrMachineId)
     if (!record) throw new Error(`Unknown ephemeral sandbox: ${idOrMachineId}`)
-    if (record.state === 'harvesting' || record.state === 'archived') {
-      throw new Error(`Sandbox ${record.machineId} is already ${record.state}.`)
-    }
-    const provider = currentProvider(record.providerId)
-    if (record.state === 'idle_sleeping' && typeof provider?.resume === 'function' && record.providerRef) {
-      await provider.resume(record.providerRef, record.destroyEpoch)
-    }
-    record.state = 'online'
-    record.lastActivityAtMs = Date.now()
-    delete record.sleptAtMs
-    return publicSnapshot(record)
+    const woken = await provider.wake(record.sandboxId)
+    return publicSnapshot(woken)
   }
 
   async function exportPatchArchive(idOrMachineId, archiveOpts = {}, signal) {
-    const record = lookupRecord(idOrMachineId)
+    const provider = currentProvider()
+    const record = resolveSandboxRecord(provider, idOrMachineId)
     const machineId = record?.machineId ?? cleanString(idOrMachineId, 128)
     if (!machineId || !SAFE_MACHINE_ID_RE.test(machineId)) {
-      throw new Error('Valid machineId is required for patch archive export.')
+      throw new Error('Valid machineId or sandboxId is required for patch archive export.')
     }
     const registry = currentDaemonRegistry()
-    const repoPath = cleanString(archiveOpts.repoPath ?? record?.repoPath ?? '/workspace', 512) || '/workspace'
+    const repoPath = cleanString(archiveOpts.repoPath ?? record?.workspacePath ?? '/workspace', 512) || '/workspace'
     if (repoPath === '/') {
       throw new Error('Concrete repoPath is required for patch archive export.')
     }
@@ -585,188 +458,119 @@ export function createSandboxBridge(ctx, options = {}) {
       ...(baseRef ? { baseRef } : {}),
       priority: 'background',
     }
-    let response = null
-    if (typeof registry?.dispatchRpc === 'function') {
-      const policyEnvelope = await signPatchExportPolicy(registry, machineId, repoPath)
-      response = await registry.dispatchRpc(
-        machineId,
-        {
-          requestId: `patch_${randomUUID()}`,
-          domain: 'git',
-          method: 'git.patchExport',
-          params,
-          ...(policyEnvelope ? { policyEnvelope } : {}),
-        },
-        signal,
-      )
-    } else if (typeof registry?.invoke === 'function') {
-      const policyEnvelope = await signPatchExportPolicy(registry, machineId, repoPath)
-      response = await registry.invoke(machineId, 'git.patchExport', params, {
-        signal,
-        ...(policyEnvelope ? { policyEnvelope } : {}),
-      })
-    } else if (typeof registry?.rpc === 'function') {
-      const policyEnvelope = await signPatchExportPolicy(registry, machineId, repoPath)
-      response = await registry.rpc(machineId, 'git.patchExport', params, {
-        signal,
-        ...(policyEnvelope ? { policyEnvelope } : {}),
-      })
-    } else {
-      const provider = currentProvider(record?.providerId)
-      if (typeof provider?.exportPatch === 'function' && record?.providerRef) {
-        response = await provider.exportPatch(record.providerRef, params)
-      }
-    }
+
+    // Fail-closed: archive export errors MUST propagate (never silently swallowed).
+    const response = await callDaemonRpc(registry, machineId, 'git', 'git.patchExport', params, {
+      signal,
+      workspaceRoot: repoPath,
+      grantTier: 'read_only',
+      writePaths: [],
+      allowNetwork: false,
+    })
 
     const extracted = extractPatchPayload(response)
-    const destroyEpoch = record?.destroyEpoch ?? (destroyEpochs.get(machineId) ?? 1)
+    const destroyEpoch = record?.destroyEpoch ?? 1
     let patchArtifactUri = extracted.patchArtifactUri
     const dshFs = getOptionalService(ctx, 'dshFs')
     if (!patchArtifactUri && extracted.patch && archiveOpts.persistToDshFs !== false && typeof dshFs?.commitWrite === 'function') {
-      if (!SAFE_MACHINE_ID_RE.test(machineId)) {
-        throw new Error('Invalid machineId for patch archive URI.')
-      }
       const candidateUri = `dshfs://fs/compute/archives/${machineId}-e${destroyEpoch}.patch`
       try {
         await dshFs.commitWrite(candidateUri, extracted.patch)
-        patchArtifactUri = candidateUri
-      } catch {}
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        throw new Error(`ArchiveBeforeDestroy barrier failed: could not persist patch archive to ${candidateUri}: ${msg}`)
+      }
+      patchArtifactUri = candidateUri
     }
-    const result = {
-      ok: response !== null,
+
+    return {
+      ok: true,
+      ...(record?.sandboxId ? { sandboxId: record.sandboxId } : {}),
       machineId,
-      instanceId: record?.providerRef?.instanceId ?? null,
+      instanceId: record?.providerRef?.instanceId ?? record?.sandboxId ?? null,
       destroyEpoch,
       patch: extracted.patch,
       bytes: Buffer.byteLength(extracted.patch, 'utf8'),
       ...(extracted.finalHeadSha ? { finalHeadSha: extracted.finalHeadSha } : {}),
       ...(patchArtifactUri ? { patchArtifactUri } : {}),
     }
-    if (record) {
-      record.archive = result
-      if (result.finalHeadSha) record.finalHeadSha = result.finalHeadSha
-      if (result.patchArtifactUri) record.patchArtifactUri = result.patchArtifactUri
-    }
-    return result
   }
 
   async function destroy(idOrMachineId, destroyOpts = {}, signal) {
-    const record = lookupRecord(idOrMachineId)
+    const provider = currentProvider()
+    if (!provider) throw new Error('Core SandboxProvider is not mounted on this host.')
+    const key = cleanString(idOrMachineId, 200)
+    if (!key) throw new Error('Sandbox identifier is required.')
+
+    const record = resolveSandboxRecord(provider, key)
     if (!record) {
-      const key = cleanString(idOrMachineId, 200)
-      if (!key) throw new Error('Sandbox identifier is required.')
       const registry = currentDaemonRegistry()
       const machine = typeof registry?.getMachine === 'function' ? registry.getMachine(key) : null
       if (machine && machine.lifecycle !== 'ephemeral') {
         throw new Error(`Refusing to destroy non-ephemeral machine "${key}".`)
       }
-      const isEphemeralMachine = Boolean(machine && machine.lifecycle === 'ephemeral')
-      const provider = currentProvider(destroyOpts.providerId)
-      const fenceEpoch = nextDestroyEpoch(key)
-      let archive = null
-      if (destroyOpts.skipArchive !== true && registry && isEphemeralMachine) {
-        try {
-          archive = await exportPatchArchive(key, destroyOpts, signal)
-        } catch {}
-      }
-      if (isEphemeralMachine && typeof registry?.revokeMachine === 'function') {
-        await registry.revokeMachine(key, destroyOpts.reason ?? 'manual_destroy').catch(() => {})
-      }
-      if (provider && destroyOpts.providerRef) {
-        await provider.destroy(destroyOpts.providerRef, fenceEpoch)
-      }
-      return {
-        destroyed: key,
-        machineId: key,
-        destroyEpoch: fenceEpoch,
-        state: 'archived',
-        revoked: isEphemeralMachine,
-        archivedAtMs: Date.now(),
-        ...(archive ? { archive } : {}),
-      }
+      throw new Error(`Unknown ephemeral sandbox: ${key}`)
     }
 
-    if (record.state === 'archived') {
+    if (record.state === 'destroyed') {
       return {
-        destroyed: record.providerRef?.instanceId ?? record.machineId,
+        destroyed: record.providerRef?.instanceId ?? record.sandboxId,
         alreadyArchived: true,
         ...publicSnapshot(record),
       }
     }
 
-    const reason = cleanString(destroyOpts.reason ?? 'manual_destroy', 64) || 'manual_destroy'
-    const fenceEpoch = nextDestroyEpoch(record.machineId, record.destroyEpoch)
-    record.destroyEpoch = fenceEpoch
-    record.state = 'harvesting'
-    record.reason = reason
-    record.startedAtMs = Date.now()
-
-    let archive = null
-    let archiveError = null
-    if (destroyOpts.skipArchive !== true) {
-      try {
-        archive = await exportPatchArchive(
-          record.machineId,
-          {
-            repoPath: destroyOpts.repoPath ?? record.repoPath,
-            baseRef: destroyOpts.baseRef,
-            persistToDshFs: destroyOpts.persistToDshFs,
-          },
-          signal,
-        )
-      } catch (error) {
-        archiveError = error instanceof Error ? error.message : String(error)
-      }
-    }
-
+    const reason = normalizeDestroyReason(destroyOpts.reason)
     const registry = currentDaemonRegistry()
-    if (typeof registry?.revokeMachine === 'function') {
-      await registry.revokeMachine(record.machineId, reason).catch(() => {})
+    const machine = typeof registry?.getMachine === 'function' ? registry.getMachine(record.machineId) : undefined
+    const dshFs = getOptionalService(ctx, 'dshFs')
+    const hasExplicitArchiveOpts = Boolean(destroyOpts.baseRef || destroyOpts.repoPath)
+    const shouldPreExportToDshFs = destroyOpts.skipArchive !== true
+      && (hasExplicitArchiveOpts || (isMachineOnline(machine) && destroyOpts.persistToDshFs !== false && typeof dshFs?.commitWrite === 'function'))
+
+    // Enforce ArchiveBeforeDestroy barrier: any archive export or DSH-FS persist failure
+    // aborts teardown immediately and never proceeds to provider.destroy().
+    let preArchive = null
+    if (shouldPreExportToDshFs) {
+      preArchive = await exportPatchArchive(
+        record.sandboxId,
+        {
+          repoPath: destroyOpts.repoPath ?? record.workspacePath,
+          baseRef: destroyOpts.baseRef,
+          persistToDshFs: destroyOpts.persistToDshFs,
+        },
+        signal,
+      )
     }
 
-    const provider = currentProvider(record.providerId)
-    if (provider && record.providerRef) {
-      await provider.destroy(record.providerRef, fenceEpoch)
-    }
-
-    record.state = 'archived'
-    record.archivedAtMs = Date.now()
-    markArchivedBound(record.machineId)
-    stopSweepIfIdle()
+    // Delegate atomic ArchiveBeforeDestroy + lease/machine revocation + provider teardown
+    // directly to core EphemeralSandboxManager (`ctx.sandboxProvider.destroy`).
+    const destroyedRecord = await provider.destroy(record.sandboxId, reason)
+    const archive = preArchive ?? destroyedRecord.archive ?? null
 
     return {
-      destroyed: record.providerRef?.instanceId ?? record.machineId,
-      ...publicSnapshot(record),
+      destroyed: destroyedRecord.providerRef?.instanceId ?? destroyedRecord.sandboxId,
+      ...publicSnapshot(destroyedRecord),
       ...(archive ? { archive } : {}),
-      ...(archiveError ? { archiveError } : {}),
     }
   }
 
   async function sweepExpired(nowMs = Date.now()) {
     if (disposed) return []
-    const actions = []
-    const records = Array.from(sandboxes.values())
-    for (const record of records) {
-      if (record.state === 'harvesting' || record.state === 'archived') continue
-      if (typeof record.expiresAtMs === 'number' && nowMs >= record.expiresAtMs) {
-        actions.push(destroy(record.machineId, { reason: 'idle_ttl' }).catch(() => null))
-      } else if (
-        record.state === 'online'
-        && typeof record.lastActivityAtMs === 'number'
-        && nowMs - record.lastActivityAtMs >= record.idleSleepMs
-      ) {
-        actions.push(idleSleep(record.machineId).catch(() => null))
-      }
+    const provider = currentProvider()
+    if (typeof provider?.manager?.checkIdleAndTtl === 'function') {
+      return provider.manager.checkIdleAndTtl(nowMs)
     }
-    return Promise.all(actions)
+    return []
   }
 
   async function inspect(idOrMachineId) {
-    const record = lookupRecord(idOrMachineId)
+    const provider = currentProvider()
+    if (!provider) throw new Error('Core SandboxProvider is not mounted on this host.')
+    const record = resolveSandboxRecord(provider, idOrMachineId)
     if (!record) throw new Error(`Unknown ephemeral sandbox: ${idOrMachineId}`)
-    const provider = currentProvider(record.providerId)
     let providerState = null
-    if (typeof provider?.inspect === 'function' && record.providerRef) {
+    if (typeof provider.inspect === 'function' && record.providerRef) {
       providerState = await provider.inspect(record.providerRef)
     }
     return {
@@ -776,15 +580,154 @@ export function createSandboxBridge(ctx, options = {}) {
   }
 
   function touch(idOrMachineId) {
-    const record = lookupRecord(idOrMachineId)
-    if (!record || record.state === 'harvesting' || record.state === 'archived') return
-    record.lastActivityAtMs = Date.now()
+    const provider = currentProvider()
+    const record = resolveSandboxRecord(provider, idOrMachineId)
+    if (!record || record.state === 'archiving' || record.state === 'destroyed') return
+    if (typeof provider?.recordActivity === 'function') {
+      try {
+        provider.recordActivity(record.sandboxId)
+      } catch {}
+    }
   }
 
-  function list() {
+  function createRemote(idOrMachineId, remoteOpts = {}) {
+    const provider = currentProvider()
+    const record = resolveSandboxRecord(provider, idOrMachineId)
+    const machineId = record?.machineId ?? cleanString(idOrMachineId, 128)
+    const sandboxId = record?.sandboxId ?? machineId
+    const workspaceRoot = cleanString(remoteOpts.workspaceRoot ?? record?.workspacePath ?? '/workspace', 512) || '/workspace'
+    const sessionId = cleanString(remoteOpts.sessionId ?? 'compute-sandbox', 128) || 'compute-sandbox'
+
+    const invoke = async (domain, method, params, opts = {}) => {
+      const registry = currentDaemonRegistry()
+      touch(sandboxId)
+      return callDaemonRpc(registry, machineId, domain, method, params, {
+        sessionId,
+        workspaceRoot,
+        ...opts,
+      })
+    }
+
+    return {
+      redact: value => (typeof value === 'string' ? value : ''),
+      async ls(path) {
+        const res = await invoke('fs', 'fs.listDir', { path }, {
+          grantTier: 'read_only',
+          writePaths: [],
+          allowNetwork: false,
+        })
+        const rawEntries = Array.isArray(res?.entries) ? res.entries : (Array.isArray(res) ? res : [])
+        const sorted = [...rawEntries].sort((a, b) => {
+          const aDir = (a?.kind ?? a?.type) === 'directory' ? 0 : 1
+          const bDir = (b?.kind ?? b?.type) === 'directory' ? 0 : 1
+          if (aDir !== bDir) return aDir - bDir
+          return String(a?.name ?? '').localeCompare(String(b?.name ?? ''))
+        })
+        return {
+          entries: sorted.slice(0, 200).map(row => ({
+            name: String(row?.name ?? ''),
+            type: row?.kind ?? row?.type ?? 'file',
+            size: typeof row?.sizeBytes === 'number' ? row.sizeBytes : (typeof row?.size === 'number' ? row.size : 0),
+          })),
+          truncated: sorted.length > 200,
+        }
+      },
+      async read(path, opts = {}) {
+        const maxBytes = Number.isInteger(opts?.maxBytes) && opts.maxBytes > 0 ? opts.maxBytes : 65536
+        const res = await invoke('fs', 'fs.readFile', { path, maxBytes }, {
+          grantTier: 'read_only',
+          writePaths: [],
+          allowNetwork: false,
+        })
+        if (typeof res === 'string') {
+          return { text: res, bytes: Buffer.byteLength(res, 'utf8'), truncated: false, binary: false, redacted: false, redactionCount: 0 }
+        }
+        const text = typeof res?.content === 'string'
+          ? res.content
+          : (typeof res?.text === 'string' ? res.text : '')
+        const bytes = typeof res?.sizeBytes === 'number'
+          ? res.sizeBytes
+          : (typeof res?.bytes === 'number' ? res.bytes : Buffer.byteLength(text, 'utf8'))
+        const binary = Boolean(res?.binary || res?.isBinary)
+        const truncated = Boolean(res?.truncated) || bytes > maxBytes
+        return { text, bytes, truncated, binary, redacted: false, redactionCount: 0 }
+      },
+      async write(path, content) {
+        await invoke('fs', 'fs.writeFile', { path, content }, {
+          grantTier: 'workspace_write',
+          writePaths: [workspaceRoot],
+          allowNetwork: false,
+        })
+      },
+      async mkdir(path) {
+        await invoke('fs', 'fs.mkdir', { path, recursive: true }, {
+          grantTier: 'workspace_write',
+          writePaths: [workspaceRoot],
+          allowNetwork: false,
+        })
+      },
+      async exec(command, timeout = 60_000) {
+        const res = await invoke('subprocess', 'subprocess.exec', {
+          command: '/bin/sh',
+          args: ['-lc', command],
+          cwd: workspaceRoot,
+          timeoutMs: timeout,
+        }, {
+          grantTier: 'workspace_write',
+          writePaths: [workspaceRoot],
+          allowNetwork: true,
+          timeoutMs: timeout,
+        })
+        return {
+          stdout: typeof res?.stdout === 'string' ? res.stdout : '',
+          stderr: typeof res?.stderr === 'string' ? res.stderr : '',
+          exitCode: typeof res?.exitCode === 'number' ? res.exitCode : (res?.exitCode === null ? 1 : 0),
+        }
+      },
+      async start(command) {
+        const res = await invoke('jobs', 'jobs.start', {
+          command: '/bin/sh',
+          args: ['-lc', command],
+          cwd: workspaceRoot,
+        }, {
+          grantTier: 'workspace_write',
+          writePaths: [workspaceRoot],
+          allowNetwork: true,
+        })
+        const jobId = cleanString(res?.jobId ?? res?.id ?? '', 128)
+        if (!jobId) throw new Error('Remote daemon did not return a jobId from jobs.start.')
+        return jobId
+      },
+      async process(jobId, stop) {
+        if (stop) {
+          await invoke('jobs', 'jobs.kill', { jobId }, {
+            grantTier: 'workspace_write',
+            writePaths: [workspaceRoot],
+            allowNetwork: false,
+          }).catch(() => {})
+        }
+        const listed = await invoke('jobs', 'jobs.list', {}, {
+          grantTier: 'read_only',
+          writePaths: [],
+          allowNetwork: false,
+        })
+        const jobs = Array.isArray(listed?.jobs) ? listed.jobs : (Array.isArray(listed) ? listed : [])
+        const found = jobs.find(j => j?.jobId === jobId || j?.id === jobId)
+        return {
+          status: found?.status ?? (stop ? 'stopped' : 'unknown'),
+          exitCode: found?.exitCode ?? null,
+          stopRequested: Boolean(stop),
+        }
+      },
+    }
+  }
+
+  function list(filter) {
+    const provider = currentProvider()
     const items = []
     const seenMachines = new Set()
-    for (const record of sandboxes.values()) {
+    const managed = typeof provider?.listSandboxes === 'function' ? provider.listSandboxes(filter) : []
+    for (const record of Array.isArray(managed) ? managed : []) {
       seenMachines.add(record.machineId)
       items.push(publicSnapshot(record))
     }
@@ -795,7 +738,9 @@ export function createSandboxBridge(ctx, options = {}) {
         if (!machine?.machineId || seenMachines.has(machine.machineId)) continue
         items.push({
           mode: 'unified-dshd',
-          state: isMachineOnline(machine) ? 'online' : (machine.status ?? 'offline'),
+          id: machine.machineId,
+          sandboxId: machine.machineId,
+          state: isMachineOnline(machine) ? 'running' : (machine.status ?? 'offline'),
           machineId: machine.machineId,
           instanceId: machine.machineId,
           providerId: 'dshd',
@@ -803,35 +748,39 @@ export function createSandboxBridge(ctx, options = {}) {
           online: isMachineOnline(machine),
           machineStatus: machine.status ?? 'unknown',
           tags: Array.isArray(machine.tags) ? machine.tags : ['ephemeral'],
+          repoPath: '/workspace',
+          workspacePath: '/workspace',
         })
       }
     }
     return items
   }
 
-  function isAvailable(preferredProviderId = defaultProviderId) {
-    return Boolean(currentProvider(preferredProviderId))
+  function isAvailable() {
+    return Boolean(currentProvider())
   }
 
-  function getStatus(preferredProviderId = defaultProviderId) {
+  function getStatus() {
     const registry = currentDaemonRegistry()
-    const provider = currentProvider(preferredProviderId)
+    const provider = currentProvider()
+    const all = typeof provider?.listSandboxes === 'function' ? provider.listSandboxes() : []
+    const active = typeof provider?.listSandboxes === 'function' ? provider.listSandboxes({ activeOnly: true }) : []
     return {
       available: Boolean(provider),
       hasSandboxProvider: Boolean(provider),
       hasDaemonRegistry: Boolean(registry),
       providerId: provider?.providerId ?? null,
       supportsPauseResume: Boolean(provider?.supportsPauseResume),
-      activeCount: [...sandboxes.values()].filter(rec => rec.state !== 'archived').length,
-      totalTracked: sandboxes.size,
+      activeCount: Array.isArray(active) ? active.length : 0,
+      totalTracked: Array.isArray(all) ? all.length : 0,
     }
   }
 
   return {
     isAvailable,
     getStatus,
-    has: idOrMachineId => Boolean(lookupRecord(idOrMachineId)),
-    get: idOrMachineId => publicSnapshot(lookupRecord(idOrMachineId)),
+    has: idOrMachineId => Boolean(resolveSandboxRecord(currentProvider(), idOrMachineId)),
+    get: idOrMachineId => publicSnapshot(resolveSandboxRecord(currentProvider(), idOrMachineId)),
     list,
     provision,
     idleSleep,
@@ -841,20 +790,9 @@ export function createSandboxBridge(ctx, options = {}) {
     inspect,
     touch,
     sweepExpired,
+    createRemote,
     dispose() {
       disposed = true
-      if (sweepTimer) {
-        clearInterval(sweepTimer)
-        sweepTimer = null
-      }
-      if (typeof unsubscribeMachineChange === 'function') {
-        try { unsubscribeMachineChange() } catch {}
-        unsubscribeMachineChange = null
-      }
-      sandboxes.clear()
-      byInstanceId.clear()
-      destroyEpochs.clear()
-      archivedOrder.length = 0
     },
   }
 }

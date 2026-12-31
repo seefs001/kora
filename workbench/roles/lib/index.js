@@ -407,7 +407,7 @@ export function applyOp(library, op, now = Date.now()) {
   }
 }
 
-export function renderRolePrompt(role) {
+export function renderRolePrompt(role, rolesRoot = join(getDshHomeDir(), 'fs', 'roles')) {
   if (!role) return ''
   const title = `${role.icon ? `${role.icon} ` : ''}${role.name}`
   const lines = [
@@ -417,7 +417,17 @@ export function renderRolePrompt(role) {
     role.prompt.trim(),
   ]
   if (role.skills.length > 0) {
-    lines.push('', `Skills that come with this role (load them with the \`skill\` tool when relevant): ${role.skills.map(s => s.name).join(', ')}.`)
+    const skillLines = role.skills.map(s => {
+      const skillPath = role.id ? join(rolesRoot, role.id, 'skills', s.name, 'SKILL.md') : null
+      return skillPath
+        ? `- \`${s.name}\`: ${s.description} (file: \`${skillPath}\`)`
+        : `- \`${s.name}\`: ${s.description}`
+    })
+    lines.push(
+      '',
+      'Skills that come with this role (load them with the `skill` tool — or `dsh_tools` `skill` via `dsh_mcp`/`dsh_codemode` in ACP sessions — or read their `SKILL.md` file directly when relevant):',
+      ...skillLines,
+    )
   }
   if (role.localSkills?.length) {
     lines.push('', `Local skill references for this role: ${role.localSkills.join(', ')}. Load these by name with the skill tool when relevant, using the current session's skill catalog. These are references, not copies; if a referenced skill is absent from that catalog, report it as unavailable rather than inventing its instructions. Other session skills remain available.`)
@@ -504,6 +514,7 @@ export function apply(ctx) {
 
   const applyExternalMutation = async (mutate, meta = {}) => {
     if (closed) return false
+    const prevSessions = sessions
     const result = mutate(library, sessions)
     if (!result?.changed) return false
     const nextLibrary = result.library ?? library
@@ -520,6 +531,23 @@ export function apply(ctx) {
     library = nextLibrary
     sessions = nextSessions
     refreshSkills()
+    if (nextSessions !== prevSessions) {
+      const switched = []
+      for (const [sid, nextSel] of nextSessions) {
+        const prevRoleId = prevSessions.get(sid)?.roleId ?? null
+        const nextRoleId = nextSel?.roleId ?? null
+        if (prevRoleId !== nextRoleId) switched.push([sid, nextRoleId])
+      }
+      for (const [sid, prevSel] of prevSessions) {
+        if (!nextSessions.has(sid) && prevSel?.roleId) {
+          switched.push([sid, null])
+        }
+      }
+      for (const [sid, nextRoleId] of switched) {
+        const nextRole = nextRoleId === null ? null : library.roles.find(r => r.id === nextRoleId) ?? null
+        injectRoleNotice(sid, nextRole)
+      }
+    }
     broadcast()
     bus.emitChange({ mount: 'roles', rev: meta.rev ?? ++mountRev, ...(meta.path ? { path: meta.path } : {}) })
     return true
@@ -602,39 +630,72 @@ export function apply(ctx) {
     return roleId === undefined ? undefined : currentLibrary().roles.find(r => r.id === roleId)
   }
 
-  const providers = new Map()
-  const skillKey = sessionId => {
-    const role = roleOfSession(sessionId)
-    return role?.skills.length ? JSON.stringify([role.id, role.name, role.skills]) : ''
-  }
-  const refreshSkills = () => {
-    for (const [agent, entry] of providers) {
-      const key = skillKey(agent.session.id)
-      if (key === entry.key) continue
-      entry.key = key
-      entry.control?.invalidate()
+  const sessionIdOfLookup = options => {
+    if (!options || typeof options !== 'object') return undefined
+    if (typeof options.sessionId === 'string' && options.sessionId) return options.sessionId
+    const scope = options.scope
+    if (scope && typeof scope === 'object') {
+      if (typeof scope.session?.id === 'string' && scope.session.id) return scope.session.id
+      if (typeof scope.id === 'string' && scope.id) return scope.id
     }
+    return undefined
   }
 
-  const providerFor = agent => ({
+  let skillProviderControl = null
+  let lastSkillFingerprint = ''
+  const computeSkillFingerprint = () => {
+    const activeEntries = []
+    const rolesById = new Map(currentLibrary().roles.map(r => [r.id, r]))
+    for (const [sid, sel] of sessions) {
+      const role = rolesById.get(sel.roleId)
+      if (!role?.skills.length) continue
+      activeEntries.push([sid, role.id, role.name, role.skills])
+    }
+    activeEntries.sort((a, b) => a[0].localeCompare(b[0]))
+    return JSON.stringify([registeredRoot, activeEntries])
+  }
+  const refreshSkills = () => {
+    const nextFingerprint = computeSkillFingerprint()
+    if (nextFingerprint === lastSkillFingerprint) return
+    lastSkillFingerprint = nextFingerprint
+    skillProviderControl?.invalidate()
+  }
+
+  // Register on the global skill layer and filter by `options.scope` / `options.sessionId`
+  // so `SKILL_RANK = 250` participates in same-layer ranking with `skill-filesystem`
+  // (project skills 100/200 outrank role skills 250, which outrank user/bundled skills 400+).
+  const globalRoleSkillProvider = {
     name: PROVIDER_NAME,
-    async list() {
-      const role = roleOfSession(agent.session.id)
-      if (!role) return []
-      return role.skills.map(skill => ({
-        name: skill.name,
-        description: skill.description,
-        ...(skill.whenToUse ? { whenToUse: skill.whenToUse } : {}),
-        invocation: { modelInvocable: true, userInvocable: true },
-        source: 'role',
-        provider: PROVIDER_NAME,
-        resourceBase: { kind: 'opaque', description: `role "${role.name}" (dsh-roles); this skill has no files` },
-        rank: SKILL_RANK,
-        locator: { roleId: role.id, name: skill.name },
-      }))
+    async list(options) {
+      try { await ready } catch { return [] }
+      if (closed) return []
+      const sessionId = sessionIdOfLookup(options)
+      if (!sessionId) return []
+      const role = roleOfSession(sessionId)
+      if (!role?.skills.length) return []
+      return role.skills.map(skill => {
+        const skillDir = join(registeredRoot, role.id, 'skills', skill.name)
+        const skillPath = join(skillDir, 'SKILL.md')
+        return {
+          name: skill.name,
+          description: skill.description,
+          ...(skill.whenToUse ? { whenToUse: skill.whenToUse } : {}),
+          invocation: { modelInvocable: true, userInvocable: true },
+          source: 'role',
+          provider: PROVIDER_NAME,
+          path: skillPath,
+          resourceBase: { kind: 'directory', path: skillDir },
+          rank: SKILL_RANK,
+          locator: { sessionId, roleId: role.id, name: skill.name },
+        }
+      })
     },
-    async get(candidate) {
-      const role = roleOfSession(agent.session.id)
+    async get(candidate, options) {
+      try { await ready } catch { return undefined }
+      if (closed) return undefined
+      const sessionId = sessionIdOfLookup(options) ?? candidate.locator?.sessionId
+      if (!sessionId) return undefined
+      const role = roleOfSession(sessionId)
       const skill = role?.id === candidate.locator?.roleId ? role.skills.find(s => s.name === candidate.name) : undefined
       if (!skill) return undefined
       return {
@@ -644,34 +705,20 @@ export function apply(ctx) {
         invocation: candidate.invocation,
         source: 'role',
         provider: PROVIDER_NAME,
+        ...(candidate.path ? { path: candidate.path } : {}),
         resourceBase: candidate.resourceBase,
         content: skill.content,
       }
     },
-  })
+  }
 
-  ctx.inject(['agents', 'skills'], scope => {
-    const install = agent => {
-      if (providers.has(agent)) return
-      const entry = { fiber: undefined, control: undefined, key: skillKey(agent.session.id) }
-      providers.set(agent, entry)
-      entry.fiber = agent.ctx.inject(['skills'], agentScope => {
-        agentScope.skills.registerProvider(control => {
-          entry.control = control
-          return providerFor(agent)
-        })
-      })
-    }
-    const uninstall = agent => {
-      const entry = providers.get(agent)
-      if (!entry) return
-      providers.delete(agent)
-      entry.fiber?.dispose().catch(error => ctx.logger?.warn?.(`roles: skill provider cleanup failed: ${error?.message ?? error}`))
-    }
-    for (const agent of scope.agents.list()) install(agent)
-    scope.on('agent/created', ({ agent }) => { install(agent) })
-    scope.on('agent/disposed', ({ agent }) => { uninstall(agent) })
-    scope.effect(() => () => { for (const agent of providers.keys()) uninstall(agent) }, 'roles: skill providers')
+  ctx.inject(['skills'], scope => {
+    if (typeof scope.skills?.registerProvider !== 'function') return
+    scope.skills.registerProvider(control => {
+      skillProviderControl = control
+      lastSkillFingerprint = computeSkillFingerprint()
+      return globalRoleSkillProvider
+    })
   })
 
   const injectRoleNotice = (sessionId, role) => {
@@ -722,19 +769,54 @@ export function apply(ctx) {
     retirement: 'No active session role is selected. Earlier role instructions no longer apply.',
     text: ({ agent, scope }) => {
       const sessionId = (agent ?? scope)?.session?.id
-      return typeof sessionId === 'string' ? renderRolePrompt(roleOfSession(sessionId)) : ''
+      return typeof sessionId === 'string' ? renderRolePrompt(roleOfSession(sessionId), registeredRoot) : ''
     },
   })
 
-  ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
+  ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
+    try { await ready } catch {}
     const assembly = await next()
     const section = assembly?.sections?.find(entry => entry.name === 'roles:active-role')
     if (section && !section.retire) {
+      const sessionId = (context?.agent ?? context?.scope)?.session?.id
+      if (typeof sessionId === 'string') {
+        section.text = renderRolePrompt(roleOfSession(sessionId), registeredRoot)
+      }
       section.replacement = section.text.trim()
         ? 'The active session role changed. Follow the updated role instructions below.'
         : 'No active session role is selected. Earlier role instructions no longer apply.'
     }
     return assembly
+  })
+
+  ctx.on('workspace/session-deleted', request => {
+    const ids = (Array.isArray(request?.sessionIds) ? request.sessionIds : [])
+      .filter(id => typeof id === 'string' && id.trim())
+      .map(id => id.trim())
+    if (ids.length === 0 || closed) return
+    void enqueue(async () => {
+      if (closed) return
+      const domain = await ready
+      const table = domain.table('sessions')
+      const hadAny = ids.some(id => sessions.has(id) || table.get(id) !== undefined)
+      if (hadAny) {
+        await table.deleteMany(ids)
+        sessions = new Map(table.entries())
+      }
+      await fsStore.syncOpChanges({
+        prevLibrary: library,
+        nextLibrary: library,
+        select: null,
+        prunedSessionIds: ids,
+      })
+      if (hadAny) {
+        refreshSkills()
+        broadcast()
+        bus.emitChange({ mount: 'roles', rev: ++mountRev })
+      }
+    }).catch(error => {
+      ctx.logger?.warn?.(`roles: session deletion cleanup failed: ${error?.message ?? error}`)
+    })
   })
 
   ctx.on('agent/pre-step', async ({ signal }, next) => {

@@ -43,8 +43,45 @@ async function inputOf(req) {
   return JSON.parse(Buffer.concat(chunks).toString())
 }
 
+const MAX_SSE_CLIENTS = 64
+const SSE_HEARTBEAT_MS = 25_000
+
 function routes(ctx, info) {
+  const sseClients = new Set()
+  let eventSeq = 0
+
+  function broadcast(payload) {
+    if (sseClients.size === 0) return
+    const frame = `id: ${++eventSeq}\nevent: change\ndata: ${JSON.stringify(payload)}\n\n`
+    for (const res of [...sseClients]) {
+      if (res.writableEnded || res.destroyed) {
+        sseClients.delete(res)
+        continue
+      }
+      try { res.write(frame) } catch { sseClients.delete(res) }
+    }
+  }
+
   ctx.inject(['webServer', 'connection'], scope => {
+    const heartbeat = setInterval(() => {
+      for (const res of [...sseClients]) {
+        if (res.writableEnded || res.destroyed) {
+          sseClients.delete(res)
+          continue
+        }
+        try { res.write(': keep-alive\n\n') } catch { sseClients.delete(res) }
+      }
+    }, SSE_HEARTBEAT_MS)
+    heartbeat.unref?.()
+
+    scope.effect(() => () => {
+      clearInterval(heartbeat)
+      for (const res of [...sseClients]) {
+        try { res.end() } catch {}
+      }
+      sseClients.clear()
+    })
+
     scope.effect(() => scope.webServer.register({
       kind: 'exact', path: '/artifacts/op',
       async handler(req, res, peer) {
@@ -66,19 +103,66 @@ function routes(ctx, info) {
         }
       },
     }))
+
+    scope.effect(() => scope.webServer.register({
+      kind: 'exact', path: '/artifacts/events',
+      async handler(req, res, peer) {
+        if (peer?.principal?.kind !== 'owner') {
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(peer ? 403 : 401, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+            res.end('{}')
+          }
+          return
+        }
+        if (req.method !== 'GET') {
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(405, { allow: 'GET' })
+            res.end()
+          }
+          return
+        }
+        if (sseClients.size >= MAX_SSE_CLIENTS) {
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+            res.end(JSON.stringify({ error: 'Too many event streams' }))
+          }
+          return
+        }
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
+          'x-accel-buffering': 'no',
+        })
+        res.write('event: ready\ndata: {"ok":true}\n\n')
+        sseClients.add(res)
+        const cleanup = () => { sseClients.delete(res) }
+        req.on('close', cleanup)
+        res.on('close', cleanup)
+        res.on('error', cleanup)
+      },
+    }))
   })
+
+  return { broadcast }
 }
 
 export async function apply(ctx) {
   const origin = trustedOrigin(process.env.SEEFS_ARTIFACTS_ORIGIN || process.env.SEEFS_ARTIFACTS_URL || 'http://127.0.0.1:3173')
   const history = await links(ctx, origin)
-  const mcp = connect(ctx, origin, { onSubmitted: event => history.markSubmitted(event) })
+  let notifyClients = () => {}
+  const mcp = connect(ctx, origin, {
+    onSubmitted: async event => {
+      const changed = await history.markSubmitted(event)
+      if (!changed) notifyClients({ kind: 'submitted', ...event })
+    },
+  })
   registerSkills(ctx, origin, mcp)
   ctx.effect(() => ctx.commands.register({
     definitionId: 'dsh-artifacts/open', name: 'artifact', description: '打开交付记录或指定作品',
     input: { hint: '作品 ID 或链接（可选）' }, recordInput: false, handler: ({ rawInput }) => open(origin, rawInput),
   }))
-  routes(ctx, async ({ action, sessionId, id, key }) => {
+  const { broadcast } = routes(ctx, async ({ action, sessionId, id, key }) => {
     if (action === 'info') {
       const scope = await contextFor(ctx, sessionId, { lenient: true })
       const { session, project, recent } = await history.listRowsBundle(scope)
@@ -98,6 +182,8 @@ export async function apply(ctx) {
     }
     throw new Error('Unknown action or undeclared data source')
   })
+  notifyClients = broadcast
+  ctx.effect(() => history.subscribe(event => broadcast(event)))
 
   async function present(scope, input) {
     const { id, rev, taskId, entityId, mode, sources: requested } = input

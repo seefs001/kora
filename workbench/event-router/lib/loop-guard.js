@@ -10,6 +10,7 @@ export const TERMINAL_DEDUPE_TTL_MS = 600_000
 export const DEDUPE_MAX_ENTRIES = 500
 export const ENTITY_COOLDOWN_WINDOW_MS = 300_000
 export const ENTITY_COOLDOWN_MAX_WEBHOOKS = 2
+export const CAUSAL_CORRELATION_TTL_MS = 3 * 60 * 1000
 export const CORRELATION_TTL_MS = 24 * 60 * 60 * 1000
 export const CORRELATION_MAX_ENTRIES = 500
 export const DISPATCH_GRANT_TTL_MS = 30_000
@@ -51,6 +52,47 @@ function setLru(map, key, value, max) {
   }
 }
 
+function collectEntityKeys({ entityKey = null, taskId = null, sessionId = null, artifactId = null, entityRef = null } = {}) {
+  const out = new Set()
+  const add = key => {
+    const cleaned = cleanStr(key)
+    if (cleaned && cleaned !== 'global') out.add(cleaned)
+  }
+  add(entityKey)
+  if (cleanStr(taskId)) add(`task:${cleanStr(taskId)}`)
+  if (cleanStr(sessionId)) add(`session:${cleanStr(sessionId)}`)
+  if (cleanStr(artifactId)) add(`artifact:${cleanStr(artifactId)}`)
+  if (entityRef && typeof entityRef === 'object') {
+    if (cleanStr(entityRef.sessionId)) add(`session:${cleanStr(entityRef.sessionId)}`)
+    add(entityKeyOf(entityRef))
+    if (cleanStr(entityRef.taskId)) add(`task:${cleanStr(entityRef.taskId)}`)
+    if (cleanStr(entityRef.artifactId)) add(`artifact:${cleanStr(entityRef.artifactId)}`)
+    const kind = cleanStr(entityRef.kind).toLowerCase()
+    if (cleanStr(entityRef.id)) {
+      if (!kind || kind === 'task') add(`task:${cleanStr(entityRef.id)}`)
+      else add(`${kind}:${cleanStr(entityRef.id)}`)
+    }
+    if (cleanStr(entityRef.identifier) && (!kind || kind === 'task')) {
+      add(`task:${cleanStr(entityRef.identifier)}`)
+    }
+  }
+  return [...out]
+}
+
+const HUMAN_ORIGINS = new Set(['owner', 'human', 'user', 'local'])
+const EXTERNAL_SOURCES = new Set(['grok-bot', 'paseo-hub', 'webhook', 'external'])
+
+function isIndependentHumanTurnStart(envelope) {
+  if (envelope?.type !== 'session.turn.start') return false
+  if (cleanStr(envelope.correlationId) || cleanStr(envelope.causationId)) return false
+  if (envelope.entityRef?.isDispatched === true) return false
+  const source = cleanStr(envelope.source).toLowerCase()
+  if (EXTERNAL_SOURCES.has(source)) return false
+  const explicitOrigin = cleanStr(envelope.payload?.origin).toLowerCase()
+  if (explicitOrigin && !HUMAN_ORIGINS.has(explicitOrigin)) return false
+  return true
+}
+
 export function createLoopGuard(options = {}) {
   const nowFn = typeof options.now === 'function' ? options.now : () => Date.now()
   const dedupeTtlMs = typeof options.dedupeTtlMs === 'number' && options.dedupeTtlMs > 0
@@ -65,6 +107,12 @@ export function createLoopGuard(options = {}) {
   const cooldownMax = typeof options.cooldownMax === 'number' && options.cooldownMax > 0
     ? options.cooldownMax
     : ENTITY_COOLDOWN_MAX_WEBHOOKS
+  const causalCorrelationTtlMs = typeof options.causalCorrelationTtlMs === 'number' && options.causalCorrelationTtlMs > 0
+    ? options.causalCorrelationTtlMs
+    : CAUSAL_CORRELATION_TTL_MS
+  const correlationTtlMs = typeof options.correlationTtlMs === 'number' && options.correlationTtlMs > 0
+    ? options.correlationTtlMs
+    : CORRELATION_TTL_MS
   const getPolicy = typeof options.getPolicy === 'function' ? options.getPolicy : null
   const resolveMaxHop = () => {
     const raw = getPolicy?.()?.maxHop
@@ -88,6 +136,8 @@ export function createLoopGuard(options = {}) {
   const entityWebhookTimes = new Map()
   const correlationsById = new Map()
   const correlationsByEntity = new Map()
+  const terminalCorrelationsById = new Map()
+  const terminalCorrelationsByEntity = new Map()
   const dispatchGrants = new Map()
   let disposed = false
 
@@ -205,6 +255,12 @@ export function createLoopGuard(options = {}) {
     for (const [key, entry] of correlationsByEntity) {
       if (entry.expiresAt <= now) correlationsByEntity.delete(key)
     }
+    for (const [key, entry] of terminalCorrelationsById) {
+      if (entry.expiresAt <= now) terminalCorrelationsById.delete(key)
+    }
+    for (const [key, entry] of terminalCorrelationsByEntity) {
+      if (entry.expiresAt <= now) terminalCorrelationsByEntity.delete(key)
+    }
   }
 
   const getModeState = () => ({ ...modeState })
@@ -262,53 +318,103 @@ export function createLoopGuard(options = {}) {
     sessionId = null,
     artifactId = null,
     entityKey = null,
+    entityRef = null,
   } = {}) => {
     const now = nowFn()
-    if (correlationsById.size >= CORRELATION_MAX_ENTRIES) pruneCorrelations(now)
+    if (
+      correlationsById.size >= CORRELATION_MAX_ENTRIES
+      || correlationsByEntity.size >= CORRELATION_MAX_ENTRIES
+      || terminalCorrelationsById.size >= CORRELATION_MAX_ENTRIES
+      || terminalCorrelationsByEntity.size >= CORRELATION_MAX_ENTRIES
+    ) {
+      pruneCorrelations(now)
+    }
     const corrId = cleanStr(correlationId)
     const normalizedHop = typeof hop === 'number' && Number.isInteger(hop) && hop >= 0 ? hop : 0
-    const record = {
+    const normalizedOrigin = cleanStr(origin) || 'grok-bot'
+    const normalizedCausationId = cleanStr(causationId) || null
+    const keys = collectEntityKeys({ entityKey, taskId, sessionId, artifactId, entityRef })
+    const causalRecord = {
       correlationId: corrId || null,
-      causationId: cleanStr(causationId) || null,
+      causationId: normalizedCausationId,
       hop: normalizedHop,
-      origin: cleanStr(origin) || 'grok-bot',
-      expiresAt: now + CORRELATION_TTL_MS,
+      origin: normalizedOrigin,
+      entityKeys: keys,
+      expiresAt: now + causalCorrelationTtlMs,
     }
-    if (corrId) setLru(correlationsById, corrId, record, CORRELATION_MAX_ENTRIES)
-    const keys = [
-      cleanStr(entityKey),
-      cleanStr(taskId) ? `task:${cleanStr(taskId)}` : '',
-      cleanStr(sessionId) ? `session:${cleanStr(sessionId)}` : '',
-      cleanStr(artifactId) ? `artifact:${cleanStr(artifactId)}` : '',
-    ].filter(Boolean)
+    const terminalRecord = {
+      correlationId: corrId || null,
+      causationId: normalizedCausationId,
+      origin: normalizedOrigin,
+      entityKeys: keys,
+      expiresAt: now + correlationTtlMs,
+    }
+    if (corrId) {
+      setLru(correlationsById, corrId, causalRecord, CORRELATION_MAX_ENTRIES)
+      setLru(terminalCorrelationsById, corrId, terminalRecord, CORRELATION_MAX_ENTRIES)
+    }
     for (const k of keys) {
-      setLru(correlationsByEntity, k, record, CORRELATION_MAX_ENTRIES)
+      setLru(correlationsByEntity, k, causalRecord, CORRELATION_MAX_ENTRIES)
+      setLru(terminalCorrelationsByEntity, k, terminalRecord, CORRELATION_MAX_ENTRIES)
     }
-    return record
+    return causalRecord
   }
 
-  const lookupCorrelation = ({ correlationId = null, entityRef = null } = {}) => {
+  const lookupInMaps = (byId, byEntity, { correlationId = null, entityRef = null } = {}) => {
     const now = nowFn()
     const corrId = cleanStr(correlationId)
     if (corrId) {
-      const hit = correlationsById.get(corrId)
+      const hit = byId.get(corrId)
       if (hit && hit.expiresAt > now) return hit
-      if (hit) correlationsById.delete(corrId)
+      if (hit) byId.delete(corrId)
     }
     if (entityRef && typeof entityRef === 'object') {
-      const candidates = [
-        cleanStr(entityRef.sessionId) ? `session:${cleanStr(entityRef.sessionId)}` : '',
-        entityKeyOf(entityRef),
-        cleanStr(entityRef.id) ? `task:${cleanStr(entityRef.id)}` : '',
-        cleanStr(entityRef.taskId) ? `task:${cleanStr(entityRef.taskId)}` : '',
-      ].filter(Boolean)
+      const candidates = collectEntityKeys({ entityRef })
       for (const key of candidates) {
-        const hit = correlationsByEntity.get(key)
+        const hit = byEntity.get(key)
         if (hit && hit.expiresAt > now) return hit
-        if (hit) correlationsByEntity.delete(key)
+        if (hit) byEntity.delete(key)
       }
     }
     return null
+  }
+
+  const lookupCorrelation = ({ correlationId = null, entityRef = null, scope = 'causal' } = {}) => {
+    if (scope === 'terminal') {
+      return lookupInMaps(terminalCorrelationsById, terminalCorrelationsByEntity, { correlationId, entityRef })
+    }
+    return lookupInMaps(correlationsById, correlationsByEntity, { correlationId, entityRef })
+  }
+
+  const lookupTerminalCorrelation = ({ correlationId = null, entityRef = null } = {}) => (
+    lookupInMaps(terminalCorrelationsById, terminalCorrelationsByEntity, { correlationId, entityRef })
+  )
+
+  const clearEntityCorrelation = target => {
+    const keys = typeof target === 'string'
+      ? collectEntityKeys({ entityKey: target })
+      : collectEntityKeys(target && ('entityRef' in target || 'taskId' in target || 'sessionId' in target || 'artifactId' in target || 'entityKey' in target)
+          ? { ...target, entityRef: target.entityRef ?? target }
+          : { entityRef: target })
+    if (keys.length === 0) return 0
+    let cleared = 0
+    for (const map of [correlationsByEntity, terminalCorrelationsByEntity]) {
+      for (const key of keys) {
+        const existing = map.get(key)
+        if (!existing) continue
+        map.delete(key)
+        cleared += 1
+        if (Array.isArray(existing.entityKeys)) {
+          for (const siblingKey of existing.entityKeys) {
+            if (siblingKey !== key && map.get(siblingKey) === existing) {
+              map.delete(siblingKey)
+              cleared += 1
+            }
+          }
+        }
+      }
+    }
+    return cleared
   }
 
   const resolveIncomingHop = ({ hop, correlationId = null, entityRef = null } = {}) => {
@@ -343,15 +449,26 @@ export function createLoopGuard(options = {}) {
     return { allowed: true, count: active.length, limit: cooldownMax }
   }
 
-  const evaluate = (envelope, evaluatedAttention) => {
-    const tracked = lookupCorrelation({
+  const evaluate = (envelope, evaluatedAttention, options = {}) => {
+    const deferWebhookCooldown = options?.deferWebhookCooldown === true
+    if (isIndependentHumanTurnStart(envelope)) {
+      clearEntityCorrelation(envelope.entityRef)
+    }
+    const causalTracked = lookupCorrelation({
       correlationId: envelope.correlationId,
       entityRef: envelope.entityRef,
     })
-    const effectiveHop = Math.max(envelope.hop ?? 0, tracked?.hop ?? 0)
-    const effectiveCorrelationId = envelope.correlationId || tracked?.correlationId || null
-    const effectiveCausationId = envelope.causationId || tracked?.causationId || null
-    const origin = cleanStr(envelope.payload?.origin) || tracked?.origin || (envelope.source === 'grok-bot' ? 'grok-bot' : null)
+    const isTerminal = TERMINAL_EVENT_TYPES.has(envelope.type)
+    const terminalTracked = isTerminal
+      ? lookupTerminalCorrelation({
+          correlationId: envelope.correlationId,
+          entityRef: envelope.entityRef,
+        })
+      : null
+    const effectiveHop = Math.max(envelope.hop ?? 0, causalTracked?.hop ?? 0)
+    const effectiveCorrelationId = envelope.correlationId || causalTracked?.correlationId || terminalTracked?.correlationId || null
+    const effectiveCausationId = envelope.causationId || causalTracked?.causationId || terminalTracked?.causationId || null
+    const origin = cleanStr(envelope.payload?.origin) || causalTracked?.origin || (envelope.source === 'grok-bot' ? 'grok-bot' : null)
     const enriched = withEnvelopeUpdates(envelope, {
       hop: effectiveHop,
       correlationId: effectiveCorrelationId,
@@ -359,7 +476,6 @@ export function createLoopGuard(options = {}) {
       attention: evaluatedAttention,
     })
 
-    const isTerminal = TERMINAL_EVENT_TYPES.has(enriched.type)
     const isHealthOrMode = enriched.type === 'router.mode.changed' || enriched.type === 'router.webhook.health'
 
     if (!isHealthOrMode && checkDedupe(enriched.dedupeKey, isTerminal)) {
@@ -435,13 +551,18 @@ export function createLoopGuard(options = {}) {
       const isWake = evaluatedAttention === 'wake_owner'
       const allowExec = evaluatedAttention === 'auto_exec'
       let deliverWebhook = isWake
+      let webhookCooldownDeferred = false
       const finalAttention = evaluatedAttention
       let reason = isWake ? 'mode_quiet_wake' : 'mode_quiet_suppressed'
-      if (deliverWebhook) {
-        const cd = checkEntityWebhookCooldown(entityKeyOf(enriched.entityRef))
-        if (!cd.allowed) {
-          deliverWebhook = false
-          reason = 'entity_cooldown_exceeded'
+      if (deliverWebhook && !isHealthOrMode) {
+        if (deferWebhookCooldown) {
+          webhookCooldownDeferred = true
+        } else {
+          const cd = checkEntityWebhookCooldown(entityKeyOf(enriched.entityRef))
+          if (!cd.allowed) {
+            deliverWebhook = false
+            reason = 'entity_cooldown_exceeded'
+          }
         }
       }
       return {
@@ -451,23 +572,29 @@ export function createLoopGuard(options = {}) {
         reason,
         deliverBark: isWake,
         deliverWebhook,
+        webhookCooldownDeferred,
         allowAutoExec: allowExec,
         hopLimitReached: false,
       }
     }
 
     const wantBark = evaluatedAttention === 'wake_owner'
-    const isGrokTerminalCallback = isTerminal && (origin === 'grok-bot' || Boolean(tracked))
+    const isGrokTerminalCallback = isTerminal && (origin === 'grok-bot' || Boolean(causalTracked) || Boolean(terminalTracked))
     let deliverWebhook = wantBark || (evaluatedAttention === 'digest' && isGrokTerminalCallback)
+    let webhookCooldownDeferred = false
     let finalAttention = evaluatedAttention
     let reason = 'ok'
 
     if (deliverWebhook && !isHealthOrMode) {
-      const cd = checkEntityWebhookCooldown(entityKeyOf(enriched.entityRef))
-      if (!cd.allowed) {
-        deliverWebhook = false
-        reason = 'entity_cooldown_exceeded'
-        if (!wantBark) finalAttention = 'digest'
+      if (deferWebhookCooldown) {
+        webhookCooldownDeferred = true
+      } else {
+        const cd = checkEntityWebhookCooldown(entityKeyOf(enriched.entityRef))
+        if (!cd.allowed) {
+          deliverWebhook = false
+          reason = 'entity_cooldown_exceeded'
+          if (!wantBark) finalAttention = 'digest'
+        }
       }
     }
 
@@ -478,6 +605,7 @@ export function createLoopGuard(options = {}) {
       reason,
       deliverBark: wantBark,
       deliverWebhook,
+      webhookCooldownDeferred,
       allowAutoExec: evaluatedAttention === 'auto_exec',
       hopLimitReached: false,
     }
@@ -489,6 +617,8 @@ export function createLoopGuard(options = {}) {
     setMode,
     registerCorrelation,
     lookupCorrelation,
+    lookupTerminalCorrelation,
+    clearEntityCorrelation,
     resolveIncomingHop,
     checkDedupe,
     checkEntityWebhookCooldown,
@@ -503,6 +633,7 @@ export function createLoopGuard(options = {}) {
         mode: modeState.mode,
         dedupeEntries: dedupeCache.size,
         correlationEntries: correlationsById.size,
+        terminalCorrelationEntries: terminalCorrelationsById.size,
         cooldownEntities: entityWebhookTimes.size,
         pendingDispatchGrants: dispatchGrants.size,
       }

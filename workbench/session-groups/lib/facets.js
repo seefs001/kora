@@ -293,7 +293,7 @@ async function scanBoardFacets(dshHome, fileCache) {
   }
 }
 
-async function scanRolesFacets(dshHome) {
+async function scanRolesFacets(dshHome, sessionIds = []) {
   const rolesDir = join(dshHome, 'fs', 'roles')
   let entries = []
   try {
@@ -310,14 +310,11 @@ async function scanRolesFacets(dshHome) {
   })
 
   const sessionsDir = join(rolesDir, 'sessions')
-  let sessionFiles = []
-  try {
-    sessionFiles = (await readdir(sessionsDir)).filter(f => f.endsWith('.json')).slice(0, MAX_SCAN_FILES)
-  } catch {}
   const bySession = {}
-  await scanBatches(sessionFiles, async file => {
-    const sid = file.replace(/\.json$/, '')
-    const data = await readJsonSafe(join(sessionsDir, file))
+  const activeIds = Array.isArray(sessionIds) ? sessionIds.filter(sid => typeof sid === 'string' && sid) : []
+  await scanBatches(activeIds, async sid => {
+    const safeFile = `${safePathSegment(sid)}.json`
+    const data = await readJsonSafe(join(sessionsDir, safeFile))
     if (typeof data?.roleId === 'string' && data.roleId) {
       bySession[sid] = { roleId: data.roleId, roleName: roleNames.get(data.roleId) || data.roleId }
     }
@@ -479,9 +476,13 @@ export function createFacetCollector(ctx, dshFsBus, { getPendingKind } = {}) {
   const facetsBus = getSessionFacetsBus()
   let cached = null
   let cachedAt = 0
+  let cachedGen = 0
+  let currentGen = 0
   let inflight = null
+  let inflightForce = false
+  let inflightGen = 0
   let boardCache = { value: null, at: 0 }
-  let rolesCache = { value: null, at: 0 }
+  let rolesCache = { value: null, at: 0, key: '' }
   let runViewsCache = { value: null, at: 0, key: '' }
   const boardFileCache = new Map()
   const repoRootCache = new Map()
@@ -496,6 +497,7 @@ export function createFacetCollector(ctx, dshFsBus, { getPendingKind } = {}) {
     if (pendingInvalidations.has('all') || pendingInvalidations.has('runViews')) runViewsCache.at = 0
     pendingInvalidations.clear()
     cachedAt = 0
+    currentGen += 1
   }
 
   const scheduleInvalidate = scope => {
@@ -506,6 +508,7 @@ export function createFacetCollector(ctx, dshFsBus, { getPendingKind } = {}) {
   }
 
   const invalidate = scope => {
+    currentGen += 1
     if (!scope || scope === 'sessions') {
       cachedAt = 0
       return
@@ -531,6 +534,14 @@ export function createFacetCollector(ctx, dshFsBus, { getPendingKind } = {}) {
     } else if (ev.mount === 'paseo') {
       scheduleInvalidate('providers')
     }
+  })
+  const unsubSessionEvent = ctx?.on?.('session/event', (_session, event) => {
+    if (event?.type === 'session/title' || event?.type === 'turn/start' || event?.type === 'turn/end') {
+      invalidate('sessions')
+    }
+  })
+  const unsubAgentStatus = ctx?.on?.('agent/status', () => {
+    invalidate('sessions')
   })
 
   const resolveCachedRepoName = async cwd => {
@@ -604,6 +615,7 @@ export function createFacetCollector(ctx, dshFsBus, { getPendingKind } = {}) {
 
     const sessionIds = rawSessions.filter(s => !s.blank && s.origin !== 'subagent').map(s => s.id)
     const now = Date.now()
+    const rolesKey = sessionIds.join(',')
     const runViewsKey = sessionIds.slice(0, MAX_SESSION_RUN_SCAN).join(',')
     const [boardRes, rolesRes, runViews] = await Promise.all([
       !force && boardCache.value && now - boardCache.at < BOARD_CACHE_TTL_MS
@@ -612,10 +624,10 @@ export function createFacetCollector(ctx, dshFsBus, { getPendingKind } = {}) {
           boardCache = { value, at: Date.now() }
           return value
         }),
-      !force && rolesCache.value && now - rolesCache.at < ROLES_CACHE_TTL_MS
+      !force && rolesCache.value && rolesCache.key === rolesKey && now - rolesCache.at < ROLES_CACHE_TTL_MS
         ? rolesCache.value
-        : scanRolesFacets(dshHome).then(value => {
-          rolesCache = { value, at: Date.now() }
+        : scanRolesFacets(dshHome, sessionIds).then(value => {
+          rolesCache = { value, at: Date.now(), key: rolesKey }
           return value
         }),
       !force && runViewsCache.value && runViewsCache.key === runViewsKey && now - runViewsCache.at < RUN_VIEWS_CACHE_TTL_MS
@@ -748,18 +760,32 @@ export function createFacetCollector(ctx, dshFsBus, { getPendingKind } = {}) {
   }
 
   const collect = async (force = false) => {
-    if (!force && cached && Date.now() - cachedAt < CACHE_TTL_MS) return cached
-    if (inflight) return inflight
-    inflight = collectFresh(force)
+    if (!force && cached && cachedGen === currentGen && Date.now() - cachedAt < CACHE_TTL_MS) {
+      return cached
+    }
+    if (inflight && inflightGen === currentGen && (!force || inflightForce)) {
+      return inflight
+    }
+    const gen = force ? ++currentGen : currentGen
+    const promise = collectFresh(force)
       .then(result => {
-        cached = result
-        cachedAt = Date.now()
+        if (gen >= cachedGen) {
+          cached = result
+          cachedAt = Date.now()
+          cachedGen = gen
+        }
         return result
       })
       .finally(() => {
-        inflight = null
+        if (inflight === promise) {
+          inflight = null
+          inflightForce = false
+        }
       })
-    return inflight
+    inflight = promise
+    inflightForce = Boolean(force)
+    inflightGen = gen
+    return promise
   }
 
   const dispose = () => {
@@ -770,12 +796,17 @@ export function createFacetCollector(ctx, dshFsBus, { getPendingKind } = {}) {
     pendingInvalidations.clear()
     unsubFacets?.()
     unsubDshFs?.()
+    unsubSessionEvent?.()
+    unsubAgentStatus?.()
     boardFileCache.clear()
     repoRootCache.clear()
     boardCache = { value: null, at: 0 }
-    rolesCache = { value: null, at: 0 }
+    rolesCache = { value: null, at: 0, key: '' }
     runViewsCache = { value: null, at: 0, key: '' }
     cached = null
+    cachedAt = 0
+    inflight = null
+    inflightForce = false
   }
 
   return { collect, invalidate, dispose }

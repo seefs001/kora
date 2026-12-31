@@ -17,12 +17,47 @@ import {
   OPTIMIZER_TOOL_SCHEMAS,
   createOptimizerToolbox,
   formatSkillBlock,
+  isSensitivePath,
   isWithinDir,
 } from './tools.js'
 
 export const name = 'prompt-optimizer'
 export const inject = ['webServer', 'connection', 'llm']
 export const OP_PATH = '/prompt-optimizer/op'
+export const PROMPT_OPTIMIZER_PURPOSE = 'prompt-optimizer'
+
+export function isAcpProvider(provider) {
+  return typeof provider === 'string' && provider.trim().toLowerCase().startsWith('acp-')
+}
+
+function isNonCompletionProviderInfo(info) {
+  if (!info || typeof info !== 'object') return false
+  if (info.capabilities?.completion === false) return true
+  if (info.executionEngine === true || info.kind === 'acp') return true
+  return false
+}
+
+function getProviderRegistry(llm) {
+  const list = typeof llm?.listProviders === 'function' ? llm.listProviders() : []
+  const byId = new Map()
+  if (Array.isArray(list)) {
+    for (const item of list) {
+      const id = typeof item?.id === 'string' ? item.id.trim() : ''
+      if (id) byId.set(id, item)
+    }
+  }
+  return byId
+}
+
+function isCompletionProvider(llm, provider) {
+  if (typeof provider !== 'string') return false
+  const id = provider.trim()
+  if (!id || isAcpProvider(id)) return false
+  const byId = getProviderRegistry(llm)
+  if (byId.size > 0 && !byId.has(id)) return false
+  if (isNonCompletionProviderInfo(byId.get(id))) return false
+  return true
+}
 
 const MAX_BODY_BYTES = 128 * 1024
 const MAX_REF_BYTES = 16 * 1024
@@ -190,12 +225,22 @@ function deriveProjectSkillState(availableSkills) {
   return { projectVerifySkills, projectFormalSkills }
 }
 
-async function detectPstackEnvState(availableSkills) {
+async function detectPstackEnvState(ctx, availableSkills, signal) {
   let hasPstackModels = false
-  try {
-    await access(join(getDshHomeDir(), 'pstack-models.md'))
-    hasPstackModels = true
-  } catch {}
+  const targetPath = join(getDshHomeDir(), 'pstack-models.md')
+  const hostFs = typeof ctx?.get === 'function' ? ctx.get('fs') : null
+  if (typeof hostFs?.resolve === 'function' && typeof hostFs?.stat === 'function') {
+    try {
+      const target = await hostFs.resolve(targetPath, { signal })
+      const info = await hostFs.stat(target, signal)
+      hasPstackModels = info?.type === 'file'
+    } catch {}
+  } else {
+    try {
+      await access(targetPath)
+      hasPstackModels = true
+    } catch {}
+  }
   return {
     hasPstackModels,
     ...deriveProjectSkillState(availableSkills),
@@ -571,22 +616,50 @@ export class PromptOptimizerService {
       const baseDir = skill.resourceBase?.kind === 'directory' && typeof skill.resourceBase.path === 'string'
         ? skill.resourceBase.path
         : (typeof skill.path === 'string' && skill.path ? dirname(skill.path) : '')
-      if (baseDir) {
+      if (baseDir && !isSensitivePath(baseDir)) {
+        const hostFs = typeof this.ctx?.get === 'function' ? this.ctx.get('fs') : null
+        const useHostFs = hostFs
+          && typeof hostFs.resolve === 'function'
+          && typeof hostFs.contains === 'function'
+          && typeof hostFs.readBytes === 'function'
         try {
-          const realBase = await realpath(resolve(baseDir))
-          const loadedRefs = await Promise.all(relTargets.map(async rel => {
-            try {
-              const realRef = await realpath(resolve(baseDir, rel))
-              if (!isWithinDir(realBase, realRef)) return null
-              const rawRef = await readFile(realRef, 'utf8')
-              const content = rawRef.slice(0, MAX_REF_BYTES).trim()
-              return content ? { rel, content } : null
-            } catch {
-              return null
+          if (useHostFs) {
+            const baseTarget = await hostFs.resolve(resolve(baseDir), { signal })
+            const loadedRefs = await Promise.all(relTargets.map(async rel => {
+              try {
+                if (isSensitivePath(rel)) return null
+                const refTarget = await hostFs.resolve(resolve(baseDir, rel), { signal })
+                if (!hostFs.contains(baseTarget, refTarget)) return null
+                const procPath = typeof hostFs.processPath === 'function' ? hostFs.processPath(refTarget) : ''
+                if (procPath && isSensitivePath(procPath)) return null
+                const rawBytes = await hostFs.readBytes(refTarget, signal, MAX_REF_BYTES)
+                const rawRef = Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength).toString('utf8')
+                const content = rawRef.slice(0, MAX_REF_BYTES).trim()
+                return content ? { rel, content } : null
+              } catch {
+                return null
+              }
+            }))
+            for (const item of loadedRefs) {
+              if (item) extraReferences.push(item)
             }
-          }))
-          for (const item of loadedRefs) {
-            if (item) extraReferences.push(item)
+          } else {
+            const realBase = await realpath(resolve(baseDir))
+            const loadedRefs = await Promise.all(relTargets.map(async rel => {
+              try {
+                if (isSensitivePath(rel)) return null
+                const realRef = await realpath(resolve(baseDir, rel))
+                if (!isWithinDir(realBase, realRef) || isSensitivePath(realRef)) return null
+                const rawRef = await readFile(realRef, 'utf8')
+                const content = rawRef.slice(0, MAX_REF_BYTES).trim()
+                return content ? { rel, content } : null
+              } catch {
+                return null
+              }
+            }))
+            for (const item of loadedRefs) {
+              if (item) extraReferences.push(item)
+            }
           }
         } catch {}
       }
@@ -613,13 +686,12 @@ export class PromptOptimizerService {
   async resolveRoute(sessionId, signal, cachedMeta = null, cachedSnap = null) {
     await this.ensureHydrated()
     const llm = this.ctx.llm
-    const providers = new Set(
-      (typeof llm.listProviders === 'function' ? llm.listProviders() : []).map(p => p.id),
-    )
+    const providers = getProviderRegistry(llm)
 
     const tryResolve = async (candidate, { fastReasoning = false } = {}) => {
+      signal?.throwIfAborted()
       if (!candidate || !candidate.provider || !candidate.model) return null
-      if (providers.size > 0 && !providers.has(candidate.provider)) return null
+      if (!isCompletionProvider(llm, candidate.provider)) return null
       if (fastReasoning && typeof llm.prepareCall === 'function') {
         try {
           const prepared = await llm.prepareCall(
@@ -627,7 +699,7 @@ export class PromptOptimizerService {
             signal,
             selectFastReasoning,
           )
-          if (prepared?.config) return prepared.config
+          if (prepared?.config && isCompletionProvider(llm, prepared.config.provider)) return prepared.config
         } catch {}
       }
       if (typeof llm.resolveCallConfig !== 'function') {
@@ -641,37 +713,46 @@ export class PromptOptimizerService {
         ? { provider: candidate.provider, model: candidate.model }
         : candidate
       try {
-        return await llm.resolveCallConfig(nextCandidate, signal)
+        const resolved = await llm.resolveCallConfig(nextCandidate, signal)
+        if (resolved && isCompletionProvider(llm, resolved.provider)) return resolved
       } catch {
         if (nextCandidate.reasoningEffort) {
           try {
-            return await llm.resolveCallConfig({ provider: candidate.provider, model: candidate.model }, signal)
+            const resolved = await llm.resolveCallConfig({ provider: candidate.provider, model: candidate.model }, signal)
+            if (resolved && isCompletionProvider(llm, resolved.provider)) return resolved
           } catch {}
         }
         return null
       }
+      return null
     }
 
+    let sawAcpOrigin = false
     if (this.settings.provider && this.settings.model) {
-      if (providers.size > 0 && !providers.has(this.settings.provider)) {
-        throw new Error('The configured optimizer model provider is unavailable. Choose another model in settings.')
+      if (isAcpProvider(this.settings.provider)) {
+        sawAcpOrigin = true
+      } else {
+        if (providers.size > 0 && !providers.has(this.settings.provider)) {
+          throw new Error('The configured optimizer model provider is unavailable. Choose another model in settings.')
+        }
+        const explicit = await tryResolve(
+          {
+            provider: this.settings.provider,
+            model: this.settings.model,
+            ...(this.settings.reasoningEffort ? { reasoningEffort: this.settings.reasoningEffort } : {}),
+          },
+          { fastReasoning: !this.settings.reasoningEffort },
+        )
+        if (!explicit) {
+          throw new Error('The configured optimizer model could not be resolved. Check your model settings.')
+        }
+        return explicit
       }
-      const explicit = await tryResolve(
-        {
-          provider: this.settings.provider,
-          model: this.settings.model,
-          ...(this.settings.reasoningEffort ? { reasoningEffort: this.settings.reasoningEffort } : {}),
-        },
-        { fastReasoning: !this.settings.reasoningEffort },
-      )
-      if (!explicit) {
-        throw new Error('The configured optimizer model could not be resolved. Check your model settings.')
-      }
-      return explicit
     }
 
     const sessionMeta = cachedMeta ?? await this.readSessionMeta(sessionId)
     if (sessionMeta.headerConfig) {
+      if (isAcpProvider(sessionMeta.headerConfig.provider)) sawAcpOrigin = true
       const fromLive = await tryResolve(sessionMeta.headerConfig, { fastReasoning: true })
       if (fromLive) return fromLive
     }
@@ -679,12 +760,93 @@ export class PromptOptimizerService {
     if (cachedSnap || sessionMeta.readEvents) {
       try {
         const snap = cachedSnap ?? await sessionMeta.readEvents()
-        const fromEvents = await tryResolve(routeFromEvents(snap?.events), { fastReasoning: true })
+        const evRoute = routeFromEvents(snap?.events)
+        if (isAcpProvider(evRoute?.provider)) sawAcpOrigin = true
+        const fromEvents = await tryResolve(evRoute, { fastReasoning: true })
         if (fromEvents) return fromEvents
       } catch {}
     }
 
-    const defaultModel = this.ctx.get('agentDefaultModel')
+    // Consult host AuxiliaryModel first before generic fallbacks (especially for ACP sessions)
+    const getService = typeof this.ctx?.get === 'function' ? key => this.ctx.get(key) : () => undefined
+    const aux = getService('auxiliaryModel')
+    try {
+      const auxModel = typeof aux?.config?.model?.get === 'function' ? aux.config.model.get() : undefined
+      const auxEffort = typeof aux?.config?.reasoningEffort?.get === 'function' ? aux.config.reasoningEffort.get() : undefined
+      if (auxModel && typeof auxModel === 'object' && auxModel.provider && auxModel.model) {
+        const fromAux = await tryResolve(
+          {
+            provider: auxModel.provider,
+            model: auxModel.model,
+            ...(typeof auxEffort === 'string' && auxEffort ? { reasoningEffort: auxEffort } : {}),
+          },
+          { fastReasoning: !auxEffort },
+        )
+        if (fromAux) return fromAux
+      }
+    } catch {}
+
+    const configEditor = getService('configEditor')
+    if (typeof configEditor?.entries === 'function') {
+      try {
+        const auxEntry = configEditor.entries().find(entry =>
+          entry?.options?.name === '@deepseek-ai/dsh-auxiliary-model' && !entry?.options?.disabled)
+        const auxModel = auxEntry?.fiber?.effectiveConfig?.model
+        const auxEffort = typeof auxEntry?.fiber?.effectiveConfig?.reasoningEffort === 'string'
+          ? auxEntry.fiber.effectiveConfig.reasoningEffort
+          : ''
+        if (auxModel && typeof auxModel === 'object' && auxModel.provider && auxModel.model) {
+          const fromAuxEntry = await tryResolve(
+            {
+              provider: auxModel.provider,
+              model: auxModel.model,
+              ...(auxEffort ? { reasoningEffort: auxEffort } : {}),
+            },
+            { fastReasoning: !auxEffort },
+          )
+          if (fromAuxEntry) return fromAuxEntry
+        }
+      } catch {}
+    }
+
+    let catalog = null
+    const modelController = getService('modelController')
+    if (typeof modelController?.catalog === 'function') {
+      try {
+        catalog = await modelController.catalog()
+      } catch {}
+    }
+    if (catalog?.auxiliaryAutomatic && typeof catalog.auxiliaryAutomatic === 'object') {
+      const fromAuto = await tryResolve(catalog.auxiliaryAutomatic, { fastReasoning: true })
+      if (fromAuto) return fromAuto
+    }
+    if (typeof aux?.previewAutomatic === 'function' && Array.isArray(catalog?.groups)) {
+      try {
+        const listings = new Map(catalog.groups.map(group => [group.id, group.models ?? []]))
+        const preview = aux.previewAutomatic(listings)
+        if (preview && typeof preview === 'object') {
+          const fromPreview = await tryResolve(preview, { fastReasoning: true })
+          if (fromPreview) return fromPreview
+        }
+      } catch {}
+    }
+    if (Array.isArray(aux?.config?.candidates) && typeof llm?.isModelInCatalog === 'function') {
+      for (const candidate of aux.config.candidates) {
+        if (!candidate?.provider || !candidate?.model || !isCompletionProvider(llm, candidate.provider)) continue
+        try {
+          if (await llm.isModelInCatalog(candidate.provider, candidate.model)) {
+            const fromCandidate = await tryResolve(candidate, { fastReasoning: true })
+            if (fromCandidate) return fromCandidate
+          }
+        } catch {}
+      }
+    }
+    if (catalog?.default && typeof catalog.default === 'object') {
+      const fromCatalogDefault = await tryResolve(catalog.default, { fastReasoning: true })
+      if (fromCatalogDefault) return fromCatalogDefault
+    }
+
+    const defaultModel = getService('agentDefaultModel')
     if (typeof defaultModel?.currentSelection === 'function') {
       try {
         const sel = await defaultModel.currentSelection()
@@ -693,19 +855,30 @@ export class PromptOptimizerService {
       } catch {}
     }
 
-    const modelController = this.ctx.get('modelController')
-    if (typeof modelController?.catalog === 'function') {
-      try {
-        const { groups } = await modelController.catalog()
-        for (const group of groups ?? []) {
-          for (const item of group?.models ?? []) {
-            const picked = await tryResolve({ provider: group.id, model: item.id }, { fastReasoning: true })
-            if (picked) return picked
-          }
-        }
-      } catch {}
+    for (const group of catalog?.groups ?? []) {
+      if (!isCompletionProvider(llm, group?.id)) continue
+      for (const item of group?.models ?? []) {
+        const picked = await tryResolve({ provider: group.id, model: item.id }, { fastReasoning: true })
+        if (picked) return picked
+      }
     }
 
+    if (typeof llm?.listModels === 'function') {
+      for (const providerId of providers.keys()) {
+        if (!isCompletionProvider(llm, providerId)) continue
+        try {
+          const models = await llm.listModels(providerId, signal)
+          for (const item of Array.isArray(models) ? models : []) {
+            const picked = await tryResolve({ provider: providerId, model: item?.id }, { fastReasoning: true })
+            if (picked) return picked
+          }
+        } catch {}
+      }
+    }
+
+    if (sawAcpOrigin) {
+      throw new Error('No native completion model is available for Prompt Optimizer while using an ACP session. Configure a native provider or choose a model in Prompt Optimizer settings.')
+    }
     throw new Error('No available model found. Configure a provider or choose a model in Prompt Optimizer settings.')
   }
 
@@ -740,7 +913,9 @@ export class PromptOptimizerService {
       if (typeof modelController?.catalog === 'function') {
         try {
           const cat = await modelController.catalog()
-          groups = Array.isArray(cat?.groups) ? cat.groups : []
+          groups = Array.isArray(cat?.groups)
+            ? cat.groups.filter(group => isCompletionProvider(this.ctx.llm, group?.id))
+            : []
           failures = Array.isArray(cat?.failures) ? cat.failures : []
         } catch {}
       }
@@ -763,6 +938,9 @@ export class PromptOptimizerService {
       throw new Error('Select both a provider and a model, or clear both to follow the active session.')
     }
     if (next.provider && next.model) {
+      if (isAcpProvider(next.provider)) {
+        throw new Error('ACP routes are conversation execution engines and cannot be selected as an optimizer model.')
+      }
       const modelController = this.ctx.get('modelController')
       if (typeof modelController?.catalog === 'function') {
         const { groups } = await modelController.catalog()
@@ -867,19 +1045,21 @@ export class PromptOptimizerService {
       this.extractContext(sessionId, includeContext, sessionMeta, coldSnap),
     ])
     const { skillBundle, availableSkills } = skillData
-    const envState = mode.routeSkills ? await detectPstackEnvState(availableSkills) : null
+    const envState = mode.routeSkills ? await detectPstackEnvState(this.ctx, availableSkills, llmSignal) : null
 
     llmSignal.throwIfAborted()
 
     const toolbox = useTools
       ? createOptimizerToolbox({
+        ctx: this.ctx,
+        session: sessionMeta.live,
         cwd: contextData.cwd,
         sessionId,
         withSkillScope: (sid, fn) => this.withSkillScope(sid, fn, sid === sessionId ? sessionMeta : null),
       })
       : null
     if (toolbox && skillBundle.skill) {
-      await toolbox.registerSkillBase(skillBundle.skill)
+      await toolbox.registerSkillBase(skillBundle.skill, llmSignal)
     }
 
     const contextUsed = contextData.turns.length > 0
@@ -948,7 +1128,7 @@ export class PromptOptimizerService {
           messages,
           ...(allowToolsThisStep ? { tools: OPTIMIZER_TOOL_SCHEMAS } : {}),
           maxTokens: 4096,
-          purpose: 'prompt-optimizer',
+          purpose: PROMPT_OPTIMIZER_PURPOSE,
         },
         llmSignal,
         preview => emit({ type: 'preview', text: preview }),

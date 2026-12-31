@@ -1,65 +1,14 @@
-import { createHash, randomBytes } from 'node:crypto'
-import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { join, resolve } from 'node:path'
+import { getDshHomeDir, isWithinDir, safePathSegment, writeFileAtomic } from '../../_shared/dsh-fs.js'
 
-export function getDshHomeDir() {
-  const custom = typeof process.env.DSH_HOME === 'string' ? process.env.DSH_HOME.trim() : ''
-  return custom ? resolve(custom) : join(homedir(), '.dsh')
-}
-
-export function safePathSegment(raw, fallback = 'unknown') {
-  const text = typeof raw === 'string' ? raw.trim() : ''
-  if (!text) return fallback
-  const cleaned = text.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '_').slice(0, 120)
-  return cleaned || fallback
-}
-
-export function hasNulByte(value) {
-  return typeof value !== 'string' || value.includes('\0')
-}
-
-export function isWithinDir(root, target) {
-  if (hasNulByte(root) || hasNulByte(target)) return false
-  const resolvedRoot = resolve(root)
-  const resolvedTarget = resolve(target)
-  const rel = relative(resolvedRoot, resolvedTarget)
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
-}
-
-export function sha256(text) {
-  return createHash('sha256').update(typeof text === 'string' ? text : String(text ?? '')).digest('hex')
-}
-
-export async function writeFileAtomic(targetPath, content, options = {}) {
-  const { readOnly = false, skipIfUnchanged = false } = options
-  const text = typeof content === 'string' ? content : String(content ?? '')
-  const abs = resolve(targetPath)
-  const dir = dirname(abs)
-  await mkdir(dir, { recursive: true })
-  if (skipIfUnchanged) {
-    try {
-      const existing = await readFile(abs, 'utf8')
-      if (sha256(existing) === sha256(text)) return false
-    } catch {}
-  }
-  const tmp = join(dir, `.${basename(abs)}.tmp.${process.pid}.${randomBytes(3).toString('hex')}`)
-  const mode = readOnly ? 0o444 : 0o644
-  try {
-    await writeFile(tmp, text, { encoding: 'utf8', mode })
-    if (process.platform === 'win32' && readOnly) {
-      await chmod(abs, 0o644).catch(() => {})
-    }
-    await rename(tmp, abs)
-    if (readOnly) {
-      await chmod(abs, 0o444).catch(() => {})
-    }
-    return true
-  } catch (error) {
-    await unlink(tmp).catch(() => {})
-    throw error
-  }
-}
+export {
+  getDshHomeDir,
+  hasNulByte,
+  isWithinDir,
+  safePathSegment,
+  sha256,
+  writeFileAtomic,
+} from '../../_shared/dsh-fs.js'
 
 export function annotationsViewDir(sessionId, dshHome = getDshHomeDir()) {
   const runRoot = join(resolve(dshHome), 'run')

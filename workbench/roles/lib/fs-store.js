@@ -29,7 +29,7 @@ const ROLE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
 const SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 const BUILTIN_IDS = new Set(BUILTIN_ROLES.map(b => b.builtin))
 const ROLE_FRONTMATTER_KEYS = new Set(['rev', 'id', 'name', 'icon', 'description', 'builtin', 'localSkills', 'updatedAt'])
-const SKILL_FRONTMATTER_KEYS = new Set(['name', 'description', 'whenToUse'])
+const SKILL_FRONTMATTER_KEYS = new Set(['rev', 'name', 'description', 'whenToUse'])
 const ORDER_KEYS = new Set(['order'])
 const YAML_PLAIN_SPECIAL = /^(?:[-?:,[\]{}#&*!|>'"%@`]|true$|false$|null$|~$|[+-]?(?:0|[1-9]\d*)(?:\.\d+)?$)/i
 
@@ -121,13 +121,16 @@ export function serializeRoleMd(role, rev = 1) {
   return `${lines.join('\n')}\n`
 }
 
-export function serializeSkillMd(skill) {
+export function serializeSkillMd(skill, rev) {
   const body = typeof skill.content === 'string' ? skill.content.replaceAll('\r\n', '\n') : ''
-  const lines = [
-    '---',
+  const lines = ['---']
+  if (Number.isInteger(rev) && rev >= 1) {
+    lines.push(`rev: ${rev}`)
+  }
+  lines.push(
     `name: ${JSON.stringify(skill.name)}`,
     `description: ${formatYamlString(skill.description)}`,
-  ]
+  )
   if (typeof skill.whenToUse === 'string' && skill.whenToUse.trim()) {
     lines.push(`whenToUse: ${formatYamlString(skill.whenToUse.trim())}`)
   }
@@ -822,7 +825,7 @@ function validateRoleContent(roleId, text, targetPath, { roles, roleRevs, before
   }
 }
 
-function validateSkillContent(roleId, skillName, text, targetPath, { roles }) {
+function validateSkillContent(roleId, skillName, text, targetPath, { roles, roleRevs = null, beforeText = undefined, checkBeforeRev = false }) {
   if (roleId === 'sessions' || !ROLE_ID_RE.test(roleId)) {
     return makeError('invalid_id', targetPath, {
       field: 'roleId',
@@ -881,6 +884,59 @@ function validateSkillContent(roleId, skillName, text, targetPath, { roles }) {
         allowed: [...SKILL_FRONTMATTER_KEYS],
         hint: `Unknown SKILL.md frontmatter key "${key}".`,
       })
+    }
+  }
+
+  let baseRev = null
+  let nextRev = null
+  if (roleRevs) {
+    const currentRev = roleRevs.get(roleId) ?? 1
+    baseRev = currentRev
+    nextRev = currentRev + 1
+    if (checkBeforeRev && typeof beforeText === 'string') {
+      const beforeParsed = parseFrontmatterDocument(beforeText)
+      if (beforeParsed.ok && beforeParsed.data.rev !== undefined && beforeParsed.data.rev !== currentRev) {
+        return makeError('rev_conflict', targetPath, {
+          line: fieldLines.rev ?? 2,
+          field: 'rev',
+          got: beforeParsed.data.rev,
+          currentRev,
+          allowed: [currentRev],
+          hint: `Keep rev: ${currentRev} unchanged; re-read SKILL.md (bound to role "${roleId}") before editing.`,
+        })
+      }
+    }
+    if (exists) {
+      if (!Number.isInteger(data.rev) || data.rev !== currentRev) {
+        return makeError('rev_conflict', targetPath, {
+          line: fieldLines.rev ?? 2,
+          field: 'rev',
+          got: data.rev ?? null,
+          currentRev,
+          allowed: [currentRev],
+          hint: `Keep rev: ${currentRev} unchanged when editing SKILL.md for role "${roleId}"; the host increments rev on accept.`,
+        })
+      }
+    } else if (data.rev !== undefined && data.rev !== null) {
+      if (!Number.isInteger(data.rev) || data.rev < 1) {
+        return makeError('invalid_field', targetPath, {
+          line: fieldLines.rev,
+          field: 'rev',
+          got: data.rev,
+          allowed: [currentRev],
+          hint: `Omit rev or set rev: ${currentRev} when creating a new skill under role "${roleId}".`,
+        })
+      }
+      if (data.rev !== currentRev) {
+        return makeError('rev_conflict', targetPath, {
+          line: fieldLines.rev,
+          field: 'rev',
+          got: data.rev,
+          currentRev,
+          allowed: [currentRev],
+          hint: `Omit rev or set rev: ${currentRev} when creating a new skill under role "${roleId}".`,
+        })
+      }
     }
   }
 
@@ -977,8 +1033,9 @@ function validateSkillContent(roleId, skillName, text, targetPath, { roles }) {
     kind: 'skill',
     roleId,
     skill,
-    normalizedText: serializeSkillMd(skill),
-    receipt: { roleId, skill: skillName },
+    ...(baseRev !== null ? { baseRev, nextRev, isNew: !exists } : {}),
+    normalizedText: serializeSkillMd(skill, nextRev ?? undefined),
+    receipt: { roleId, skill: skillName, ...(nextRev !== null ? { rev: nextRev } : {}) },
   }
 }
 
@@ -1121,26 +1178,36 @@ export function createRolesFsStore({
       || prevRole.builtin !== role.builtin
       || prevRole.updatedAt !== role.updatedAt
       || JSON.stringify(prevRole.localSkills ?? []) !== JSON.stringify(role.localSkills ?? [])
-    const nextRev = prevRev === undefined ? 1 : (metaChanged || forceRevBump ? prevRev + 1 : prevRev)
+    const nextSkillNames = new Set(role.skills.map(s => s.name))
+    const prevSkillMap = new Map((prevRole?.skills ?? []).map(s => [s.name, s]))
+    const skillsChanged = !prevRole
+      || prevRole.skills.length !== role.skills.length
+      || role.skills.some(skill => {
+        const prevSkill = prevSkillMap.get(skill.name)
+        return !prevSkill
+          || prevSkill.description !== skill.description
+          || (prevSkill.whenToUse ?? '') !== (skill.whenToUse ?? '')
+          || prevSkill.content !== skill.content
+      })
+    const revBumped = prevRev === undefined || metaChanged || skillsChanged || forceRevBump
+    const nextRev = prevRev === undefined ? 1 : (revBumped ? prevRev + 1 : prevRev)
     roleRevs.set(role.id, nextRev)
 
     const rolePath = roleMdPathOf(role.id)
-    if (prevRev === undefined || metaChanged || forceRevBump) {
+    if (revBumped) {
       await writeFileAtomic(rolePath, serializeRoleMd(role, nextRev), { echoSuppressor })
       await clearSidecars(rolePath)
     }
 
-    const nextSkillNames = new Set(role.skills.map(s => s.name))
-    const prevSkillMap = new Map((prevRole?.skills ?? []).map(s => [s.name, s]))
     for (const skill of role.skills) {
       const prevSkill = prevSkillMap.get(skill.name)
       const changed = !prevSkill
         || prevSkill.description !== skill.description
         || (prevSkill.whenToUse ?? '') !== (skill.whenToUse ?? '')
         || prevSkill.content !== skill.content
-      if (!prevRole || changed) {
+      if (!prevRole || changed || revBumped) {
         const sPath = skillMdPathOf(role.id, skill.name)
-        await writeFileAtomic(sPath, serializeSkillMd(skill), { echoSuppressor })
+        await writeFileAtomic(sPath, serializeSkillMd(skill, nextRev), { echoSuppressor })
         await clearSidecars(sPath)
       }
     }
@@ -1157,9 +1224,10 @@ export function createRolesFsStore({
     await ensureSchema()
     for (const role of library.roles) {
       if (!roleRevs.has(role.id)) roleRevs.set(role.id, 1)
-      await writeFileAtomic(roleMdPathOf(role.id), serializeRoleMd(role, roleRevs.get(role.id)), { echoSuppressor })
+      const rev = roleRevs.get(role.id)
+      await writeFileAtomic(roleMdPathOf(role.id), serializeRoleMd(role, rev), { echoSuppressor })
       for (const skill of role.skills) {
-        await writeFileAtomic(skillMdPathOf(role.id, skill.name), serializeSkillMd(skill), { echoSuppressor })
+        await writeFileAtomic(skillMdPathOf(role.id, skill.name), serializeSkillMd(skill, rev), { echoSuppressor })
       }
     }
     await writeFileAtomic(orderPath, serializeOrderYaml(library.roles.map(r => r.id)), { echoSuppressor })
@@ -1519,7 +1587,12 @@ export function createRolesFsStore({
       }
     }
     if (kindInfo.kind === 'skill') {
-      const res = validateSkillContent(kindInfo.roleId, kindInfo.skillName, afterText, resolved, { roles })
+      const res = validateSkillContent(kindInfo.roleId, kindInfo.skillName, afterText, resolved, {
+        roles,
+        roleRevs,
+        beforeText,
+        checkBeforeRev: true,
+      })
       if (!res.ok) return res
       return {
         ok: true,
@@ -1528,6 +1601,9 @@ export function createRolesFsStore({
         kind: 'skill',
         roleId: res.roleId,
         skill: res.skill,
+        baseRev: res.baseRev,
+        nextRev: res.nextRev,
+        isNew: res.isNew,
         receipt: res.receipt,
       }
     }
@@ -1636,6 +1712,33 @@ export function createRolesFsStore({
       await clearSidecars(resolved)
 
       if (meta.kind === 'skill') {
+        const liveRole = getLibrary().roles.find(r => r.id === meta.roleId) ?? null
+        if (!liveRole) {
+          return makeError('invalid_id', resolved, {
+            field: 'roleId',
+            got: meta.roleId,
+            hint: `Role "${meta.roleId}" was deleted concurrently.`,
+          })
+        }
+        const liveRev = roleRevs.get(meta.roleId) ?? 1
+        if (Number.isInteger(meta.baseRev) && liveRev !== meta.baseRev) {
+          const liveSkill = liveRole.skills.find(s => s.name === meta.skill.name)
+          if (liveSkill) {
+            const liveText = serializeSkillMd(liveSkill, liveRev)
+            echoSuppressor.record(resolved, liveText)
+            await writeFileAtomic(resolved, liveText, { skipIfUnchanged: true, echoSuppressor }).catch(() => {})
+          }
+          return makeError('rev_conflict', resolved, {
+            field: 'rev',
+            got: meta.baseRev,
+            currentRev: liveRev,
+            allowed: [liveRev],
+            hint: `Role "${meta.roleId}" changed concurrently (rev ${meta.baseRev} vs current ${liveRev}); re-read SKILL.md before editing.`,
+          })
+        }
+        const nextRev = liveRev + 1
+        roleRevs.set(meta.roleId, nextRev)
+        let updatedRoleRef = null
         await applyExternalMutation(
           (library, sessions) => {
             const idx = library.roles.findIndex(r => r.id === meta.roleId)
@@ -1646,13 +1749,22 @@ export function createRolesFsStore({
               ? role.skills.map((s, i) => i === sIdx ? meta.skill : s)
               : [...role.skills, meta.skill]
             const updatedRole = { ...role, skills: nextSkills, updatedAt: Date.now() }
+            updatedRoleRef = updatedRole
             const nextRoles = library.roles.map((r, i) => i === idx ? updatedRole : r)
             return { library: { ...library, roles: nextRoles }, sessions, changed: true }
           },
           { path: resolved },
         )
+        if (updatedRoleRef) {
+          const rolePath = roleMdPathOf(updatedRoleRef.id)
+          await writeFileAtomic(rolePath, serializeRoleMd(updatedRoleRef, nextRev), { echoSuppressor }).catch(() => {})
+          for (const s of updatedRoleRef.skills) {
+            const sPath = skillMdPathOf(updatedRoleRef.id, s.name)
+            await writeFileAtomic(sPath, serializeSkillMd(s, nextRev), { echoSuppressor }).catch(() => {})
+          }
+        }
         await reconcileFallbackWatchers()
-        return { receipt: { roleId: meta.roleId, skill: meta.skill.name } }
+        return { ok: true, rev: nextRev, receipt: { roleId: meta.roleId, skill: meta.skill.name, rev: nextRev } }
       }
 
       if (meta.kind === 'order') {
@@ -1839,22 +1951,30 @@ export function createRolesFsStore({
     const roles = getLibrary().roles
     const existingRole = roles.find(r => r.id === roleId)
     const existingSkill = existingRole?.skills.find(s => s.name === skillName)
-    if (existingSkill && raw.replaceAll('\r\n', '\n') === serializeSkillMd(existingSkill)) {
+    const currentRev = existingRole ? (roleRevs.get(roleId) ?? 1) : 1
+    if (existingSkill && raw.replaceAll('\r\n', '\n') === serializeSkillMd(existingSkill, currentRev)) {
       await clearSidecars(targetPath)
       return
     }
 
-    const res = validateSkillContent(roleId, skillName, raw, targetPath, { roles })
+    const res = validateSkillContent(roleId, skillName, raw, targetPath, { roles, roleRevs })
     if (!res.ok) {
+      if (res.error.code === 'rev_conflict' && existingSkill) {
+        await writeFileAtomic(conflictSidecarPath(targetPath), raw, { readOnly: true, echoSuppressor }).catch(() => {})
+        await writeFileAtomic(targetPath, serializeSkillMd(existingSkill, currentRev), { echoSuppressor }).catch(() => {})
+      }
       await writeErrorSidecar(targetPath, res.error)
       return
     }
 
+    const nextRev = res.nextRev ?? (currentRev + 1)
+    roleRevs.set(roleId, nextRev)
     await clearSidecars(targetPath)
     if (raw.replaceAll('\r\n', '\n') !== res.normalizedText) {
       await writeFileAtomic(targetPath, res.normalizedText, { echoSuppressor })
     }
 
+    let updatedRoleRef = null
     await applyExternalMutation(
       (library, sessions) => {
         const idx = library.roles.findIndex(r => r.id === roleId)
@@ -1865,11 +1985,19 @@ export function createRolesFsStore({
           ? role.skills.map((s, i) => i === sIdx ? res.skill : s)
           : [...role.skills, res.skill]
         const updatedRole = { ...role, skills: nextSkills, updatedAt: Date.now() }
+        updatedRoleRef = updatedRole
         const nextRoles = library.roles.map((r, i) => i === idx ? updatedRole : r)
         return { library: { ...library, roles: nextRoles }, sessions, changed: true }
       },
       { path: targetPath },
     )
+    if (updatedRoleRef) {
+      await writeFileAtomic(roleMdPathOf(updatedRoleRef.id), serializeRoleMd(updatedRoleRef, nextRev), { echoSuppressor }).catch(() => {})
+      for (const s of updatedRoleRef.skills) {
+        if (s.name === skillName) continue
+        await writeFileAtomic(skillMdPathOf(updatedRoleRef.id, s.name), serializeSkillMd(s, nextRev), { echoSuppressor }).catch(() => {})
+      }
+    }
   }
 
   const handleWatchedOrderFile = async () => {

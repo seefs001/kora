@@ -196,7 +196,7 @@ export function renderBoundedJson(value) {
     if (Buffer.byteLength(stage1, 'utf8') <= MAX_TOOL_RENDER_BYTES) {
       return [{ type: 'text', text: stage1 }]
     }
-    for (const listKey of ['items', 'pulled', 'skipped', 'paths', 'entries']) {
+    for (const listKey of ['items', 'pulled', 'skipped', 'removed', 'paths', 'entries']) {
       if (Array.isArray(trimmed[listKey]) && trimmed[listKey].length > 15) {
         trimmed[`${listKey}Total`] = trimmed[listKey].length
         trimmed[listKey] = trimmed[listKey].slice(0, 15)
@@ -773,10 +773,11 @@ export async function runPaseoSync(api, fsStore, args, { signal } = {}) {
       const { origin, trigger } = await api.run({ action: 'get-trigger', name: triggerKey }, { source: 'agent', signal })
       if (typeof trigger?.yaml === 'string' && trigger.yaml.trim()) {
         const triggerName = trigger.name || triggerKey
+        const triggerId = typeof trigger.id === 'string' && trigger.id.trim() ? trigger.id.trim() : null
         const fileName = normalizeTriggerFilename(triggerName)
         const priorText = await readExistingText(join(fsStore.triggersDir, fileName))
-        const nextText = formatTriggerYamlWithHeader(trigger.yaml, trigger.revisionId ?? null)
-        const localPath = await fsStore.writeTriggerFile(triggerName, trigger.yaml, trigger.revisionId ?? null)
+        const nextText = formatTriggerYamlWithHeader(trigger.yaml, trigger.revisionId ?? null, triggerId)
+        const localPath = await fsStore.writeTriggerFile(triggerName, trigger.yaml, trigger.revisionId ?? null, { triggerId })
         const entry = makeDiffEntry(`triggers/${fileName}`, priorText, nextText)
         return {
           ok: true,
@@ -884,23 +885,37 @@ export async function runPaseoSync(api, fsStore, args, { signal } = {}) {
         skipped.push({ id: item.id ?? null, name: item.name ?? null, reason: 'no_yaml' })
         continue
       }
+      const triggerId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : null
       let forceHash = false
+      let hashSeed = null
       let fileName = normalizeTriggerFilename(triggerName)
       if (usedFileNames.has(fileName.toLowerCase())) {
         forceHash = true
-        fileName = normalizeTriggerFilename(triggerName, { forceHash: true })
+        hashSeed = triggerId || `${triggerName}-${pulled.length + 1}`
+        fileName = normalizeTriggerFilename(triggerName, { forceHash: true, hashSeed })
       }
       usedFileNames.add(fileName.toLowerCase())
       try {
         const priorText = await readExistingText(join(fsStore.triggersDir, fileName))
-        const nextText = formatTriggerYamlWithHeader(yaml, revisionId)
-        const localPath = await fsStore.writeTriggerFile(triggerName, yaml, revisionId, { forceHash })
+        const nextText = formatTriggerYamlWithHeader(yaml, revisionId, triggerId)
+        const localPath = await fsStore.writeTriggerFile(triggerName, yaml, revisionId, {
+          forceHash,
+          hashSeed,
+          triggerId,
+        })
         const diff = makeDiffEntry(`triggers/${fileName}`, priorText, nextText)
-        pulled.push({ id: item.id ?? null, name: triggerName, revisionId, path: localPath })
+        pulled.push({ id: triggerId, name: triggerName, revisionId, path: localPath })
         if (diff && pullDiffs.length < MAX_DIFF_FILES) pullDiffs.push(diff)
       } catch (error) {
         skipped.push({ id: item.id ?? null, name: item.name ?? null, reason: error?.message ?? String(error) })
       }
+    }
+
+    const isFullPull = !args.query && !args.cursor && !listed.nextCursor && skipped.length === 0
+    let removed = []
+    if (isFullPull && typeof fsStore.pruneStaleTriggerFiles === 'function') {
+      const pruned = await fsStore.pruneStaleTriggerFiles(pulled.map(item => item.path))
+      removed = Array.isArray(pruned?.removed) ? pruned.removed : []
     }
 
     let statusPath = null
@@ -951,6 +966,7 @@ export async function runPaseoSync(api, fsStore, args, { signal } = {}) {
       paths: pulled.map(item => item.path),
       pulled,
       diffs: pullDiffs,
+      ...(removed.length > 0 ? { removed } : {}),
       ...(skipped.length > 0 ? { skipped } : {}),
       total: listed.total,
       nextCursor: listed.nextCursor,
@@ -960,7 +976,7 @@ export async function runPaseoSync(api, fsStore, args, { signal } = {}) {
   }
 
   if (action === 'validate') {
-    const target = await fsStore.resolveLocalTarget({ path: args.path, trigger: args.trigger, projectSlug: args.projectSlug })
+    const target = await fsStore.resolveLocalTarget({ path: args.path, trigger: args.trigger, triggerId: args.triggerId, projectSlug: args.projectSlug })
     if (target.kind === 'trigger') {
       const local = await fsStore.readTriggerFile(target.path)
       const result = await api.run({ action: 'validate-trigger', yaml: local.yaml }, { source: 'agent', signal })
@@ -969,6 +985,7 @@ export async function runPaseoSync(api, fsStore, args, { signal } = {}) {
         action: 'validate',
         kind: 'trigger',
         path: local.path,
+        ...(local.triggerId ? { triggerId: local.triggerId } : {}),
         ...(local.revisionId ? { localRevisionId: local.revisionId } : {}),
         ...result,
       }
@@ -996,7 +1013,7 @@ export async function runPaseoSync(api, fsStore, args, { signal } = {}) {
     const saved = await api.credential()
     if (!saved) throw new Error('Configure an organization API key in Paseo Hub → Hub API first')
     if (!saved.toolWrites) throw new ApiError('Agent writes are disabled; enable them in Paseo Hub → Hub API.', 403)
-    const target = await fsStore.resolveLocalTarget({ path: args.path, trigger: args.trigger, projectSlug: args.projectSlug })
+    const target = await fsStore.resolveLocalTarget({ path: args.path, trigger: args.trigger, triggerId: args.triggerId, projectSlug: args.projectSlug })
     if (target.kind === 'trigger') {
       const local = await fsStore.readTriggerFile(target.path)
       const expectedRevisionId = (typeof args.expectedRevisionId === 'string' && args.expectedRevisionId.trim())
@@ -1011,7 +1028,10 @@ export async function runPaseoSync(api, fsStore, args, { signal } = {}) {
       let warning = null
       if (typeof result?.revisionId === 'string' && result.revisionId.trim()) {
         try {
-          const headerRes = await fsStore.updateTriggerRevisionHeader(local.path, local.yaml, result.revisionId)
+          const nextTriggerId = (typeof result?.id === 'string' && result.id.trim())
+            ? result.id.trim()
+            : (local.triggerId ?? undefined)
+          const headerRes = await fsStore.updateTriggerRevisionHeader(local.path, local.yaml, result.revisionId, nextTriggerId)
           if (headerRes?.warning) warning = headerRes.warning
         } catch (error) {
           warning = `Applied remotely, but failed to update local # revisionId header: ${error?.message ?? error}`

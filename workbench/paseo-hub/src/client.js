@@ -22,6 +22,8 @@ window.__ModuleLoader__.load({
       tvInput: 'IN',
       tvOutput: 'OUT',
       tvOpen: 'Open in Paseo Hub',
+      lensOpenTitle: 'Open Paseo Hub trigger',
+      lensHighlight: 'Paseo trigger',
       tvCount_projects: '{n} projects',
       tvCount_triggers: '{n} triggers',
       tvCount_items: '{n} items',
@@ -57,6 +59,8 @@ window.__ModuleLoader__.load({
       tvInput: '输入',
       tvOutput: '输出',
       tvOpen: '打开 Paseo Hub',
+      lensOpenTitle: '在 Paseo Hub 中打开触发器',
+      lensHighlight: 'Paseo 触发器',
       tvCount_projects: '{n} 个项目',
       tvCount_triggers: '{n} 个触发器',
       tvCount_items: '{n} 项',
@@ -89,50 +93,6 @@ window.__ModuleLoader__.load({
     h('circle', { cx: 12, cy: 17, r: 3 }),
     h('path', { d: 'M8 8.5l2.6 5.6M16 8.5l-2.6 5.6' }))
 
-    function getPanelNavBus() {
-      const root = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : null)
-      if (!root) return null
-      const key = Symbol.for('dsh-plugins.panel-nav.v1')
-      if (!root[key]) {
-        let seq = 0
-        const latest = new Map()
-        const listeners = new Map()
-        root[key] = {
-          version: 1,
-          navigate(panelId, target = null) {
-            if (typeof panelId !== 'string' || !panelId) return { seq: 0, handled: false }
-            seq += 1
-            const entry = { panelId, target: target && typeof target === 'object' ? { ...target } : null, seq, ts: Date.now() }
-            latest.set(panelId, entry)
-            let handled = false
-            const set = listeners.get(panelId)
-            if (set) {
-              for (const fn of Array.from(set)) {
-                try {
-                  if (fn(entry) === true) handled = true
-                } catch {}
-              }
-            }
-            return { seq, handled }
-          },
-          peek(panelId) {
-            return latest.get(panelId) ?? null
-          },
-          subscribe(panelId, fn) {
-            if (typeof panelId !== 'string' || !panelId || typeof fn !== 'function') return () => {}
-            let set = listeners.get(panelId)
-            if (!set) { set = new Set(); listeners.set(panelId, set) }
-            set.add(fn)
-            return () => {
-              set.delete(fn)
-              if (set.size === 0) listeners.delete(panelId)
-            }
-          },
-        }
-      }
-      return root[key]
-    }
-
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
@@ -159,15 +119,45 @@ window.__ModuleLoader__.load({
           nav.listeners.forEach(fn => fn())
           if (switchPanel) ctx.get?.('layout')?.selectPanel?.(PANEL_ID)
         }
-        const navBus = getPanelNavBus()
-        if (navBus) {
-          cleanups.push(navBus.subscribe(PANEL_ID, entry => {
-            openHub(entry?.target ?? null, true)
-            return true
-          }))
-          const pendingNav = navBus.peek(PANEL_ID)
-          if (pendingNav && Date.now() - pendingNav.ts < 15000) openHub(pendingNav.target ?? null, false)
-        }
+        ctx.inject?.(['layout'], scope => {
+          if (typeof scope.layout?.registerPanelNavigator !== 'function') return
+          scope.effect(() => scope.layout.registerPanelNavigator(PANEL_ID, target => {
+            openHub(target?.params ?? null, true)
+            return { handled: true }
+          }), 'paseo-hub: panel navigator')
+        })
+        ctx.inject?.(['toolLens'], scope => {
+          if (typeof scope.toolLens?.registerPathResolver !== 'function') return
+          scope.effect(() => scope.toolLens.registerPathResolver({
+            id: PANEL_ID,
+            kind: 'paseo',
+            panelId: PANEL_ID,
+            icon: IconHub,
+            highlightIcon: 'sync',
+            commitKinds: ['paseo', 'trigger'],
+            matchPath({ dshFsRel }) {
+              if (!/^(?:fs|ro)\/paseo(?:\/|$)/.test(dshFsRel)) return null
+              const trigger = /^fs\/paseo\/triggers\/([^/]+)\.ya?ml$/.exec(dshFsRel)?.[1] ?? ''
+              return {
+                label: t('tvOpen'),
+                title: t('lensOpenTitle'),
+                highlightLabel: t('lensHighlight'),
+                ...(trigger ? { entityId: trigger } : {}),
+                params: { tab: 'api', ...(trigger ? { trigger } : {}) },
+              }
+            },
+            matchCommit(commit) {
+              const trigger = commit?.identifier || commit?.id || ''
+              return {
+                label: t('tvOpen'),
+                title: t('lensOpenTitle'),
+                highlightLabel: t('lensHighlight'),
+                ...(trigger ? { entityId: trigger } : {}),
+                params: { tab: 'api', ...(trigger ? { trigger } : {}) },
+              }
+            },
+          }), 'paseo-hub: tool-lens path resolver')
+        })
 
         function parseHubCall(phase, block) {
           const settled = phase === 'result' && block && 'kind' in block
@@ -368,7 +358,7 @@ window.__ModuleLoader__.load({
           return PageComp ? h(PageComp, props) : h(PageLoader, props)
         }
 
-        for (const [key, priority] of [['paseo_hub', -10], ['paseo_hub_write', -10], ['paseo_sync', -5]]) {
+        for (const [key, priority] of [['paseo_hub', -10], ['paseo_hub_write', -10], ['paseo_sync', -10]]) {
           ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
             name: 'tool.call.toolview', key, locale: NS, priority,
           }, HubToolRow))

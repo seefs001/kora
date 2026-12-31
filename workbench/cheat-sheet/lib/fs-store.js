@@ -6,6 +6,8 @@ import {
   createEchoSuppressor,
   getDshHomeDir,
   hasNulByte,
+  registerPrefsSchemaFragment,
+  renderPrefsSchemaMd,
   writeFileAtomic,
 } from './dsh-fs.js'
 import {
@@ -29,23 +31,18 @@ export const USAGE_MIRROR_NAME = 'cheat-sheet-usage.json'
 
 const WATCH_DEBOUNCE_MS = 120
 const MAX_FILE_BYTES = 64 * 1024
-const TOP_ALLOWED_KEYS = ['pinned', 'sticky', 'muted', 'recipes']
+const TOP_ALLOWED_KEYS = ['rev', 'pinned', 'sticky', 'muted', 'recipes']
 const RECIPE_ALLOWED_KEYS = ['id', 'title', 'stage', 'skills', 'prompt']
 const READONLY_USAGE_KEYS = new Set(['counts', 'manualCounts', 'manualBackfilled', 'lastUsedAt'])
 
-export const PREFS_SCHEMA_MD = [
-  '# prefs/_SCHEMA.md (read-only)',
-  '',
-  'One plugin per file (never shared across plugins):',
-  '- `model-favorites.yaml` [rw, owner: dsh-model-favorites] - `{ favorites: [{ provider, model }] }` (max 200)',
-  '- `session-groups.yaml` [rw, owner: dsh-session-groups] - `{ groups: [{ id, name (<=80), sessionIds, pinned }] }` (max 200 groups)',
-  '- `cheat-sheet.yaml` [rw, owner: dsh-cheat-sheet] - `{ pinned: ["skill-a"], sticky?: ["poteto-mode"], muted?: [...], recipes?: [{ id, title, stage, skills, prompt? }] }`',
-  '',
-  'Read-only mirrors (managed via Web UI / profile configEditor / dedicated tools, never edit on disk):',
+export const SCHEMA_RW_ENTRY = '- `cheat-sheet.yaml` [rw, owner: dsh-cheat-sheet] - `{ rev?: <int>, pinned: ["skill-a"], sticky?: ["poteto-mode"], muted?: [...], recipes?: [{ id, title, stage, skills, prompt? }] }`'
+export const SCHEMA_RO_ENTRIES = [
   '- `~/.dsh/ro/prefs/cheat-sheet-usage.json` - `{ counts, manualCounts, manualBackfilled, lastUsedAt }`',
-  '- `~/.dsh/ro/config/{service-tiers,model-efforts,bark-notify}.yaml`, `auto-review/*`, `pi-tools-defaults.json`',
-  '',
-].join('\n')
+]
+
+export const PREFS_SCHEMA_MD = renderPrefsSchemaMd([
+  { id: MOUNT_ID, rwEntry: SCHEMA_RW_ENTRY, roEntries: SCHEMA_RO_ENTRIES },
+])
 
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 
@@ -58,7 +55,7 @@ function serializeSkillListBlock(key, list) {
   return `${key}:\n${list.map(name => `  - ${name}`).join('\n')}`
 }
 
-export function serializeCheatSheetYaml(prefsOrPinned) {
+export function serializeCheatSheetYaml(prefsOrPinned, options = {}) {
   const prefs = Array.isArray(prefsOrPinned)
     ? { pinned: prefsOrPinned, sticky: [], muted: [], recipes: [] }
     : {
@@ -67,7 +64,12 @@ export function serializeCheatSheetYaml(prefsOrPinned) {
       muted: Array.isArray(prefsOrPinned?.muted) ? prefsOrPinned.muted : [],
       recipes: Array.isArray(prefsOrPinned?.recipes) ? prefsOrPinned.recipes : [],
     }
-  const blocks = [serializeSkillListBlock('pinned', prefs.pinned)]
+  const explicitRev = options?.rev ?? (!Array.isArray(prefsOrPinned) ? prefsOrPinned?.rev : undefined)
+  const blocks = []
+  if (typeof explicitRev === 'number' && Number.isSafeInteger(explicitRev) && explicitRev >= 0) {
+    blocks.push(`rev: ${explicitRev}`)
+  }
+  blocks.push(serializeSkillListBlock('pinned', prefs.pinned))
   if (prefs.sticky.length > 0) blocks.push(serializeSkillListBlock('sticky', prefs.sticky))
   if (prefs.muted.length > 0) blocks.push(serializeSkillListBlock('muted', prefs.muted))
   if (prefs.recipes.length > 0) {
@@ -717,7 +719,7 @@ function validateRecipesField(targetPath, raw, line, itemLines) {
   return { ok: true, value: out }
 }
 
-export function validateCheatSheetText(targetPath, rawText) {
+export function validateCheatSheetText(targetPath, rawText, options = {}) {
   if (typeof rawText !== 'string') {
     return makeError(targetPath, 'invalid_yaml', {
       line: 1,
@@ -761,6 +763,29 @@ export function validateCheatSheetText(targetPath, rawText) {
       })
     }
   }
+  let parsedRev
+  if (Object.hasOwn(data, 'rev') && data.rev !== null && data.rev !== undefined) {
+    if (typeof data.rev !== 'number' || !Number.isSafeInteger(data.rev) || data.rev < 0) {
+      return makeError(targetPath, 'invalid_field', {
+        line: lineByKey.get('rev'),
+        field: 'rev',
+        got: data.rev,
+        allowed: ['non-negative integer'],
+        hint: 'rev must be a non-negative integer.',
+      })
+    }
+    if (typeof options?.expectedRev === 'number' && Number.isSafeInteger(options.expectedRev) && data.rev !== options.expectedRev) {
+      return makeError(targetPath, 'rev_conflict', {
+        line: lineByKey.get('rev'),
+        field: 'rev',
+        got: data.rev,
+        currentRev: options.expectedRev,
+        allowed: [options.expectedRev],
+        hint: `Revision conflict: expected rev ${options.expectedRev}, got ${data.rev}. Re-read ${FILE_NAME} and retry with rev: ${options.expectedRev}.`,
+      })
+    }
+    parsedRev = data.rev
+  }
   if (!Object.hasOwn(data, 'pinned')) {
     return makeError(targetPath, 'missing_field', {
       line: 1,
@@ -795,13 +820,23 @@ export function validateCheatSheetText(targetPath, rawText) {
   }
 
   const prefs = { pinned: pinnedCheck.value, sticky, muted, recipes }
-  const normalizedText = serializeCheatSheetYaml(prefs)
+  const normalizedRev = typeof options?.nextRev === 'number' && Number.isSafeInteger(options.nextRev)
+    ? options.nextRev
+    : parsedRev
+  const normalizedText = serializeCheatSheetYaml(prefs, normalizedRev !== undefined ? { rev: normalizedRev } : undefined)
   return {
     ok: true,
     canonicalPath: targetPath,
     normalizedText,
     meta: prefs,
-    receipt: { count: prefs.pinned.length, sticky: prefs.sticky.length, muted: prefs.muted.length, recipes: prefs.recipes.length },
+    expectedRev: parsedRev,
+    receipt: {
+      count: prefs.pinned.length,
+      sticky: prefs.sticky.length,
+      muted: prefs.muted.length,
+      recipes: prefs.recipes.length,
+      ...(normalizedRev !== undefined ? { rev: normalizedRev } : {}),
+    },
   }
 }
 
@@ -828,6 +863,7 @@ export function createCheatSheetFsStore({
   let watcher = null
   let watchTimer = null
   let unregisterMount = null
+  let unregisterSchema = null
 
   const extractPrefs = state => ({
     pinned: Array.isArray(state?.pinned) ? state.pinned : [],
@@ -857,8 +893,8 @@ export function createCheatSheetFsStore({
     await unlink(target).catch(() => {})
   }
 
-  const writePrefsYaml = async stateOrPrefs => {
-    const text = serializeCheatSheetYaml(stateOrPrefs)
+  const writePrefsYaml = async (stateOrPrefs, rev = mountRev) => {
+    const text = serializeCheatSheetYaml(stateOrPrefs, { rev })
     await writeFileAtomic(canonicalFilePath, text, { echoSuppressor, skipIfUnchanged: true })
     return text
   }
@@ -877,28 +913,29 @@ export function createCheatSheetFsStore({
     } catch (error) {
       if (error?.code === 'ENOENT') {
         const current = extractPrefs(getState?.())
-        await writeFileAtomic(canonicalFilePath, serializeCheatSheetYaml(current), { echoSuppressor })
+        await writeFileAtomic(canonicalFilePath, serializeCheatSheetYaml(current, { rev: mountRev }), { echoSuppressor })
         await clearErrorSidecar()
       }
       return
     }
     if (echoSuppressor.isEcho(canonicalFilePath, text)) return
     const current = extractPrefs(getState?.())
-    if (text === serializeCheatSheetYaml(current)) {
+    if (text === serializeCheatSheetYaml(current, { rev: mountRev })) {
       await clearErrorSidecar()
       return
     }
-    const validation = validateCheatSheetText(canonicalFilePath, text)
+    const validation = validateCheatSheetText(canonicalFilePath, text, { expectedRev: mountRev, nextRev: mountRev + 1 })
     if (!validation.ok) {
       await writeErrorSidecar(validation.error)
       return
     }
     await clearErrorSidecar()
     const nextPrefs = validation.meta
-    await writeFileAtomic(canonicalFilePath, validation.normalizedText, { echoSuppressor, skipIfUnchanged: true })
+    const nextRev = ++mountRev
+    await writeFileAtomic(canonicalFilePath, serializeCheatSheetYaml(nextPrefs, { rev: nextRev }), { echoSuppressor, skipIfUnchanged: true })
     if (!prefsEqual(current, nextPrefs)) {
       await notifyExternal(nextPrefs, {
-        rev: ++mountRev,
+        rev: nextRev,
         path: canonicalFilePath,
       })
     }
@@ -956,7 +993,10 @@ export function createCheatSheetFsStore({
         hint: `Only ${FILE_NAME} is writable under ${MOUNT_ID}.`,
       })
     }
-    const result = validateCheatSheetText(canonicalFilePath, input?.afterText)
+    const result = validateCheatSheetText(canonicalFilePath, input?.afterText, {
+      expectedRev: mountRev,
+      nextRev: mountRev + 1,
+    })
     if (result.ok && typeof result.normalizedText === 'string') {
       echoSuppressor.record(canonicalFilePath, result.normalizedText)
     }
@@ -973,26 +1013,43 @@ export function createCheatSheetFsStore({
         hint: `Only ${FILE_NAME} is writable under ${MOUNT_ID}.`,
       })
     }
-    let meta = input?.validation?.meta ?? input?.result?.meta ?? null
-    let receipt = input?.validation?.receipt ?? input?.result?.receipt ?? null
+    const prevalidated = input?.validation ?? input?.result ?? null
+    let meta = prevalidated?.meta ?? null
+    let receipt = prevalidated?.receipt ?? null
+    let expectedRev = prevalidated ? prevalidated.expectedRev : undefined
     if (!meta) {
-      const checked = validateCheatSheetText(canonicalFilePath, input?.afterText)
+      const checked = validateCheatSheetText(canonicalFilePath, input?.afterText, {
+        expectedRev: mountRev,
+        nextRev: mountRev + 1,
+      })
       if (!checked.ok) return checked
       meta = checked.meta
       receipt = checked.receipt
+      expectedRev = checked.expectedRev
+    } else if (typeof expectedRev === 'number' && expectedRev !== mountRev) {
+      return makeError(canonicalFilePath, 'rev_conflict', {
+        field: 'rev',
+        got: expectedRev,
+        currentRev: mountRev,
+        allowed: [mountRev],
+        hint: `Revision conflict: expected rev ${mountRev}, got ${expectedRev}. Re-read ${FILE_NAME} and retry with rev: ${mountRev}.`,
+      })
     }
+    const nextRev = ++mountRev
+    const canonicalText = serializeCheatSheetYaml(meta, { rev: nextRev })
     if (typeof input?.afterText === 'string') {
       echoSuppressor.record(canonicalFilePath, input.afterText)
     }
+    await writeFileAtomic(canonicalFilePath, canonicalText, { echoSuppressor, skipIfUnchanged: true })
     await clearErrorSidecar()
     const current = extractPrefs(getState?.())
     if (!prefsEqual(current, meta)) {
       await notifyExternal(meta, {
-        rev: ++mountRev,
+        rev: nextRev,
         path: canonicalFilePath,
       })
     }
-    return { ok: true, receipt: receipt ?? { count: meta.pinned.length } }
+    return { ok: true, receipt: { ...(receipt ?? { count: meta.pinned.length }), rev: nextRev } }
   })
 
   const init = async domainState => {
@@ -1008,12 +1065,18 @@ export function createCheatSheetFsStore({
     if (closed) return domainPrefs
 
     const schemaPath = await assertRealpathWithin(canonicalPrefsDir, join(canonicalPrefsDir, SCHEMA_FILE_NAME))
-    await writeFileAtomic(schemaPath, PREFS_SCHEMA_MD, {
-      readOnly: true,
-      skipIfUnchanged: true,
+    unregisterSchema = await registerPrefsSchemaFragment({
+      prefsDir: canonicalPrefsDir,
+      id: MOUNT_ID,
+      rwEntry: SCHEMA_RW_ENTRY,
+      roEntries: SCHEMA_RO_ENTRIES,
       echoSuppressor,
     })
-    if (closed) return domainPrefs
+    if (closed) {
+      unregisterSchema?.()
+      unregisterSchema = null
+      return domainPrefs
+    }
 
     const migratedPath = await assertRealpathWithin(canonicalPrefsDir, join(canonicalPrefsDir, MIGRATED_FILE_NAME))
     let hasMigratedMarker = false
@@ -1072,7 +1135,8 @@ export function createCheatSheetFsStore({
         muted: mergeSkillList(diskPrefs.muted, domainPrefs.muted),
         recipes: mergeRecipeList(diskPrefs.recipes, domainPrefs.recipes),
       }
-      await writeFileAtomic(canonicalFilePath, serializeCheatSheetYaml(mergedPrefs), { echoSuppressor })
+      const initialRev = Math.max(1, mountRev + 1)
+      await writeFileAtomic(canonicalFilePath, serializeCheatSheetYaml(mergedPrefs, { rev: initialRev }), { echoSuppressor })
       const verifyText = await readFile(canonicalFilePath, 'utf8')
       const verify = validateCheatSheetText(canonicalFilePath, verifyText)
       if (!verify.ok) {
@@ -1087,29 +1151,36 @@ export function createCheatSheetFsStore({
       await writeFileAtomic(migratedPath, marker, { readOnly: true, echoSuppressor })
       await clearErrorSidecar()
       resolvedPrefs = verify.meta
+      mountRev = initialRev
     } else if (diskText !== null) {
       const diskCheck = validateCheatSheetText(canonicalFilePath, diskText)
       if (diskCheck.ok) {
+        const initialRev = typeof diskCheck.expectedRev === 'number' && diskCheck.expectedRev > 0
+          ? diskCheck.expectedRev
+          : Math.max(1, mountRev + 1)
         await clearErrorSidecar()
-        await writeFileAtomic(canonicalFilePath, diskCheck.normalizedText, {
+        await writeFileAtomic(canonicalFilePath, serializeCheatSheetYaml(diskCheck.meta, { rev: initialRev }), {
           echoSuppressor,
           skipIfUnchanged: true,
         })
         resolvedPrefs = diskCheck.meta
+        mountRev = initialRev
       } else {
         await writeErrorSidecar(diskCheck.error)
         resolvedPrefs = domainPrefs
+        mountRev = Math.max(1, mountRev + 1)
       }
     } else {
+      const initialRev = Math.max(1, mountRev + 1)
       resolvedPrefs = hasMigratedMarker ? { pinned: [], sticky: [], muted: [], recipes: [] } : domainPrefs
-      await writeFileAtomic(canonicalFilePath, serializeCheatSheetYaml(resolvedPrefs), { echoSuppressor })
+      await writeFileAtomic(canonicalFilePath, serializeCheatSheetYaml(resolvedPrefs, { rev: initialRev }), { echoSuppressor })
       await clearErrorSidecar()
+      mountRev = initialRev
     }
 
     await syncUsageMirror(domainState)
     if (closed) return resolvedPrefs
     initialized = true
-    mountRev += 1
 
     if (bus && typeof bus.registerMount === 'function') {
       unregisterMount = bus.registerMount({
@@ -1118,7 +1189,7 @@ export function createCheatSheetFsStore({
         scope: 'global-rw',
         root: canonicalFilePath,
         mode: 'rw',
-        schemaFile: join(canonicalPrefsDir, SCHEMA_FILE_NAME),
+        schemaFile: schemaPath,
         summary: 'Skill hub preferences (pinned, sticky, muted, workflow recipes) in cheat-sheet.yaml',
         validateWrite,
         commitWrite,
@@ -1130,9 +1201,9 @@ export function createCheatSheetFsStore({
 
   const syncPrefsToDisk = async prefs => {
     if (closed || !initialized) return
-    await writePrefsYaml(prefs)
-    await clearErrorSidecar()
     mountRev += 1
+    await writePrefsYaml(prefs, mountRev)
+    await clearErrorSidecar()
     bus?.emitChange?.({ mount: MOUNT_ID, rev: mountRev, path: canonicalFilePath })
   }
 
@@ -1149,6 +1220,10 @@ export function createCheatSheetFsStore({
     if (unregisterMount) {
       try { unregisterMount() } catch {}
       unregisterMount = null
+    }
+    if (unregisterSchema) {
+      try { unregisterSchema() } catch {}
+      unregisterSchema = null
     }
   }
 

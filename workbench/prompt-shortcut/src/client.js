@@ -46,8 +46,12 @@ window.__ModuleLoader__.load({
         removeSample: '移除示例', sampleRemoved: '已移除示例。', sample: '示例 · 点一下试试', sampleTitle: '先说结论', sampleBody: '先告诉我该不该改，再解释最重要的原因。',
         noMatches: '没找到匹配的片段。', insert: '插入光标处', replace: '替换选中文字', noSend: '不会自动发送',
         synced: '保存在本机 DSH Host（跨浏览器同步），不包含附件。',
-        local: 'Host 存储不可用，当前仅保存在此浏览器。',
+        local: 'Host 存储暂不可用，当前为只读状态，请重试连接。',
+        retry: '重试连接',
         failed: '无法读写片段，请稍后重试。',
+        openSnippet: '在常用片段中打开',
+        openSnippetTitle: '在常用片段面板中打开此片段',
+        highlightLabel: '已更新片段',
         changed: '草稿已变化或暂不可编辑。请关闭面板，重新定位光标后再试。', missing: '这条片段已被移除，请重新打开面板。',
         shortcutHint: '↑ ↓ 选择 · Enter 插入', replaceHint: '↑ ↓ 选择 · Enter 替换选中文字', saved: '已保存「{title}」。',
         exportBtn: '导出', importBtn: '导入', imported: '已导入 {n} 条片段。', importedPartial: '已导入 {added} 条片段，跳过 {skipped} 条重复项。', importedNone: '未导入新片段（跳过 {skipped} 条重复项）。', importFailed: '导入文件格式无效。',
@@ -73,8 +77,12 @@ window.__ModuleLoader__.load({
         removeSample: 'Remove example', sampleRemoved: 'Example removed.', sample: 'Example · try it', sampleTitle: 'Start with the conclusion', sampleBody: 'Tell me whether to make the change, then explain the most important reason.',
         noMatches: 'No matching snippets.', insert: 'Insert at cursor', replace: 'Replace selected text', noSend: 'Nothing is sent',
         synced: 'Saved on this DSH Host (synced across browsers), without attachments.',
-        local: 'Host storage unavailable; saved only in this browser.',
+        local: 'Host storage unavailable; read-only until reconnected.',
+        retry: 'Retry',
         failed: 'Could not read or save snippets. Please try again.',
+        openSnippet: 'Open in Snippets',
+        openSnippetTitle: 'Open this snippet in Prompt shortcuts',
+        highlightLabel: 'Updated snippet',
         changed: 'The draft changed or is busy. Close this panel, place the cursor, then try again.', missing: 'This snippet was removed. Reopen the panel to refresh.',
         shortcutHint: '↑ ↓ choose · Enter to insert', replaceHint: '↑ ↓ choose · Enter to replace selection', saved: 'Saved “{title}”.',
         exportBtn: 'Export', importBtn: 'Import', imported: 'Imported {n} snippets.', importedPartial: 'Imported {added} snippets, skipped {skipped} duplicates.', importedNone: 'No new snippets imported ({skipped} duplicates skipped).', importFailed: 'Invalid snippet JSON file.',
@@ -93,7 +101,7 @@ window.__ModuleLoader__.load({
     }
 
 
-    function readLocalLibrary() {
+    function readLegacyLocalLibrary() {
       try {
         const rows = JSON.parse(localStorage.getItem(KEY) ?? '[]')
         if (!Array.isArray(rows)) return []
@@ -103,10 +111,12 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function writeLocalLibrary(items, sampleHidden) {
-      localStorage.setItem(KEY, JSON.stringify(items))
-      if (sampleHidden) localStorage.setItem(SAMPLE_HIDDEN_KEY, '1')
-      else localStorage.removeItem(SAMPLE_HIDDEN_KEY)
+    function clearLegacyLocalLibrary() {
+      try {
+        localStorage.removeItem(KEY)
+        localStorage.removeItem(SAMPLE_HIDDEN_KEY)
+        localStorage.setItem(MIGRATED_KEY, '1')
+      } catch {}
     }
 
     function makeId() {
@@ -341,50 +351,6 @@ window.__ModuleLoader__.load({
       return hub
     }
 
-    function getPanelNavBus() {
-      const root = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : null)
-      if (!root) return null
-      const key = Symbol.for('dsh-plugins.panel-nav.v1')
-      if (!root[key]) {
-        let seq = 0
-        const latest = new Map()
-        const listeners = new Map()
-        root[key] = {
-          version: 1,
-          navigate(panelId, target = null) {
-            if (typeof panelId !== 'string' || !panelId) return { seq: 0, handled: false }
-            seq += 1
-            const entry = { panelId, target: target && typeof target === 'object' ? { ...target } : null, seq, ts: Date.now() }
-            latest.set(panelId, entry)
-            let handled = false
-            const set = listeners.get(panelId)
-            if (set) {
-              for (const fn of Array.from(set)) {
-                try {
-                  if (fn(entry) === true) handled = true
-                } catch {}
-              }
-            }
-            return { seq, handled }
-          },
-          peek(panelId) {
-            return latest.get(panelId) ?? null
-          },
-          subscribe(panelId, fn) {
-            if (typeof panelId !== 'string' || !panelId || typeof fn !== 'function') return () => {}
-            let set = listeners.get(panelId)
-            if (!set) { set = new Set(); listeners.set(panelId, set) }
-            set.add(fn)
-            return () => {
-              set.delete(fn)
-              if (set.size === 0) listeners.delete(panelId)
-            }
-          },
-        }
-      }
-      return root[key]
-    }
-
     function matchSnippetByTarget(rows, target) {
       if (!target || !Array.isArray(rows) || rows.length === 0) return null
       const exact = rows.find(r => r.id === target)
@@ -455,6 +421,33 @@ window.__ModuleLoader__.load({
         setError('')
       }
 
+      const loadFromHost = async () => {
+        try {
+          let state = await hostGetState()
+          if (!aliveRef.current) return
+          const localItems = readLegacyLocalLibrary()
+          const localHidden = (() => {
+            try { return localStorage.getItem(SAMPLE_HIDDEN_KEY) === '1' } catch { return false }
+          })()
+          const alreadyMigrated = (() => {
+            try { return localStorage.getItem(MIGRATED_KEY) === '1' } catch { return true }
+          })()
+          if (!alreadyMigrated && (localItems.length > 0 || localHidden) && (state.items?.length ?? 0) === 0) {
+            state = await hostOp({ action: 'import', items: localItems, sampleHidden: localHidden })
+            clearLegacyLocalLibrary()
+          } else if (!alreadyMigrated) {
+            clearLegacyLocalLibrary()
+          }
+          if (!aliveRef.current) return
+          setHostSynced(true)
+          applySyncedState(state, false)
+        } catch {
+          if (!aliveRef.current) return
+          setHostSynced(false)
+          setError('local')
+        }
+      }
+
       useLayoutEffect(() => {
         aliveRef.current = true
         const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null
@@ -465,31 +458,7 @@ window.__ModuleLoader__.load({
         }
         channel?.addEventListener('message', onMsg)
 
-        async function load() {
-          try {
-            let state = await hostGetState()
-            if (!aliveRef.current) return
-            const localItems = readLocalLibrary()
-            const localHidden = localStorage.getItem(SAMPLE_HIDDEN_KEY) === '1'
-            const alreadyMigrated = localStorage.getItem(MIGRATED_KEY) === '1'
-            if (!alreadyMigrated && (localItems.length > 0 || localHidden) && (state.items?.length ?? 0) === 0) {
-              state = await hostOp({ action: 'import', items: localItems, sampleHidden: localHidden })
-              try { localStorage.setItem(MIGRATED_KEY, '1') } catch {}
-            } else if (!alreadyMigrated && (state.items?.length ?? 0) > 0) {
-              try { localStorage.setItem(MIGRATED_KEY, '1') } catch {}
-            }
-            if (!aliveRef.current) return
-            setHostSynced(true)
-            applySyncedState(state, false)
-          } catch {
-            if (!aliveRef.current) return
-            setHostSynced(false)
-            setSampleHidden(localStorage.getItem(SAMPLE_HIDDEN_KEY) === '1')
-            setRows(readLocalLibrary())
-          }
-        }
-
-        void load()
+        void loadFromHost()
         return () => {
           aliveRef.current = false
           if (insertFrameRef.current) {
@@ -618,34 +587,21 @@ window.__ModuleLoader__.load({
         return () => clearTimeout(timer)
       }, [statusMsg])
 
-      async function mutate(payload, localTransform) {
+      async function mutate(payload) {
         if (aliveRef.current) {
           setSaved('')
           setStatusMsg('')
         }
-        if (hostSynced) {
-          try {
-            const next = await hostOp(payload)
-            applySyncedState(next, true)
-            return next
-          } catch (err) {
-            if (aliveRef.current) setError(err?.code === 'snippet_limit' ? 'full' : 'failed')
-            return null
-          }
+        if (!hostSynced) {
+          if (aliveRef.current) setError('local')
+          return null
         }
         try {
-          const current = rows ?? readLocalLibrary()
-          const next = localTransform(current, sampleHidden)
-          if (!next) { if (aliveRef.current) setError('missing'); return null }
-          if (next.items.length > MAX_ITEMS && next.items.length > current.length) {
-            if (aliveRef.current) setError('full')
-            return null
-          }
-          writeLocalLibrary(next.items, next.sampleHidden)
+          const next = await hostOp(payload)
           applySyncedState(next, true)
           return next
-        } catch {
-          if (aliveRef.current) setError('failed')
+        } catch (err) {
+          if (aliveRef.current) setError(err?.code === 'snippet_limit' ? 'full' : 'failed')
           return null
         }
       }
@@ -913,7 +869,9 @@ window.__ModuleLoader__.load({
       }
 
       const list = rows === null
-        ? h('div', { className: 'ps-empty', role: 'status' }, h('p', null, t('loading')))
+        ? h('div', { className: 'ps-empty', role: hostSynced ? 'status' : 'alert' },
+          h('p', null, t(hostSynced ? 'loading' : 'local')),
+          !hostSynced && renderBtn({ variant: 'outline', size: 'sm', onClick: () => void loadFromHost() }, t('retry')))
         : h('div', { className: 'ps-body' },
           hasItems && h('div', { className: 'ps-toolbar' },
             renderInput({
@@ -928,7 +886,7 @@ window.__ModuleLoader__.load({
               onChange: e => { setQuery(e.target.value); setMore(null); setHighlight(null) },
               onKeyDown: onListKey,
             }),
-            renderBtn({ variant: 'primary', size: 'sm', icon: h(PlusIcon, { size: 14 }), onClick: () => begin(null) }, t('new'))),
+            renderBtn({ variant: 'primary', size: 'sm', icon: h(PlusIcon, { size: 14 }), disabled: !hostSynced, onClick: () => begin(null) }, t('new'))),
           h('div', { className: 'ps-scroll' }, hasItems
             ? (visible.length
               ? groups.map(([name, items]) => h('section', { key: name },
@@ -939,10 +897,13 @@ window.__ModuleLoader__.load({
               h('div', { className: 'ps-empty' }, h('p', null, t('empty')),
                 renderBtn({
                   variant: 'primary', size: 'sm', icon: h(PlusIcon, { size: 14 }), ref: primary, 'data-modal-autofocus': '',
+                  disabled: !hostSynced,
                   onClick: () => begin(null, draft),
                 }, t(draft.trim() ? 'fromDraft' : 'first'))),
               !sampleHidden && h(React.Fragment, null, h('h3', { className: 'ps-group' }, t('sample')), renderRow(sample, true)))),
-          error && h('p', { className: 'ps-error', role: 'alert' }, t(error)),
+          error && h('div', { className: 'ps-feedback', role: 'alert' },
+            h('span', { className: 'ps-error' }, t(error)),
+            !hostSynced && renderBtn({ variant: 'outline', size: 'sm', onClick: () => void loadFromHost() }, t('retry'))),
           saved && h('div', { className: 'ps-feedback', role: 'status' }, t('saved', { title: saved })),
           statusMsg && h('div', { className: 'ps-feedback', role: 'status' }, statusMsg),
           deleted && h('div', { className: 'ps-feedback' },
@@ -1140,16 +1101,66 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         for (const [lang, dict] of Object.entries(dicts)) ctx.effect(() => ctx.locale.register(NS, lang, dict))
         const translate = ctx.locale.bind(NS)
-        const navBus = getPanelNavBus()
-        if (navBus) {
-          ctx.effect(() => navBus.subscribe(NS, entry => {
-            if (typeof window === 'undefined') return false
-            const target = entry?.target ?? {}
-            const snippetId = typeof target.snippetId === 'string' ? target.snippetId : (typeof target.id === 'string' ? target.id : '')
-            window.dispatchEvent(new CustomEvent(OPEN_EVENT, { detail: { sessionId: target.sessionId, snippetId } }))
-            return true
-          }), 'prompt-shortcut: panel nav')
-        }
+        ctx.inject?.(['layout'], scope => {
+          if (typeof scope.layout?.registerPanelNavigator !== 'function') return
+          scope.effect(() => scope.layout.registerPanelNavigator(NS, target => {
+            if (typeof window === 'undefined') return { handled: false }
+            const params = target?.params ?? {}
+            const snippetId = typeof params.snippetId === 'string'
+              ? params.snippetId
+              : (typeof params.id === 'string' ? params.id : '')
+            window.dispatchEvent(new CustomEvent(OPEN_EVENT, { detail: { sessionId: params.sessionId, snippetId } }))
+            return { handled: true }
+          }), 'prompt-shortcut: panel navigator')
+        })
+        ctx.inject?.(['toolLens'], scope => {
+          if (typeof scope.toolLens?.registerPathResolver !== 'function') return
+          const cleanSeg = seg => (!seg || seg.startsWith('_') || seg.endsWith('.conflict') || seg.endsWith('.conflict.md') || seg.endsWith('.error.json') ? '' : seg)
+          scope.effect(() => scope.toolLens.registerPathResolver({
+            id: NS,
+            kind: 'snippets',
+            panelId: NS,
+            slot: 'conversation.input.left',
+            needLayout: false,
+            icon: IconEditOutlineRegular || SnippetIcon,
+            highlightIcon: 'edit',
+            commitKinds: ['snippet'],
+            matchPath({ dshFsRel, commits }) {
+              if (!/^fs\/snippets(?:\/|$)/.test(dshFsRel)) return null
+              const pathId = cleanSeg(/^fs\/snippets\/([^/]+)\.md$/.exec(dshFsRel)?.[1] ?? '')
+              let commitId = ''
+              for (let i = commits.length - 1; i >= 0; i -= 1) {
+                const c = commits[i]
+                if (typeof c?.id === 'string' && c.id) { commitId = c.id; break }
+                if (typeof c?.safeId === 'string' && c.safeId) { commitId = c.safeId; break }
+              }
+              const snippetId = commitId || pathId
+              return {
+                label: translate('openSnippet'),
+                title: translate('openSnippetTitle'),
+                highlightLabel: translate('highlightLabel'),
+                ...(snippetId ? { entityId: snippetId } : {}),
+                buildParams: sessionId => ({
+                  ...(snippetId ? { snippetId } : {}),
+                  ...(sessionId ? { sessionId } : {}),
+                }),
+              }
+            },
+            matchCommit(commit) {
+              const snippetId = commit?.identifier || commit?.id || commit?.safeId || ''
+              return {
+                label: translate('openSnippet'),
+                title: translate('openSnippetTitle'),
+                highlightLabel: translate('highlightLabel'),
+                ...(snippetId ? { entityId: snippetId } : {}),
+                buildParams: sessionId => ({
+                  ...(snippetId ? { snippetId } : {}),
+                  ...(sessionId ? { sessionId } : {}),
+                }),
+              }
+            },
+          }), 'prompt-shortcut: tool-lens path resolver')
+        })
         let hasCommandUi = false
         const cmdListeners = new Set()
         const notifyCmd = () => { for (const fn of cmdListeners) fn() }

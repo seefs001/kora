@@ -71,10 +71,13 @@ function projectTerminal(term) {
     created_ms: term.created_ms ?? null,
     status_ms: term.status_ms ?? null,
     finished_ms: term.finished_ms ?? null,
+    ...(term.transport ? { transport: term.transport } : {}),
+    ...(term.ptyId ? { ptyId: term.ptyId } : {}),
+    ...(term.machineId ? { machineId: term.machineId } : {}),
   }
 }
 
-export function createHerdrFsProjection(coreClient, logger) {
+export function createHerdrFsProjection(coreClient, logger, daemonPty = null) {
   const root = getHerdrRoRoot()
   const schemaFile = resolveHerdrSchemaPath()
   const terminalsPath = join(root, 'terminals.json')
@@ -95,7 +98,10 @@ export function createHerdrFsProjection(coreClient, logger) {
 
   const writeSnapshotNow = async () => {
     if (disposed) return
-    const snap = coreClient.getSnapshot()
+    const baseSnap = coreClient.getSnapshot()
+    const snap = daemonPty && typeof daemonPty.mergeSnapshot === 'function'
+      ? daemonPty.mergeSnapshot(baseSnap)
+      : baseSnap
     const terminalsDoc = {
       status: snap.status,
       version: snap.version ?? null,
@@ -137,7 +143,7 @@ export function createHerdrFsProjection(coreClient, logger) {
     root,
     mode: 'ro',
     schemaFile,
-    summary: 'Read-only Herdr persistent terminals and SSH machines (terminals.json, machines.json, demand-materialized screens/<safeAddr>.txt)',
+    summary: 'Read-only Herdr persistent terminals and SSH/dshd machines (terminals.json, machines.json, demand-materialized screens/<safeAddr>.txt)',
   })
 
   void enqueue(async () => {
@@ -147,6 +153,8 @@ export function createHerdrFsProjection(coreClient, logger) {
 
   coreClient.on('state', onState)
   coreClient.on('event', onEvent)
+  daemonPty?.on?.('change', onState)
+  daemonPty?.on?.('event', onEvent)
 
   async function materializeScreen(addr, plainText, meta = {}) {
     if (disposed || !addr) return null
@@ -183,6 +191,8 @@ export function createHerdrFsProjection(coreClient, logger) {
     }
     coreClient.off('state', onState)
     coreClient.off('event', onEvent)
+    daemonPty?.off?.('change', onState)
+    daemonPty?.off?.('event', onEvent)
     try { disposeMount() } catch {}
   }
 

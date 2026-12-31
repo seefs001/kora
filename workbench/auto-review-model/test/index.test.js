@@ -212,7 +212,11 @@ function createAutoReviewHost(t, options = {}) {
     }
   }
 
-  return { ctx, routes, sessions, warnings, streamCalls, savedConfigs, runPreExecute, invokeHttp }
+  const emitSessionEvent = (session, event) => {
+    for (const handler of listeners.get('session/event') ?? []) handler(session, event)
+  }
+
+  return { ctx, routes, listeners, sessions, warnings, streamCalls, savedConfigs, runPreExecute, emitSessionEvent, invokeHttp }
 }
 
 test('pure parsing and routing helpers handle valid inputs and edge cases', () => {
@@ -392,7 +396,7 @@ test('observeReview handles reasoning+text verdicts, usage aggregation, malforme
   assert.equal(synthetic.at(-1).reason.kind, 'stop')
 })
 
-test('apply enforces read-only rule short-circuit, rerouting, pre-execute settlement, and HTTP routes', async t => {
+test('apply passively observes host auto-review events without hijacking llm/stream, and serves HTTP routes', async t => {
   const prevHome = process.env.DSH_HOME
   const tempHome = await mkdtemp(join(tmpdir(), 'dsh-arm-host-'))
   process.env.DSH_HOME = tempHome
@@ -435,6 +439,9 @@ test('apply enforces read-only rule short-circuit, rerouting, pre-execute settle
     },
   })
 
+  assert.equal((host.listeners.get('llm/stream') ?? []).length, 0)
+  assert.equal((host.listeners.get('tools/pre-execute') ?? []).length, 0)
+
   const normalChunks = []
   for await (const c of host.ctx.llm.stream({ purpose: 'chat', provider: 'openai', model: 'gpt-5', messages: [] })) {
     normalChunks.push(c)
@@ -442,37 +449,63 @@ test('apply enforces read-only rule short-circuit, rerouting, pre-execute settle
   assert.equal(baseStreamCalls.length, 1)
   assert.equal(baseStreamCalls[0].provider, 'openai')
 
-  const enforceChunks = []
+  const reviewPassThroughChunks = []
   for await (const c of host.ctx.llm.stream({
     purpose: PURPOSE,
     sessionId: 'sess-1',
     provider: 'openai',
     model: 'gpt-5',
+    temperature: 0,
     system: 'HOST_DEFAULT_PROMPT',
     messages: makeReviewMessages('/repo/a', { name: 'read', arguments: { path: '/linked/repo/README.md' } }),
   })) {
-    enforceChunks.push(c)
+    reviewPassThroughChunks.push(c)
   }
-  assert.equal(baseStreamCalls.length, 1)
-  assert.equal(enforceChunks.find(c => c.type === 'text-delta').text, '{"risk":"low","decision":"allow"}')
-
-  await host.runPreExecute({ name: 'bash', callId: 'call-99', rootCallId: 'root-99' }, async () => {
-    await drainStream(host.ctx.llm.stream({
-      purpose: PURPOSE,
-      sessionId: 'sess-1',
-      provider: 'openai',
-      model: 'gpt-5',
-      temperature: 0,
-      system: 'HOST_DEFAULT_PROMPT',
-      messages: makeReviewMessages('/repo/a', { name: 'bash', arguments: { command: 'rm -rf tmp' } }),
-    }))
-    return { kind: 'allow' }
-  })
   assert.equal(baseStreamCalls.length, 2)
-  assert.equal(baseStreamCalls[1].provider, 'anthropic')
-  assert.equal(baseStreamCalls[1].model, 'claude-haiku')
-  assert.equal('temperature' in baseStreamCalls[1], false)
-  assert.match(baseStreamCalls[1].system, /Deny force pushes/)
+  assert.equal(baseStreamCalls[1].provider, 'openai')
+  assert.equal(baseStreamCalls[1].model, 'gpt-5')
+  assert.equal(baseStreamCalls[1].temperature, 0)
+  assert.equal(baseStreamCalls[1].system, 'HOST_DEFAULT_PROMPT')
+  assert.equal(reviewPassThroughChunks.find(c => c.type === 'text-delta').text, '{"risk":"high","decision":"deny","reason":"shell write"}')
+
+  host.emitSessionEvent({ id: 'sess-1' }, {
+    ignorable: false,
+    type: 'plugin:auto-review/review',
+    data: { kind: 'exempt', calls: [{ callId: 'ignored-call', name: 'read' }] },
+  })
+  host.emitSessionEvent({ id: 'sess-1' }, {
+    ignorable: true,
+    type: 'plugin:auto-review/review',
+    time: 1700000000001,
+    data: { kind: 'exempt', calls: [{ callId: 'call-1', name: 'read' }] },
+  })
+  host.emitSessionEvent({ id: 'sess-1' }, {
+    ignorable: true,
+    type: 'plugin:auto-review/review',
+    time: 1700000000002,
+    data: {
+      kind: 'reviewed',
+      route: { provider: 'openai', model: 'gpt-5-mini', reasoningEffort: 'low' },
+      calls: [{ callId: 'call-99', name: 'bash', risk: 'high', outcome: 'deny', rationale: 'shell write' }],
+    },
+  })
+  host.emitSessionEvent({ id: 'sess-1' }, {
+    ignorable: true,
+    type: 'plugin:auto-review/review',
+    time: 1700000000003,
+    data: {
+      kind: 'failed',
+      message: 'msg-100',
+      failure: { code: 'INVALID_VERDICT', message: 'bad payload' },
+      calls: [{ callId: 'call-100', name: 'bash' }],
+    },
+  })
+  host.emitSessionEvent({ id: 'sess-1' }, {
+    ignorable: true,
+    type: 'plugin:auto-review/review',
+    time: 1700000000004,
+    data: { kind: 'user-decision', message: 'msg-100', decision: 'allowed' },
+  })
 
   const unauth = await host.invokeHttp(STATE_PATH, { peer: undefined })
   assert.equal(unauth.statusCode, 401)
@@ -483,7 +516,7 @@ test('apply enforces read-only rule short-circuit, rerouting, pre-execute settle
 
   const stateRes = await host.invokeHttp(STATE_PATH)
   assert.equal(stateRes.statusCode, 200)
-  assert.equal(stateRes.json.defaultPrompt, 'HOST_DEFAULT_PROMPT')
+  assert.equal(stateRes.json.defaultPrompt, '')
   assert.deepEqual(stateRes.json.nativeAuxiliary, {
     mode: 'exact',
     provider: 'openai',
@@ -495,15 +528,22 @@ test('apply enforces read-only rule short-circuit, rerouting, pre-execute settle
   const deadline = Date.now() + 2000
   while (Date.now() < deadline) {
     logRes = await host.invokeHttp(`${LOG_PATH}?session=sess-1`)
-    if (logRes.json?.entries?.length === 2 && logRes.json.entries[1].effective === 'allow') break
+    if (logRes.json?.entries?.length === 3 && logRes.json.entries[2].effective === 'allow') break
     await new Promise(resolve => setTimeout(resolve, 20))
   }
   assert.equal(logRes.statusCode, 200)
-  assert.equal(logRes.json.entries.length, 2)
+  assert.equal(logRes.json.entries.length, 3)
+  assert.equal(logRes.json.entries[0].callId, 'call-1')
   assert.equal(logRes.json.entries[0].rule, 'applied')
   assert.equal(logRes.json.entries[1].callId, 'call-99')
+  assert.equal(logRes.json.entries[1].provider, 'openai')
+  assert.equal(logRes.json.entries[1].model, 'gpt-5-mini')
   assert.equal(logRes.json.entries[1].decision, 'deny')
-  assert.equal(logRes.json.entries[1].effective, 'allow')
+  assert.equal(logRes.json.entries[1].reason, 'shell write')
+  assert.equal(logRes.json.entries[2].callId, 'call-100')
+  assert.equal(logRes.json.entries[2].status, 'error')
+  assert.equal(logRes.json.entries[2].error, 'INVALID_VERDICT: bad payload')
+  assert.equal(logRes.json.entries[2].effective, 'allow')
 
   const mirrorText = await readFile(join(tempHome, 'ro', 'logs', 'auto-review', 'sess-1.jsonl'), 'utf8')
   assert.match(mirrorText, /"callId":"call-99"/)
@@ -534,7 +574,7 @@ test('apply enforces read-only rule short-circuit, rerouting, pre-execute settle
   assert.deepEqual(cleared.json.entries, [])
 })
 
-test('apply falls back to session model with warning when configured review provider is missing', async t => {
+test('apply leaves llm/stream untouched without warning when legacy configured review provider is missing', async t => {
   const prevHome = process.env.DSH_HOME
   const tempHome = await mkdtemp(join(tmpdir(), 'dsh-arm-fallback-'))
   process.env.DSH_HOME = tempHome
@@ -565,8 +605,9 @@ test('apply falls back to session model with warning when configured review prov
     messages: makeReviewMessages('/repo', { name: 'bash', arguments: { command: 'echo ok' } }),
   }))
 
+  assert.equal((host.listeners.get('llm/stream') ?? []).length, 0)
   assert.equal(baseCalls.length, 1)
   assert.equal(baseCalls[0].provider, 'openai')
-  assert.equal(host.warnings.length, 1)
-  assert.match(host.warnings[0], /missing-prov/)
+  assert.equal(baseCalls[0].model, 'gpt-5')
+  assert.equal(host.warnings.length, 0)
 })

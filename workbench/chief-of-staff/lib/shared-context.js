@@ -166,6 +166,7 @@ export function buildDeskSharedContextPrompt({
   recentNotes = [],
   assignedNotePath,
   executionNote = '',
+  grantTier = null,
 }) {
   const lines = [
     '[Desk shared context]',
@@ -186,8 +187,11 @@ export function buildDeskSharedContextPrompt({
     }
   }
   if (assignedNotePath) {
+    const noteLabel = grantTier === 'read_only'
+      ? `Writable worker note path (explicit read-only exemption): ${assignedNotePath}`
+      : `Writable worker note path (host-exempt from read-only repository restrictions): ${assignedNotePath}`
     lines.push(
-      `Writable worker note path: ${assignedNotePath}`,
+      noteLabel,
       'If you uncover reusable build/test commands, environment quirks, or subsystem gotchas, write a brief dated note there (do not write personal secrets or tokens). Nightly Wiki tidy-up will synthesize it.',
     )
   } else if (workerNotesDir) {

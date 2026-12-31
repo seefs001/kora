@@ -128,12 +128,21 @@ export class Connector {
     this.mountedSessions.delete(sessionId)
   }
 
-  async ensureHubMcp(sessionId, agentOverride = undefined) {
+  async ensureHubMcp(sessionId, agentOverride = undefined, options = {}) {
     if (this.stopped || typeof sessionId !== 'string' || !sessionId) return false
     const run = this.store.bySession(sessionId)
     if (run?.hub == null || typeof run.hub.url !== 'string') return true
     const agent = agentOverride ?? this.ctx.agents.get(sessionId)
     if (!agent) return false
+    const forceRemount = options?.forceRemount === true
+    if (forceRemount) {
+      const existingFiber = this.fibers.get(agent)
+      if (existingFiber) {
+        this.fibers.delete(agent)
+        this.mountedSessions.delete(sessionId)
+        await existingFiber.dispose?.().catch(() => {})
+      }
+    }
     if (this.mountedSessions.has(sessionId) && this.fibers.has(agent)) return true
     const existing = this.mountPromises.get(sessionId)
     if (existing) return existing
@@ -144,6 +153,10 @@ export class Connector {
       try {
         const headers = this.secrets ? await this.secrets.getHubHeaders(sessionId) : {}
         if (this.stopped) return false
+        if (this.secrets && Object.keys(headers).length === 0) {
+          this.log('warn', `Hub MCP credentials missing for ${sessionId}; refusing to mount unauthenticated Hub MCP`)
+          return false
+        }
         const mountWork = mountHubMcp(agent, { url: run.hub.url, headers }).then(
           async fiber => {
             if (this.stopped || timedOut || this.ctx.agents.get(sessionId) !== agent) {
@@ -442,7 +455,7 @@ export class Connector {
           recentMessageIds: this.recentMessageIds,
           pendingCreates: this.pendingCreates,
           pendingMessages: this.pendingMessages,
-          ensureHubMcp: (sessionId, agent) => this.ensureHubMcp(sessionId, agent),
+          ensureHubMcp: (sessionId, agent, options) => this.ensureHubMcp(sessionId, agent, options),
           onFacetsChange: () => this.onFacetsChange?.(),
           onSessionArchived: sessionId => this.onSessionArchived?.(sessionId),
           onServerInfoSent: () => {

@@ -1,30 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve as resolvePath } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { CredentialScanner } from '@deepseek-ai/dsh-util-text-secrets'
 import { attachSessionLifecycleBus } from './session-lifecycle.js'
 
-const loadHostCredentialScanner = async () => {
-  try {
-    const mod = await import('@deepseek-ai/dsh-util-text-secrets')
-    if (typeof mod?.CredentialScanner === 'function') return new mod.CredentialScanner()
-  } catch {}
-  const anchor = process.env.DSH_INSTALL_DIR ? join(process.env.DSH_INSTALL_DIR, 'package.json') : process.argv[1]
-  if (!anchor) return null
-  try {
-    const req = createRequire(anchor)
-    try {
-      const mod = await import(pathToFileURL(req.resolve('@deepseek-ai/dsh-util-text-secrets')).href)
-      if (typeof mod?.CredentialScanner === 'function') return new mod.CredentialScanner()
-    } catch {}
-    const hostReq = createRequire(req.resolve('@deepseek-ai/dsh-client-ui-secret-mask/package.json'))
-    const mod = await import(pathToFileURL(hostReq.resolve('@deepseek-ai/dsh-util-text-secrets')).href)
-    return typeof mod?.CredentialScanner === 'function' ? new mod.CredentialScanner() : null
-  } catch { return null }
-}
-const hostCredentialScanner = await loadHostCredentialScanner()
+const hostCredentialScanner = new CredentialScanner()
 
 export const name = 'bark-notify'
 export const inject = []
@@ -47,7 +28,7 @@ const EVENT_ROUTER_BRIDGE_KEY = Symbol.for('dsh-plugins.event-router.v1')
 export const DEFAULTS = {
   enabled: true,
   serverUrl: 'https://api.day.app',
-  method: 'get',
+  method: 'post',
   notifyQuestions: true,
   notifyApprovals: true,
   notifyErrors: true,
@@ -98,7 +79,7 @@ export function settingsOf(config) {
   return {
     enabled: c.enabled === undefined ? DEFAULTS.enabled : c.enabled === true,
     serverUrl,
-    method: c.method === 'post' ? 'post' : 'get',
+    method: c.method === 'get' ? 'get' : (c.method === 'post' ? 'post' : DEFAULTS.method),
     notifyQuestions: c.notifyQuestions === undefined ? DEFAULTS.notifyQuestions : c.notifyQuestions === true,
     notifyApprovals: c.notifyApprovals === undefined ? DEFAULTS.notifyApprovals : c.notifyApprovals === true,
     notifyErrors: c.notifyErrors === undefined ? DEFAULTS.notifyErrors : c.notifyErrors === true,
@@ -118,10 +99,15 @@ export function parseSettings(raw) {
   if (!isRecord(raw)) return { error: 'expected a JSON object' }
   const bool = (v, field) => (typeof v === 'boolean' ? v : new Error(`${field} must be a boolean`))
   const fields = {}
-  for (const k of ['enabled', 'notifyQuestions', 'notifyApprovals', 'notifyErrors', 'notifyFinished', 'notifyAcp', 'notifyHerdr', 'includeContent', 'delegatedToEventRouter']) {
+  for (const k of ['enabled', 'notifyQuestions', 'notifyApprovals', 'notifyErrors', 'notifyFinished', 'notifyAcp', 'notifyHerdr', 'includeContent']) {
     const v = raw[k] === undefined ? DEFAULTS[k] : bool(raw[k], k)
     if (v instanceof Error) return { error: v.message }
     fields[k] = v
+  }
+  if (raw.delegatedToEventRouter !== undefined) {
+    const v = bool(raw.delegatedToEventRouter, 'delegatedToEventRouter')
+    if (v instanceof Error) return { error: v.message }
+    fields.delegatedToEventRouter = v
   }
   let serverUrl
   try { serverUrl = normalizeServerUrl(raw.serverUrl ?? DEFAULTS.serverUrl) }
@@ -250,7 +236,7 @@ export function capAuditLines(lines, maxLines = AUDIT_LOG_MAX_LINES, maxBytes = 
 
 const safeSegment = (text, max) => clip(singleLine(text).replaceAll('/', '⁄') || 'DSH', max)
 
-export function buildBarkRequest({ serverUrl, deviceKey, method, title, content, sound, group, openUrl }) {
+export function buildBarkRequest({ serverUrl, deviceKey, method = DEFAULTS.method, title, content, sound, group, openUrl }) {
   const keyPart = encodeURIComponent(deviceKey)
   if (method === 'post') {
     return {
@@ -511,7 +497,7 @@ export async function apply(ctx, config) {
     return auditTail
   }
 
-  exportConfigMirror(settings)
+  exportConfigMirror({ ...settings, delegatedToEventRouter: isDelegated() })
 
   const admitOwner = (res, peer) => {
     if (peer === undefined) { res.statusCode = 401; res.end(); return false }
@@ -523,7 +509,9 @@ export async function apply(ctx, config) {
     const resolved = await resolveKey(ctx)
     return {
       ...override,
-      delegatedToEventRouter: override === settings ? isDelegated() : override.delegatedToEventRouter,
+      delegatedToEventRouter: override === settings || override.delegatedToEventRouter === undefined
+        ? isDelegated()
+        : override.delegatedToEventRouter,
       hasKey: resolved.key !== '',
       maskedKey: maskSecret(resolved.key),
       keySource: resolved.source,
@@ -921,10 +909,7 @@ export async function apply(ctx, config) {
         if (raw === null) return sendJson(res, 413, { message: `body exceeds ${MAX_BODY_BYTES} bytes` })
         let body = null
         try { body = JSON.parse(raw) } catch {}
-        const normalizedBody = isRecord(body) && body.delegatedToEventRouter === undefined
-          ? { ...body, delegatedToEventRouter: settings.delegatedToEventRouter }
-          : body
-        const parsed = parseSettings(normalizedBody)
+        const parsed = parseSettings(body)
         if (parsed.error !== undefined) return sendJson(res, 400, { message: parsed.error })
 
         const entry = ctx.fiber.entry
@@ -957,7 +942,10 @@ export async function apply(ctx, config) {
           }
         }
 
-        const confirmed = await state(parsed.value)
+        const effectiveValue = parsed.value.delegatedToEventRouter === undefined
+          ? { ...parsed.value, delegatedToEventRouter: isDelegated() }
+          : parsed.value
+        const confirmed = await state(effectiveValue)
         try {
           await editor.edit(entry, current => ({ ...current, ...parsed.value }))
         } catch (error) {
@@ -970,7 +958,7 @@ export async function apply(ctx, config) {
           ctx.logger?.warn?.(`bark-notify: failed to save settings: ${error?.message ?? error}`)
           return sendJson(res, 409, { message: String(error?.message ?? error) })
         }
-        exportConfigMirror(parsed.value)
+        exportConfigMirror(effectiveValue)
         sendJson(res, 200, confirmed)
       },
     }), `bark-notify: POST ${SET_PATH}`)

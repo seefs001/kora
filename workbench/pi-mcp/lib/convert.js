@@ -23,43 +23,60 @@ function mapValues(object, field) {
   return Object.fromEntries(Object.entries(object).map(([key, value]) => [key, toTemplate(value, `${field}.${key}`)]))
 }
 
+function normalizeOAuth(name, rawOAuth) {
+  if (rawOAuth === undefined) return undefined
+  if (typeof rawOAuth !== 'object' || rawOAuth === null || Array.isArray(rawOAuth)) {
+    throw new Error('oauth must be an object')
+  }
+  const oauth = { ...rawOAuth }
+  if (oauth.credentialKey === undefined) {
+    oauth.credentialKey = `mcp-client/${name}`
+  }
+  if (typeof oauth.credentialKey !== 'string' || !/^mcp-client\//.test(oauth.credentialKey)) {
+    throw new Error('oauth.credentialKey must start with "mcp-client/"')
+  }
+  return oauth
+}
+
 export function convertServer(name, raw) {
   if (!SERVER_NAME.test(name)) throw new Error('server name must match [A-Za-z0-9_-]{1,32}')
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error('entry must be an object')
   if (raw.enabled === false) return undefined
-  if (raw.oauth !== undefined) throw new Error('OAuth servers are not supported by the DSH MCP manager')
   const type = raw.type
-  if (type !== undefined && !['stdio', 'http', 'streamable-http'].includes(type)) throw new Error(`unsupported type "${type}"`)
+  if (type !== undefined && !['stdio', 'http', 'streamable-http', 'daemon'].includes(type)) throw new Error(`unsupported type "${type}"`)
 
   const entry = {}
   if (typeof raw.timeout === 'number' && raw.timeout > 0) entry.toolCallTimeoutMs = Math.round(raw.timeout * 1000)
   if (raw.exposure === 'deferred' || raw.exposure === 'on-demand') entry.toolLoading = 'on-demand'
   else if (raw.exposure === 'eager' || raw.exposure === 'direct') entry.toolLoading = 'eager'
   const placementInfo = parsePlacementFields(raw)
-  if (placementInfo.explicit) {
-    entry.placement = placementInfo.placement
-    if (placementInfo.machineId) entry.machineId = placementInfo.machineId
-    if (placementInfo.machineTags.length > 0) entry.machineTags = placementInfo.machineTags
-  }
+  const isDaemon = type === 'daemon' || placementInfo.placement === 'daemon'
 
   if (raw.command !== undefined && type !== 'http' && type !== 'streamable-http') {
+    if (raw.oauth !== undefined) throw new Error('OAuth requires streamable-http transport')
     if (typeof raw.command !== 'string' || !raw.command) throw new Error('command must be a non-empty string')
     if (raw.args !== undefined && !Array.isArray(raw.args)) throw new Error('args must be an array')
+    const resolvePath = isDaemon ? value => value : expandHome
     return {
       ...entry,
-      transport: 'stdio',
-      command: toTemplate(expandHome(raw.command), 'command'),
-      args: (raw.args ?? []).map((arg, index) => toTemplate(expandHome(String(arg)), `args[${index}]`)),
+      transport: isDaemon ? 'daemon' : 'stdio',
+      command: toTemplate(resolvePath(raw.command), 'command'),
+      args: (raw.args ?? []).map((arg, index) => toTemplate(resolvePath(String(arg)), `args[${index}]`)),
       env: mapValues(raw.env, 'env'),
-      ...typeof raw.cwd === 'string' && raw.cwd ? { cwd: toTemplate(expandHome(raw.cwd), 'cwd') } : {},
+      ...typeof raw.cwd === 'string' && raw.cwd ? { cwd: toTemplate(resolvePath(raw.cwd), 'cwd') } : {},
+      ...(isDaemon && placementInfo.machineId ? { machineId: placementInfo.machineId } : {}),
+      ...(isDaemon && placementInfo.machineTags.length > 0 ? { machineTags: placementInfo.machineTags } : {}),
     }
   }
-  if (typeof raw.url === 'string' && raw.url && type !== 'stdio') {
+  if (typeof raw.url === 'string' && raw.url && type !== 'stdio' && type !== 'daemon') {
+    if (isDaemon) throw new Error('daemon placement only supports stdio servers')
+    const oauth = normalizeOAuth(name, raw.oauth)
     return {
       ...entry,
       transport: 'streamable-http',
       url: toTemplate(raw.url, 'url'),
       headers: mapValues(raw.headers, 'headers'),
+      ...(oauth !== undefined ? { oauth } : {}),
     }
   }
   throw new Error('entry needs "command" (stdio) or "url" (streamable HTTP)')

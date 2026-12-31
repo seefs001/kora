@@ -1,13 +1,16 @@
 import {
   computeEffectiveL2DispatchCap,
+  grantTierRank,
   isAcpBypassModeId,
   matchesAllowedEngine,
   matchesAllowedProject,
   normalizeAcpModeId,
+  normalizeChainGrant,
   normalizeDispatchDefaults,
   normalizeEngineRef,
   normalizeModelSelection,
   resolveBoardProjectByRef,
+  resolveEffectiveGrantTier,
   sanitizeDispatchGrant,
 } from '../state.js'
 import { DISPATCH_STAGGER_MS, isAcpProvider } from './parsers.js'
@@ -207,8 +210,123 @@ export function registerCosDispatchGuardrails(cosRt) {
     }
   }
 
+  const validateChainDispatchGuardrails = async ({
+    chain,
+    taskId,
+    targetDesk,
+    stepSpec = null,
+    allowAlreadyWriteAhead = false,
+  }) => {
+    const cleanChain = normalizeChainGrant(chain, targetDesk?.id)
+    if (!cleanChain || (targetDesk && cleanChain.deskId !== targetDesk.id)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'chain_grant_desk_mismatch',
+        message: 'CHAIN_GRANT_DESK_MISMATCH: ChainGrant does not authorize this desk.',
+      }
+    }
+    if (cleanChain.status !== 'active') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'chain_not_active',
+        message: `CHAIN_NOT_ACTIVE: Chain "${cleanChain.chainId}" is in status "${cleanChain.status}".`,
+      }
+    }
+    if (Date.now() >= cleanChain.expiresAt) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'chain_expired',
+        message: `CHAIN_EXPIRED: Chain "${cleanChain.chainId}" lease has expired.`,
+      }
+    }
+    if (targetDesk?.paused) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'desk_paused',
+        message: `DESK_PAUSED: Desk "${targetDesk.id}" is paused; chain dispatch blocked.`,
+      }
+    }
+    const routerMode = await cosRt.getEventRouterMode()
+    if (routerMode === 'freeze') {
+      return {
+        ok: false,
+        status: 423,
+        code: 'ROUTER_FROZEN',
+        message: 'ROUTER_FROZEN: event-router is in freeze mode; chain dispatch is blocked.',
+        extra: { routerMode, deskId: targetDesk?.id, chainId: cleanChain.chainId },
+      }
+    }
+    const cleanTaskId = typeof taskId === 'string' ? taskId.trim() : ''
+    if (!cleanTaskId || !cleanChain.allowedTaskIds.includes(cleanTaskId)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'chain_task_not_allowed',
+        message: `CHAIN_TASK_NOT_ALLOWED: task "${cleanTaskId}" is not in ChainGrant "${cleanChain.chainId}" whitelist.`,
+      }
+    }
+    if (!allowAlreadyWriteAhead && Object.prototype.hasOwnProperty.call(cleanChain.dispatchedTaskIds, cleanTaskId)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'chain_task_already_dispatched',
+        message: `CHAIN_TASK_ALREADY_DISPATCHED: task "${cleanTaskId}" has already been dispatched in chain "${cleanChain.chainId}" (zero auto-retry).`,
+      }
+    }
+    if (!allowAlreadyWriteAhead && cleanChain.budget.hopCount >= cleanChain.budget.maxSteps) {
+      return {
+        ok: false,
+        status: 429,
+        code: 'chain_max_steps_exceeded',
+        message: `CHAIN_MAX_STEPS_EXCEEDED: chain "${cleanChain.chainId}" reached hop limit ${cleanChain.budget.hopCount}/${cleanChain.budget.maxSteps}.`,
+      }
+    }
+    const effectiveSpec = stepSpec ?? cleanChain.stepSpecs?.[cleanTaskId] ?? {}
+    const stepTier = resolveEffectiveGrantTier({
+      grantTier: effectiveSpec.grantTier ?? cleanChain.maxGrantTier,
+      writePaths: effectiveSpec.writePaths,
+    })
+    if (grantTierRank(stepTier) > grantTierRank(cleanChain.maxGrantTier)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'chain_step_exceeds_max_grant_tier',
+        message: `CHAIN_STEP_EXCEEDS_MAX_GRANT_TIER: step "${cleanTaskId}" tier "${stepTier}" exceeds chain maxGrantTier "${cleanChain.maxGrantTier}".`,
+      }
+    }
+    const isTerminal = Array.isArray(cleanChain.terminalTaskIds) && cleanChain.terminalTaskIds.includes(cleanTaskId)
+    if (!isTerminal && (stepTier === 'edit_commit_push' || effectiveSpec.allowServiceRestart === true)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'chain_intermediate_elevated_grant_denied',
+        message: `CHAIN_INTERMEDIATE_ELEVATED_GRANT_DENIED: intermediate step "${cleanTaskId}" cannot use edit_commit_push or allowServiceRestart.`,
+      }
+    }
+    if (cleanChain.workspaceStrategy === 'shared_worktree' && !cleanChain.sharedWorktree?.path) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'chain_shared_worktree_missing',
+        message: `CHAIN_SHARED_WORKTREE_MISSING: chain "${cleanChain.chainId}" requires a pre-created sharedWorktree path.`,
+      }
+    }
+    return {
+      ok: true,
+      chain: cleanChain,
+      stepSpec: effectiveSpec,
+      stepTier,
+      isTerminal,
+    }
+  }
+
   Object.assign(cosRt, {
     acquireDispatchSlot,
+    validateChainDispatchGuardrails,
     validateL2DispatchGuardrails,
   })
 }

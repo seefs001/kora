@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { codemodeSession } from './state.js'
 import { createCodemodeToolDefinition } from './codemode-budget.js'
 import { withCodemodeSyntaxGuidance } from './codemode-syntax.js'
+import { ToolExecutionPipeline, ToolNotFoundError, scopeChainOf, scopeOf } from './harness.js'
 import { withToolNameGuidance } from './loadout.js'
 import { borrowRunnerPool } from './moe-runner.js'
 import { codemodeSection, createDefinitions, FIND_PATH_GUIDE, invoke, offeredToolsLine, prepareArguments, sliceHead } from './pi.js'
@@ -9,7 +10,6 @@ import { ReadTracker, formatBatchRepeatNote } from './read-tracker.js'
 
 export const CODEMODE_BRIDGE_KEY = Symbol.for('dsh-plugins.codemode-bridge.v1')
 const BRIDGE_VERSION = 1
-const PARALLEL_PI_TOOLS = new Set(['read', 'ls', 'find', 'grep'])
 const DEFAULT_PI_TOOLS = ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls']
 const DEFAULT_ACP_BASH_TIMEOUT_SECONDS = 90
 
@@ -159,29 +159,34 @@ async function executeWithTrace(params, run) {
   }
 }
 
-async function resolvePreExecuteDecision(ctx, exec, gate) {
-  if (!gate || gate.kind === 'allow') return { kind: 'allow' }
-  if (gate.kind === 'deny' || gate.kind === 'cancel') return gate
-  if (gate.kind !== 'ask') return { kind: 'allow' }
-  const approval = ctx?.get?.('approval')
-  if (typeof approval?.request !== 'function') {
-    return { kind: 'deny', reason: gate.reason ?? `Tool "${exec.name}" requires approval (no approval channel available).` }
+function wrapExternalDefinition(external, executeExternalTool) {
+  const def = external?.definition
+  if (def && typeof def.execute === 'function') {
+    if (def.output && typeof def.output.render === 'function') return def
+    return {
+      ...def,
+      output: {
+        ...(isPlainObject(def.output) ? def.output : {}),
+        render: (_args, value) => (Array.isArray(value?.content)
+          ? value.content
+          : [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value ?? null) }]),
+      },
+    }
   }
-  if (!exec.agent) {
-    return { kind: 'deny', reason: `Tool "${exec.name}" requires approval, but the call has no agent to route it through.` }
+  if (typeof executeExternalTool !== 'function') return undefined
+  return {
+    name: external.name,
+    description: typeof external.description === 'string' ? external.description : '',
+    parameters: external.parameters ?? { type: 'object', properties: {} },
+    isConcurrencySafe: () => true,
+    output: {
+      ...(isPlainObject(external.outputSchema) ? { schema: external.outputSchema } : {}),
+      render: (_args, value) => (Array.isArray(value?.content)
+        ? value.content
+        : [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value ?? null) }]),
+    },
+    execute: (args, exec) => executeExternalTool(external, args, exec.signal),
   }
-  const outcome = await approval.request({
-    agent: exec.agent,
-    toolName: exec.name,
-    callId: exec.callId,
-    ...(gate.reason !== undefined ? { reason: gate.reason } : {}),
-    ...(gate.displayReason !== undefined ? { displayReason: gate.displayReason } : {}),
-    signal: exec.signal,
-  })
-  if (outcome === 'allowed-once') return { kind: 'allow' }
-  if (outcome === 'rejected') return { kind: 'deny', reason: `The user rejected tool "${exec.name}".` }
-  if (outcome === 'cancelled') return { kind: 'cancel', reason: `Approval for tool "${exec.name}" was cancelled.` }
-  return { kind: 'deny', reason: `Tool "${exec.name}" requires approval, but no approval channel is available.` }
 }
 
 function safeCloneArgs(value) {
@@ -206,12 +211,14 @@ function sanitizeTraceContent(content) {
   })
 }
 
-class AcpNestedCalls {
-  constructor({ ctx, parentExec, piTools, externalTools, executeExternalTool, maxParallel, structuredErrors, trace }) {
+class AcpPipelineCalls {
+  constructor({ ctx, parentExec, callerScope, piTools, externalTools, executeExternalTool, callableNames, maxParallel, structuredErrors, trace }) {
     this.ctx = ctx
     this.parentExec = parentExec
+    this.callerScope = callerScope
     this.piTools = piTools
     this.externalTools = externalTools
+    this.wrappedExternal = new Map()
     this.executeExternalTool = executeExternalTool
     this.maxParallel = maxParallel
     this.structuredErrors = structuredErrors
@@ -221,20 +228,55 @@ class AcpNestedCalls {
     this.exclusive = false
     this.nextId = 0
     this.calls = []
+    this.prepareLane = Promise.resolve()
+    this.commitLane = Promise.resolve()
+    this.pipeline = new ToolExecutionPipeline(ctx, {
+      get: (name, scope) => this.resolveDefinition(name, scope),
+      reject: ({ name }) => new ToolNotFoundError(name, callableNames),
+    })
   }
 
-  isParallel(name) {
-    if (this.piTools.has(name)) return PARALLEL_PI_TOOLS.has(name)
-    return true
+  resolveDefinition(name, scope) {
+    const effectiveScope = scope ?? this.callerScope
+    const toolsService = this.ctx?.get?.('tools') ?? this.ctx?.tools
+    if (effectiveScope !== undefined && typeof toolsService?.admits === 'function' && !toolsService.admits(name, effectiveScope)) {
+      return undefined
+    }
+    if (this.piTools.has(name)) return this.piTools.get(name)
+    const external = this.externalTools.get(name)
+    if (!external) return undefined
+    let wrapped = this.wrappedExternal.get(name)
+    if (!wrapped) {
+      wrapped = wrapExternalDefinition(external, this.executeExternalTool)
+      if (wrapped) this.wrappedExternal.set(name, wrapped)
+    }
+    return wrapped
   }
 
   call(name, args, options = {}) {
+    let argsObj = isPlainObject(args) ? args : {}
+    if (name === 'bash' && argsObj.timeout === undefined) {
+      argsObj = { ...argsObj, timeout: DEFAULT_ACP_BASH_TIMEOUT_SECONDS }
+    }
     const callId = `${this.parentExec.callId}/${++this.nextId}`
     const signal = options.signal
       ? AbortSignal.any([this.parentExec.signal, options.signal])
       : this.parentExec.signal
+    const input = {
+      name,
+      arguments: argsObj,
+      callId,
+      rootCallId: this.parentExec.rootCallId ?? this.parentExec.callId,
+      parent: {
+        token: this.parentExec.token,
+        ...(this.parentExec.environment !== undefined ? { environment: this.parentExec.environment } : {}),
+        ...(this.parentExec.host !== undefined ? { host: this.parentExec.host } : {}),
+      },
+      ...(this.parentExec.agent ? { agent: this.parentExec.agent } : {}),
+      signal,
+    }
     const pending = Promise.withResolvers()
-    this.queue.push({ callId, name, args, signal, ...pending })
+    this.queue.push({ input, ...pending })
     this.pump()
     return pending.promise
   }
@@ -242,11 +284,11 @@ class AcpNestedCalls {
   pump() {
     while (this.queue.length && !this.exclusive && this.running.size < this.maxParallel) {
       const next = this.queue[0]
-      const parallel = this.isParallel(next.name)
+      const parallel = this.pipeline.executionMode(next.input).kind === 'parallel'
       if (!parallel && this.running.size) break
       this.queue.shift()
       this.exclusive = !parallel
-      const task = this.execute(next)
+      const task = this.execute(next.input)
       this.running.add(task)
       void task.then(next.resolve, next.reject).finally(() => {
         this.running.delete(task)
@@ -279,67 +321,68 @@ class AcpNestedCalls {
     } catch {}
   }
 
-  async execute({ callId, name, args, signal }) {
-    let argsObj = isPlainObject(args) ? args : {}
-    if (name === 'bash' && argsObj.timeout === undefined) {
-      argsObj = { ...argsObj, timeout: DEFAULT_ACP_BASH_TIMEOUT_SECONDS }
+  structuredResult(exec, result) {
+    if (!result.isError) {
+      if (this.piTools.has(exec.name)) return result.value?.structuredContent
+      return result.value?.structuredContent !== undefined ? result.value.structuredContent : result.value
     }
-    const piTool = this.piTools.get(name)
+    const authored = exec?.token ? this.structuredErrors.get(exec.token) : undefined
+    if (exec?.token) this.structuredErrors.delete(exec.token)
+    if (!authored || exec?.signal?.aborted || result.error?.info || authored.message !== result.error?.message
+      || JSON.stringify(authored.content) !== JSON.stringify(result.content)) {
+      return undefined
+    }
+    return authored.value
+  }
+
+  async execute(input) {
+    const { callId, name, signal } = input
+    let argsObj = input.arguments
     const external = this.externalTools.get(name)
-    const token = Symbol('acp-codemode-nested')
     let started = false
     let content
     let structuredContent
     let meta
     let isError
+    const previousCommit = this.commitLane
+    const committed = Promise.withResolvers()
+    this.commitLane = committed.promise
     try {
-      if (external) argsObj = prepareArguments(external.scriptTool, argsObj, { callId })
-      this.emitTraceStart(callId, name, argsObj)
-      started = true
-      signal.throwIfAborted()
-      let value
-      if (piTool) {
-        const exec = {
-          callId,
-          rootCallId: this.parentExec.rootCallId,
-          name,
-          arguments: argsObj,
-          parent: { token: this.parentExec.token },
-          ...(this.parentExec.agent ? { agent: this.parentExec.agent } : {}),
-          signal,
-          token,
-          deferContext() {},
-        }
-        if (typeof this.ctx?.waterfall === 'function') {
-          const gate = await this.ctx.waterfall('tools/pre-execute', exec, () => Promise.resolve({ kind: 'allow' }))
-          const decision = await resolvePreExecuteDecision(this.ctx, exec, gate)
-          if (decision.kind === 'cancel' || decision.kind === 'deny') {
-            throw new Error(decision.reason ?? (decision.kind === 'cancel' ? 'Tool call cancelled.' : 'Tool call denied by DSH policy.'))
-          }
-        }
-        signal.throwIfAborted()
-        value = await piTool.execute(argsObj, exec)
-        try { meta = piTool.output?.presentationMeta?.(argsObj, value) } catch {}
-      } else if (external && typeof this.executeExternalTool === 'function') {
-        value = await this.executeExternalTool(external, argsObj, signal)
-        if (isPlainObject(value?.meta)) meta = value.meta
-      } else {
-        throw new Error(`Unknown codemode tool: ${name}`)
+      if (external) {
+        argsObj = prepareArguments(external.scriptTool, argsObj, { callId })
+        input = { ...input, arguments: argsObj }
       }
-      content = Array.isArray(value?.content)
-        ? value.content
-        : [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value ?? null) }]
-      structuredContent = value?.structuredContent
-      isError = value?.isError === true
+      const preparation = this.prepareLane.then(() => {
+        this.emitTraceStart(callId, name, argsObj)
+        started = true
+        return this.pipeline.prepare(input)
+      })
+      this.prepareLane = preparation.then(() => {}, () => {})
+      const prepared = await preparation
+      const dispatched = prepared.kind === 'dispatch' ? await this.pipeline.dispatch(prepared.exec) : prepared
+      await previousCommit
+      const result = await this.pipeline.complete(prepared.exec, dispatched)
+      isError = result.isError === true
+      content = Array.isArray(result.content)
+        ? result.content
+        : [{ type: 'text', text: typeof result.content === 'string' ? result.content : '' }]
+      const authored = isError && prepared.exec?.token ? this.structuredErrors.get(prepared.exec.token) : undefined
+      structuredContent = this.structuredResult(prepared.exec, result)
+      const def = prepared.exec?.definition
+      if (!isError && def && typeof def.output?.presentationMeta === 'function') {
+        try { meta = def.output.presentationMeta(argsObj, result.value) } catch {}
+      } else if (isPlainObject(result.value?.meta)) {
+        meta = result.value.meta
+      }
+      if (isError && authored?.meta) meta = authored.meta
     } catch (error) {
       if (!started) this.emitTraceStart(callId, name, argsObj)
-      const authored = this.structuredErrors.get(token)
-      this.structuredErrors.delete(token)
       const message = error instanceof Error ? error.message : String(error)
-      content = authored?.content ?? [{ type: 'text', text: message }]
-      structuredContent = authored?.value
-      meta = authored?.meta
+      content = [{ type: 'text', text: message }]
       isError = true
+    } finally {
+      await previousCommit
+      committed.resolve()
     }
 
     const fields = outcomeFields(structuredContent, meta, name === 'bash' ? argsObj : undefined)
@@ -416,9 +459,16 @@ function buildRuntime(ctx, config, createDirectTools, state, modelRuntime = null
   let runnerPool = null
   let disposed = false
 
-  const buildCallable = externalTools => {
+  const filterPiScriptTools = scope => {
+    const toolsService = ctx?.get?.('tools') ?? ctx?.tools
+    if (scope === undefined || typeof toolsService?.admits !== 'function') return piScriptTools
+    return piScriptTools.filter(tool => toolsService.admits(tool.name, scope))
+  }
+
+  const buildCallable = (externalTools, scope) => {
     const externalMap = new Map()
-    const callable = [...piScriptTools]
+    const allowedPiScriptTools = filterPiScriptTools(scope)
+    const callable = [...allowedPiScriptTools]
     const namespaces = new Map()
     const uniqueNamespaces = new Map()
     for (const item of Array.isArray(externalTools) ? externalTools : []) {
@@ -450,8 +500,9 @@ function buildRuntime(ctx, config, createDirectTools, state, modelRuntime = null
     return { callable, externalMap, namespaces, uniqueNamespaces: [...uniqueNamespaces.values()] }
   }
 
-  const describe = ({ externalTools = [] } = {}) => {
-    const { callable, namespaces, uniqueNamespaces } = buildCallable(externalTools)
+  const describe = ({ externalTools = [], scope } = {}) => {
+    const allowedPiScriptTools = filterPiScriptTools(scope)
+    const { callable, namespaces, uniqueNamespaces } = buildCallable(externalTools, scope)
     const classifiers = availableClassifiersOf(modelRuntime)
     const base = createCodemodeToolDefinition({
       models: classifiers.length > 0,
@@ -460,13 +511,13 @@ function buildRuntime(ctx, config, createDirectTools, state, modelRuntime = null
     })
     const prepared = base.prepareLoadout({
       callable,
-      declared: piScriptTools,
+      declared: allowedPiScriptTools,
       getExposure: name => (piTools.has(name) ? 'direct' : 'codemode'),
       getNamespace: name => namespaces.get(name),
       getPromptGuidelines: () => [],
     })
     const baseDescription = prepared.descriptions?.codemode ?? base.description
-    const offered = offeredToolsLine(piScriptTools)
+    const offered = offeredToolsLine(allowedPiScriptTools)
     const findGuide = piTools.has('find') && piTools.has('read') ? FIND_PATH_GUIDE : undefined
     const section = uniqueNamespaces.length > 0
       ? codemodeSection({ tools: [], namespaces: uniqueNamespaces }, 0)
@@ -478,7 +529,7 @@ function buildRuntime(ctx, config, createDirectTools, state, modelRuntime = null
     }
   }
 
-  const run = async ({ code, caller, externalTools = [], executeExternalTool, signal, trace }) => {
+  const run = async ({ code, caller, scope = caller, externalTools = [], executeExternalTool, signal, trace }) => {
     if (disposed) throw new Error('DSH codemode bridge is no longer active.')
     if (signal?.aborted) throw signal.reason ?? new Error('Aborted')
     const callId = `acp_cm_${randomBytes(8).toString('hex')}`
@@ -511,13 +562,15 @@ function buildRuntime(ctx, config, createDirectTools, state, modelRuntime = null
         token: Symbol('acp-codemode'),
         deferContext() {},
       }
-      const { callable, externalMap, namespaces } = buildCallable(externalTools)
-      nested = new AcpNestedCalls({
+      const { callable, externalMap, namespaces } = buildCallable(externalTools, scope)
+      nested = new AcpPipelineCalls({
         ctx,
         parentExec,
+        callerScope: scope,
         piTools,
         externalTools: externalMap,
         executeExternalTool,
+        callableNames: callable.map(tool => tool.name),
         maxParallel: config.maxParallel ?? 10,
         structuredErrors,
         trace,
@@ -589,11 +642,47 @@ function buildRuntime(ctx, config, createDirectTools, state, modelRuntime = null
 
   return {
     version: BRIDGE_VERSION,
+    scope: scopeOf(ctx),
+    ctx,
     priority: config.presentationOnly ? 0 : 1,
     describe,
     execute: params => executeWithTrace(params, run),
     dispose,
   }
+}
+
+function pickBestProvider(candidates) {
+  let best = null
+  for (const candidate of candidates) {
+    if (!best || candidate.priority >= best.priority) best = candidate
+  }
+  return best
+}
+
+function resolveScopedProvider(providers, target = {}) {
+  const targetScope = target?.scope ?? target?.caller ?? (target?.ctx ? scopeOf(target.ctx) : undefined)
+  if (targetScope !== undefined) {
+    const chain = scopeChainOf(targetScope)
+    for (const scopeKey of chain) {
+      const matched = []
+      for (const candidate of providers) {
+        if (candidate.scope === scopeKey) matched.push(candidate)
+      }
+      if (matched.length > 0) return pickBestProvider(matched)
+    }
+    // Fall back only to unscoped global providers (never hijack a sibling preset's config).
+    const unscoped = []
+    for (const candidate of providers) {
+      if (candidate.scope === undefined) unscoped.push(candidate)
+    }
+    return pickBestProvider(unscoped)
+  }
+  const unscoped = []
+  for (const candidate of providers) {
+    if (candidate.scope === undefined) unscoped.push(candidate)
+  }
+  if (unscoped.length > 0) return pickBestProvider(unscoped)
+  return pickBestProvider(providers)
 }
 
 export function registerAcpCodemodeBridge(ctx, config, createDirectTools, state, modelRuntime = null) {
@@ -602,26 +691,18 @@ export function registerAcpCodemodeBridge(ctx, config, createDirectTools, state,
   const providers = globalThis[CODEMODE_BRIDGE_KEY]?.__providers ?? new Set()
   providers.add(runtime)
 
-  const selectActive = () => {
-    let best = null
-    for (const candidate of providers) {
-      if (!best || candidate.priority >= best.priority) best = candidate
-    }
-    return best
-  }
-
   const syncGlobal = () => {
-    const current = selectActive()
-    if (!current) {
+    if (providers.size === 0) {
       delete globalThis[CODEMODE_BRIDGE_KEY]
       return
     }
     globalThis[CODEMODE_BRIDGE_KEY] = {
       version: BRIDGE_VERSION,
       __providers: providers,
-      describe: params => selectActive()?.describe(params),
+      resolve: target => resolveScopedProvider(providers, target),
+      describe: params => resolveScopedProvider(providers, params)?.describe(params),
       execute: params => {
-        const target = selectActive()
+        const target = resolveScopedProvider(providers, params)
         return target ? target.execute(params) : executeWithTrace(params)
       },
     }

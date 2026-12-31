@@ -442,6 +442,24 @@ export function resolveRemoteInputPath(rawPath, cwd, platform, home) {
   return remoteResolvePath(value, cwd, targetPlatform)
 }
 
+const SANDBOX_MODE_RANK = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 }
+
+function resolveEffectiveSandboxPolicy(sandboxPolicy, exec) {
+  if (!sandboxPolicy || typeof sandboxPolicy.resolve !== 'function') return undefined
+  const session = exec?.agent?.session
+  const parent = exec?.parent?.token
+  const base = sandboxPolicy.resolve({
+    ...(session !== undefined ? { session } : {}),
+    ...(parent !== undefined ? { parent } : {}),
+  })
+  if (exec?.token === undefined) return base
+  const own = sandboxPolicy.resolve({
+    ...(session !== undefined ? { session } : {}),
+    parent: exec.token,
+  })
+  return (SANDBOX_MODE_RANK[own?.mode] ?? -1) > (SANDBOX_MODE_RANK[base?.mode] ?? -1) ? own : base
+}
+
 export function createRemoteOperations(ctx, exec, remoteInfo, config = {}) {
   const target = exec.host
   const { execHosts, handle, runners } = requireExecHosts(ctx, target)
@@ -450,7 +468,7 @@ export function createRemoteOperations(ctx, exec, remoteInfo, config = {}) {
   const platform = resolveRemotePlatform(remoteInfo.platform, cwd)
   const home = remoteInfo.home
   const pathApi = platform === 'win32' ? win32 : posix
-  const policy = ctx.sandboxPolicy?.resolve({ session: exec.agent?.session })
+  const policy = resolveEffectiveSandboxPolicy(ctx.sandboxPolicy, exec)
   const resolveSandbox = () => remoteSandboxPolicy(
     policy,
     target.cwd ?? cwd,
@@ -678,6 +696,13 @@ export function createRemoteOperations(ctx, exec, remoteInfo, config = {}) {
             : null
           if (outcome.stdout) onData(Buffer.from(outcome.stdout, 'utf8'))
           if (outcome.stderr) onData(Buffer.from(outcome.stderr, 'utf8'))
+          if (outcome.sandbox?.denied) {
+            onData(Buffer.from(
+              `\n[sandbox: file access denied under ${outcome.sandbox.mode} mode]\n`
+              + '[sandbox: escalation available — retry this exact command once with sandbox_permissions (the narrowest wider mode that suffices) + justification; the approval prompt asks the user]\n',
+              'utf8',
+            ))
+          }
           exitCode = outcome.exitCode
           return { exitCode: outcome.exitCode }
         } catch (error) {

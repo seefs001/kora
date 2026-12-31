@@ -33,6 +33,25 @@ import { readLocalFileTail } from './reverse-mcp.js'
 export { advertisedModels }
 
 const ACTIVE = new Set(['starting', 'idle', 'running', 'waiting', 'canceling'])
+const NON_EXECUTION_MODES = new Set(['plan', 'ask'])
+
+function isNonExecutionMode(modeId) {
+  return typeof modeId === 'string' && NON_EXECUTION_MODES.has(modeId.trim().toLowerCase())
+}
+
+function currentSessionMode(session, initialConfigOptions = null) {
+  const fromConfig = session?.configOptions?.find(item => item?.category === 'mode' && item.type === 'select')?.currentValue
+  if (typeof fromConfig === 'string' && fromConfig.trim()) return fromConfig.trim()
+  if (typeof session?.modes?.currentModeId === 'string' && session.modes.currentModeId.trim()) {
+    return session.modes.currentModeId.trim()
+  }
+  if (Array.isArray(initialConfigOptions)) {
+    const fromInitial = initialConfigOptions.find(item => item?.configId === 'mode')?.value
+    if (typeof fromInitial === 'string' && fromInitial.trim()) return fromInitial.trim()
+  }
+  const fromPref = session?.native?.preferences?.mode
+  return typeof fromPref === 'string' && fromPref.trim() ? fromPref.trim() : null
+}
 const PI_BRIDGE_EXTENSION_PATH = fileURLToPath(new URL('./pi-bridge-extension.mjs', import.meta.url))
 function hasModeRpcArgs(args) {
   if (!Array.isArray(args)) return false
@@ -1776,7 +1795,15 @@ export class Workbench {
         ? { GH_CALLER_SESSION: session.native.sessionId }
         : (session.title ? { GH_CALLER_TITLE: session.title } : undefined)
       const spawnOpts = agyLogFile || sessionEnv || machineId
-        ? { ...(agyLogFile ? { logFile: agyLogFile } : {}), ...(sessionEnv ? { env: sessionEnv } : {}), ...(machineId ? { machineId, session } : {}) }
+        ? {
+            ...(agyLogFile ? { logFile: agyLogFile } : {}),
+            ...(sessionEnv ? { env: sessionEnv } : {}),
+            ...(machineId ? {
+              machineId,
+              session,
+              ...(Array.isArray(initialConfigOptions) && initialConfigOptions.length ? { initialConfigOptions } : {}),
+            } : {}),
+          }
         : undefined
       const connection = await this.spawn(provider, session.cwd, {
         onNotification: (method, params) => this.notification(session, runtime, method, params),
@@ -1876,10 +1903,13 @@ export class Workbench {
         !useAntigravityAppend && !useGrokRulesAppend && combinedAppend && session.capabilities._meta?.piRpc?.systemPrompt?.append === true,
       )
       const useSystemPromptAppend = useAntigravityAppend || useGrokRulesAppend || usePiRpcAppend
+      const effectiveYoloMode = isNonExecutionMode(currentSessionMode(session, initialConfigOptions))
+        ? false
+        : yoloMode
       const grokMeta = isGrokBuild
         ? {
             ...(useGrokRulesAppend ? { rules: combinedAppend } : {}),
-            ...(typeof yoloMode === 'boolean' ? { yoloMode } : {}),
+            ...(typeof effectiveYoloMode === 'boolean' ? { yoloMode: effectiveYoloMode } : {}),
           }
         : null
       const hasGrokMeta = Boolean(grokMeta && Object.keys(grokMeta).length > 0)
@@ -1933,7 +1963,7 @@ export class Workbench {
       }
       if (!this.isCurrent(session, runtime)) throw new Error('Connection was canceled during startup')
       runtime.acceptedMcp = acceptedMcp
-      runtime.yoloMode = Boolean(extensionsAccepted && isGrokBuild && yoloMode === true)
+      runtime.yoloMode = Boolean(extensionsAccepted && isGrokBuild && effectiveYoloMode === true)
       session.injectedMcp = acceptedMcp.map(entry => ({
         name: entry.name,
         transport: entry.type === 'http' ? 'http' : 'stdio',
@@ -2169,7 +2199,12 @@ export class Workbench {
     const launch = kind === 'permission' && runtime.callStarts?.get(params.toolCall?.toolCallId)
     if (launch && launch.parent === cliParentOf(params.toolCall)) interaction.callStartSeq = launch.seq
     let automatic = null
-    try { if (kind === 'permission') automatic = this.autoApprove?.(session, params) ?? null } catch (error) { this.log?.(`ACP auto-approval: ${error.message}`) }
+    const sessionMode = currentSessionMode(session)
+    try {
+      if (kind === 'permission' && !isNonExecutionMode(sessionMode)) {
+        automatic = this.autoApprove?.(session, params) ?? null
+      }
+    } catch (error) { this.log?.(`ACP auto-approval: ${error.message}`) }
     const option = automatic === null ? null : params.options?.find(item => item.optionId === automatic)
     if (option?.kind === 'allow_once' || option?.kind === 'allow_always') {
       const result = { outcome: { outcome: 'selected', optionId: option.optionId } }

@@ -13,7 +13,6 @@ window.__ModuleLoader__.load({
     const KEY = 'dsh-roles'
     const PANEL_ID = 'roles'
     const ROLE_REF_SOURCE = 'roles-reference'
-    const HASH_HOST_ID = 'roles'
     const roleLabel = role => `${role.icon ? `${role.icon} ` : ''}${role.name}`
 
     function sanitizeRoleName(name) {
@@ -79,62 +78,6 @@ window.__ModuleLoader__.load({
     function matchRoles(roles, query) {
       const hits = tokenMatcher(query)
       return roles.filter(r => hits([r.name, r.id, r.description]))
-    }
-
-    function detectHash(card) {
-      const sel = typeof window !== 'undefined' ? window.getSelection?.() : null
-      if (!card || !sel || sel.rangeCount === 0 || !sel.isCollapsed || sel.anchorOffset <= 0) return null
-      const node = sel.anchorNode
-      if (!node || node.nodeType !== 3) return null
-      const text = node.textContent ?? ''
-      if (!text.includes('#') || !card.contains(node)) return null
-      const m = /(^|\s)#([^\s#]*)$/u.exec(text.slice(0, sel.anchorOffset))
-      if (!m || /^\d/u.test(m[2])) return null
-      return { query: m[2], length: m[2].length + 1 }
-    }
-
-    function hashMenuBus() {
-      if (typeof window === 'undefined') return null
-      if (!window.__DSH_HASH_MENU__) {
-        const sources = new Map()
-        const listeners = new Set()
-        const hosts = new Set()
-        let rev = 0
-        const emit = () => { rev += 1; listeners.forEach(fn => fn()) }
-        window.__DSH_HASH_MENU__ = {
-          version: 2,
-          register(source) {
-            sources.set(source.id, source)
-            emit()
-            return () => {
-              if (sources.get(source.id) === source) {
-                sources.delete(source.id)
-                emit()
-              }
-            }
-          },
-          registerHost(hostId) {
-            hosts.add(hostId)
-            emit()
-            return () => {
-              hosts.delete(hostId)
-              emit()
-            }
-          },
-          isActiveHost(hostId) {
-            return hosts.values().next().value === hostId
-          },
-          listSources() {
-            return [...sources.values()].toSorted((a, b) => (a.order ?? 100) - (b.order ?? 100) || a.id.localeCompare(b.id))
-          },
-          subscribe(fn) {
-            listeners.add(fn)
-            return () => listeners.delete(fn)
-          },
-          getSnapshot() { return rev },
-        }
-      }
-      return window.__DSH_HASH_MENU__
     }
 
     function getDshFsEventsBus(getFetch) {
@@ -695,50 +638,6 @@ window.__ModuleLoader__.load({
       h('path', { key: 'c', d: 'M4.4 8.6q1.35 1 2.7 0M9 12.2q1.35-1 2.7 0' }),
     ])
 
-    function getPanelNavBus() {
-      const root = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : null)
-      if (!root) return null
-      const key = Symbol.for('dsh-plugins.panel-nav.v1')
-      if (!root[key]) {
-        let seq = 0
-        const latest = new Map()
-        const listeners = new Map()
-        root[key] = {
-          version: 1,
-          navigate(panelId, target = null) {
-            if (typeof panelId !== 'string' || !panelId) return { seq: 0, handled: false }
-            seq += 1
-            const entry = { panelId, target: target && typeof target === 'object' ? { ...target } : null, seq, ts: Date.now() }
-            latest.set(panelId, entry)
-            let handled = false
-            const set = listeners.get(panelId)
-            if (set) {
-              for (const fn of Array.from(set)) {
-                try {
-                  if (fn(entry) === true) handled = true
-                } catch {}
-              }
-            }
-            return { seq, handled }
-          },
-          peek(panelId) {
-            return latest.get(panelId) ?? null
-          },
-          subscribe(panelId, fn) {
-            if (typeof panelId !== 'string' || !panelId || typeof fn !== 'function') return () => {}
-            let set = listeners.get(panelId)
-            if (!set) { set = new Set(); listeners.set(panelId, set) }
-            set.add(fn)
-            return () => {
-              set.delete(fn)
-              if (set.size === 0) listeners.delete(panelId)
-            }
-          },
-        }
-      }
-      return root[key]
-    }
-
     return {
       inject: ['slots', 'locale', 'layout', 'inputTriggers', 'sessions', 'uiConversation'],
       apply(ctx) {
@@ -779,31 +678,70 @@ window.__ModuleLoader__.load({
           nav.listeners.forEach(fn => fn())
           if (switchPanel) ctx.layout.selectPanel(PANEL_ID)
         }
-        const navBus = getPanelNavBus()
-        const applyNavEntry = (entry, switchPanel) => {
-          const target = entry?.target ?? {}
+        const applyNavParams = (params, switchPanel) => {
+          const target = params ?? {}
           const roleId = typeof target.roleId === 'string' && target.roleId
             ? target.roleId
             : (typeof target.id === 'string' && target.id ? target.id : null)
           const tab = target.tab || (target.skill ? 'skills' : null)
           openManager(roleId, tab, switchPanel)
-          return true
+          return { handled: true }
         }
-        if (navBus) {
-          cleanups.push(navBus.subscribe(PANEL_ID, entry => applyNavEntry(entry, true)))
-          const pendingNav = navBus.peek(PANEL_ID)
-          if (pendingNav && Date.now() - pendingNav.ts < 15000) applyNavEntry(pendingNav, false)
+        if (typeof ctx.layout?.registerPanelNavigator === 'function') {
+          cleanups.push(ctx.layout.registerPanelNavigator(PANEL_ID, target => applyNavParams(target?.params ?? null, true)))
         }
 
-        ctx.effect(() => ctx.inputTriggers.registerSource({
-          trigger: '@', name: ROLE_REF_SOURCE, showGroupTitle: false, order: 1001,
-          candidates: async () => [],
-          onPick: () => undefined,
-          codec: {
-            clipboardText: ref => serializeRoleRef(ref, store.get().roles),
-            serialize: ref => Promise.resolve(serializeRoleRef(ref, store.get().roles)),
-          },
-        }), 'roles: reference codec source')
+        ctx.inject?.(['toolLens'], scope => {
+          if (typeof scope.toolLens?.registerPathResolver !== 'function') return
+          const cleanSeg = seg => (!seg || seg.startsWith('_') || seg.endsWith('.conflict') || seg.endsWith('.conflict.md') || seg.endsWith('.error.json') ? '' : seg)
+          scope.effect(() => scope.toolLens.registerPathResolver({
+            id: PANEL_ID,
+            kind: 'roles',
+            order: 30,
+            panelId: PANEL_ID,
+            icon: IconRoles,
+            highlightIcon: 'edit',
+            commitKinds: ['role'],
+            matchPath({ dshFsRel, commits, locale }) {
+              if (!/^fs\/roles(?:\/|$)/.test(dshFsRel)) return null
+              const rm = /^fs\/roles\/([^/]+)(?:\/(?:ROLE\.md|skills\/([^/]+)\/SKILL\.md))?$/.exec(dshFsRel)
+              const seg = rm?.[1] ?? ''
+              const pathRoleId = seg === 'sessions' ? '' : cleanSeg(seg)
+              let commit = null
+              for (let i = commits.length - 1; i >= 0; i -= 1) {
+                if (typeof commits[i]?.roleId === 'string' && commits[i].roleId) { commit = commits[i]; break }
+              }
+              const roleId = (typeof commit?.roleId === 'string' && commit.roleId) || pathRoleId
+              const skill = (typeof commit?.skill === 'string' && commit.skill) || (rm?.[2] ?? '')
+              const zh = locale === 'zh'
+              return {
+                label: zh ? '在角色面板打开' : 'Open in Roles',
+                title: zh ? '在角色面板中打开' : 'Open in Roles panel',
+                highlightLabel: zh ? '角色配置' : 'Role',
+                ...(roleId ? { entityId: roleId } : {}),
+                params: {
+                  ...(roleId ? { roleId } : {}),
+                  ...(skill ? { skill, tab: 'skills' } : {}),
+                },
+              }
+            },
+            matchCommit(commit, locale) {
+              const roleId = commit?.roleId || commit?.identifier || commit?.id || ''
+              const skill = commit?.skill || ''
+              const zh = locale === 'zh'
+              return {
+                label: zh ? '在角色面板打开' : 'Open in Roles',
+                title: zh ? '在角色面板中打开' : 'Open in Roles panel',
+                highlightLabel: zh ? '角色配置' : 'Role',
+                ...(roleId ? { entityId: roleId } : {}),
+                params: {
+                  ...(roleId ? { roleId } : {}),
+                  ...(skill ? { skill, tab: 'skills' } : {}),
+                },
+              }
+            },
+          }), 'roles: tool-lens path resolver')
+        })
 
         const { IconUserOutlineRegular: RoleRefIcon } = require('@deepseek-ai/dsh-client-ui-primitives')
         ctx.slots.inject('conversation.input.reference.icon', () => ctx.slots.register({
@@ -829,229 +767,38 @@ window.__ModuleLoader__.load({
           name: 'conversation.user.text.node', key: 'role', priority: 100,
         }, SentRoleReference))
 
-        const bus = hashMenuBus()
-        if (bus) {
-          ctx.effect(() => bus.registerHost(HASH_HOST_ID), 'roles: hash menu host')
-          ctx.effect(() => bus.register({
-            id: 'roles',
-            order: 10,
-            title: () => t('hashTitle'),
-            onOpen() {
-              if (store.get().status === 'error') store.reload()
-            },
-            subscribe(_sessionId, listener) {
-              const offStore = store.subscribe(listener)
-              const offLocale = ctx.locale.subscribe(listener)
-              return () => { offStore(); offLocale() }
-            },
-            getItems(_sessionId, query) {
-              return matchRoles(store.get().roles, query).map(role => ({
-                key: `role:${role.id}`,
-                prefix: role.icon || '#',
-                name: role.name,
-                desc: role.description || role.id,
-                raw: role,
-              }))
-            },
-            pick(role, { sessionId, span, inputActions }) {
-              const ref = buildRoleRef(role)
-              const label = `#${roleLabel(role)}`
-              const serialized = serializeRoleRef(ref, store.get().roles)
-              const reference = { source: ROLE_REF_SOURCE, ref, label, clipboardText: serialized }
-              const actx = ctx.sessions.scope(sessionId)
-              const ok = actx?.bail(actx, 'slash/input-insert-reference', { reference, span }) === true
-              if (!ok) inputActions.insertText(`${serialized} `, span)
-            },
-          }), 'roles: hash menu source')
-        }
-
-        function HashMenuBody({ sessionId, useInput, inputActions, bus: activeBus, busRev }) {
-          const localeSnap = useLocale()
-          const listId = React.useId()
-          const draftRev = useInput(s => s.draftRev)
-          const phase = useInput(s => s.phase)
-          const anchorRef = React.useRef(null)
-          const cardRef = React.useRef(null)
-          const frameRef = React.useRef(0)
-          const [hit, setHit] = React.useState(null)
-          const openRef = React.useRef(false)
-          openRef.current = hit !== null
-          const [index, setIndex] = React.useState(0)
-          const [sourceTick, setSourceTick] = React.useState(0)
-          const dismissed = React.useRef(null)
-
-          const card = React.useCallback(() => {
-            if (cardRef.current?.isConnected) return cardRef.current
-            const next = anchorRef.current?.closest('[data-composer-card]') ?? null
-            cardRef.current = next
-            return next
-          }, [])
-          React.useLayoutEffect(() => {
-            cardRef.current = anchorRef.current?.closest('[data-composer-card]') ?? null
-          }, [])
-          const recompute = React.useCallback(() => {
-            frameRef.current = 0
-            if (phase !== 'plain' && phase !== 'claimed') { setHit(null); return }
-            const found = detectHash(card())
-            if (!found) { dismissed.current = null; setHit(null); return }
-            if (dismissed.current === found.query) { setHit(null); return }
-            setHit(prev => prev && prev.query === found.query && prev.length === found.length ? prev : found)
-          }, [phase, card])
-          const scheduleRecompute = React.useCallback(() => {
-            if (frameRef.current) return
-            frameRef.current = requestAnimationFrame(recompute)
-          }, [recompute])
-          React.useEffect(() => {
-            scheduleRecompute()
-          }, [scheduleRecompute, draftRev])
-          React.useEffect(() => {
-            const onSelectionChange = () => {
-              if (!openRef.current) {
-                const c = card()
-                const active = typeof document !== 'undefined' ? document.activeElement : null
-                if (!c || !active || !c.contains(active)) return
-              }
-              scheduleRecompute()
-            }
-            document.addEventListener('selectionchange', onSelectionChange)
-            return () => {
-              document.removeEventListener('selectionchange', onSelectionChange)
-              if (frameRef.current) { cancelAnimationFrame(frameRef.current); frameRef.current = 0 }
-            }
-          }, [card, scheduleRecompute])
-
-          const open = hit !== null
-          const sources = React.useMemo(() => activeBus.listSources(), [activeBus, busRev])
-          React.useEffect(() => {
-            if (!open) return undefined
-            const bump = () => setSourceTick(n => n + 1)
-            const offs = sources.map(src => {
-              src.onOpen?.(sessionId)
-              return src.subscribe?.(sessionId, bump)
-            }).filter(Boolean)
-            return () => { for (const off of offs) off() }
-          }, [open, sources, sessionId])
-
-          const { sections, flat } = React.useMemo(() => {
-            if (!open) return { sections: [], flat: [] }
-            const nextSections = []
-            const nextFlat = []
-            for (const source of sources) {
-              const items = source.getItems(sessionId, hit.query)
-              if (!items.length) continue
-              const mapped = items.map(item => {
-                const entry = { source, item, flatIndex: nextFlat.length }
-                nextFlat.push(entry)
-                return entry
-              })
-              nextSections.push({ id: source.id, title: source.title(), items: mapped })
-            }
-            return { sections: nextSections, flat: nextFlat }
-          }, [open, sources, sessionId, hit, sourceTick, localeSnap])
-
-          React.useEffect(() => { setIndex(0) }, [hit?.query])
-          const visible = open && flat.length > 0
-          const activeIndex = visible ? Math.min(index, flat.length - 1) : 0
-
-          const pick = React.useCallback(entry => {
-            if (!hit || !entry) return
-            const caret = inputActions.captureInsertion()
-            const span = { start: caret.end - hit.length, end: caret.end, draftRev: caret.draftRev }
-            entry.source.pick(entry.item.raw, { sessionId, span, inputActions })
-            setHit(null)
-          }, [hit, inputActions, sessionId])
-
-          const dismiss = React.useCallback(() => {
-            if (hit) dismissed.current = hit.query
-            setHit(null)
-          }, [hit])
-
-          React.useEffect(() => {
-            if (!visible) return undefined
-            const hasModalDialog = () => typeof document !== 'undefined' && Boolean(document.querySelector('[role="dialog"][aria-modal="true"], [data-menu-popup]'))
-            if (hasModalDialog()) { dismiss(); return undefined }
-            const onKey = ev => {
-              if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return
-              if (hasModalDialog()) { dismiss(); return }
-              if (ev.key === 'Escape') {
-                dismiss()
-                ev.preventDefault()
-                ev.stopPropagation()
-                ev.stopImmediatePropagation()
-                return
-              }
-              const c = card()
-              const target = ev.target
-              if (!c || !(target instanceof Node) || !c.contains(target)) return
-              const inEditable = target instanceof HTMLElement
-                && (target.isContentEditable || Boolean(target.closest('input, textarea, [contenteditable="true"], .ProseMirror')))
-              if (!inEditable) return
-              if (target.closest('[data-composer-composing]')) return
-              let handled = true
-              if (ev.key === 'ArrowDown') setIndex(i => (i + 1) % flat.length)
-              else if (ev.key === 'ArrowUp') setIndex(i => (i - 1 + flat.length) % flat.length)
-              else if (ev.key === 'Tab' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
-                if (ev.shiftKey) dismiss()
-                else if (!ev.repeat) pick(flat[Math.min(index, flat.length - 1)])
-              } else if (ev.key === 'Enter' && !ev.shiftKey && !ev.altKey && !ev.getModifierState?.('AltGraph') && !(ev.ctrlKey && ev.metaKey)) {
-                if (!ev.repeat) pick(flat[Math.min(index, flat.length - 1)])
-              } else handled = false
-              if (handled) { ev.preventDefault(); ev.stopPropagation(); ev.stopImmediatePropagation() }
-            }
-            const onDown = ev => {
-              const c = card()
-              if (!(ev.target instanceof Node) || c?.contains(ev.target)) return
-              dismiss()
-            }
-            window.addEventListener('keydown', onKey, true)
-            document.addEventListener('pointerdown', onDown, true)
-            return () => {
-              window.removeEventListener('keydown', onKey, true)
-              document.removeEventListener('pointerdown', onDown, true)
-            }
-          }, [visible, flat, index, pick, dismiss])
-
-          React.useEffect(() => {
-            if (visible) document.getElementById(`${listId}-opt-${activeIndex}`)?.scrollIntoView({ block: 'nearest' })
-          }, [visible, activeIndex, listId])
-
-          return h(React.Fragment, null,
-            h('span', { ref: anchorRef, className: 'mh-anchor' }),
-            visible ? h('div', { className: 'mh-menu', role: 'listbox', 'aria-label': t('hashAria'), 'aria-activedescendant': `${listId}-opt-${activeIndex}` },
-              sections.map(sec => h(React.Fragment, { key: sec.id },
-                h('div', { className: 'mh-title', role: 'presentation' }, sec.title),
-                sec.items.map(entry => {
-                  const it = entry.item
-                  const i = entry.flatIndex
-                  return h('button', {
-                    key: it.key, id: `${listId}-opt-${i}`, type: 'button', role: 'option',
-                    className: 'mh-item', 'aria-selected': i === activeIndex,
-                    onMouseDown: ev => { ev.preventDefault(); pick(entry) },
-                    onMouseMove: i === activeIndex ? undefined : () => setIndex(i),
-                  },
-                  h('span', { className: 'mh-hash', 'aria-hidden': true }, it.prefix ?? '#'),
-                  h('span', { className: 'mh-name', title: it.name }, it.name),
-                  it.meta || it.fast ? h('span', { className: 'mh-meta' },
-                    it.meta ? h('span', null, it.meta) : null,
-                    it.fast ? h('span', { className: 'mh-bolt', role: 'img', 'aria-label': t('fast') }, h(Bolt)) : null) : null,
-                  it.desc ? h('span', { className: 'mh-desc', title: it.desc }, it.desc) : null)
-                })))) : null)
-        }
-
-        function HashMenu(props) {
-          const activeBus = hashMenuBus()
-          const busRev = React.useSyncExternalStore(
-            fn => activeBus ? activeBus.subscribe(fn) : () => {},
-            () => activeBus ? activeBus.getSnapshot() : 0)
-          if (!activeBus || !activeBus.isActiveHost(HASH_HOST_ID)) return null
-          return h(HashMenuBody, { ...props, bus: activeBus, busRev })
-        }
-
-        ctx.slots.inject('conversation.input.overlay', () => ctx.slots.register({
-          name: 'conversation.input.overlay', id: 'roles-hash-menu', order: 1001,
+        ctx.effect(() => ctx.inputTriggers.registerSource({
+          trigger: '#',
+          name: ROLE_REF_SOURCE,
           label: () => t('hashTitle'),
-          inject: sessionId => ({ sessionId }),
-        }, HashMenu))
+          order: 10,
+          warm() {
+            if (store.get().status === 'error') store.reload()
+          },
+          async candidates(_session, { query }) {
+            if (store.get().status === 'error') store.reload()
+            return matchRoles(store.get().roles, query).map(role => ({
+              name: role.name,
+              label: roleLabel(role),
+              ...(role.description || role.id ? { description: role.description || role.id } : {}),
+              icon: IconRoles,
+              value: role.id,
+            }))
+          },
+          onPick({ candidate }) {
+            const roleId = candidate?.value
+            const role = store.get().roles.find(r => r.id === roleId)
+            if (!role) return undefined
+            const ref = buildRoleRef(role)
+            const label = `#${roleLabel(role)}`
+            const serialized = serializeRoleRef(ref, store.get().roles)
+            return { insert: { source: ROLE_REF_SOURCE, ref, label, clipboardText: serialized } }
+          },
+          codec: {
+            clipboardText: ref => serializeRoleRef(ref, store.get().roles),
+            serialize: ref => Promise.resolve(serializeRoleRef(ref, store.get().roles)),
+          },
+        }), 'roles: # trigger source')
 
         function RoleOption({ sessionId, useSession, locked, dismiss, reportFailure }) {
           useLocale()

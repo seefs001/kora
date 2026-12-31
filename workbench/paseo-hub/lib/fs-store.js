@@ -21,7 +21,7 @@ export const PASEO_SCHEMA_CONTENT = [
   '# paseo/_SCHEMA.md (read-only)',
   '',
   'GitOps workflow (edit locally under `~/.dsh/fs/paseo/`, sync remotely via `paseo_sync` - never paste up to 1 MB YAML into tool arguments):',
-  '- `triggers/<name>.yaml` [rw] - local working copy of remote trigger YAML (keep top `# revisionId: <uuid>` header)',
+  '- `triggers/<name>.yaml` [rw] - local working copy of remote trigger YAML (keep top `# triggerId: <uuid>` and `# revisionId: <uuid>` headers)',
   '- `projects/<slug>/.paseo/...` [rw] - legacy config bundle (1-100 files, <=1,000,000 bytes/file, <=5,000,000 bytes total)',
   '- Read-only remote snapshots live at `~/.dsh/ro/paseo/status.json`, `~/.dsh/ro/paseo/trigger-schema.json`, `~/.dsh/ro/paseo/runs/<runId>/journal.jsonl`, and `~/.dsh/ro/paseo/runs/<runId>/meta.json`',
   '- Remote organization MCP endpoint (when configured): `${origin}/api/mcp`',
@@ -38,6 +38,8 @@ export const PASEO_SCHEMA_CONTENT = [
 ].join('\n')
 
 const REVISION_HEADER_RE = /^#\s*revisionId\s*:\s*([^\s#]+)\s*$/i
+const TRIGGER_ID_HEADER_RE = /^#\s*triggerId\s*:\s*([^\s#]+)\s*$/i
+const TRIGGER_YAML_NAME_RE = /^\s*name\s*:\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s#][^\r\n#]*?))\s*(?:#.*)?$/m
 const TEMP_FILE_RE = /^\..+\.tmp\.\d+\.[0-9a-f]+$/i
 const JOURNAL_ARRAY_KEYS = ['entries', 'events', 'journal', 'steps', 'items']
 const TERMINAL_JOURNAL_KINDS = new Set([
@@ -69,14 +71,15 @@ function shortHash(value) {
   return createHash('sha256').update(String(value)).digest('hex').slice(0, 6)
 }
 
-export function normalizeTriggerFilename(name, { forceHash = false } = {}) {
+export function normalizeTriggerFilename(name, { forceHash = false, hashSeed = null } = {}) {
   const raw = typeof name === 'string' ? name.trim() : ''
   const stripped = raw.replace(/\.(?:ya?ml)$/i, '')
   if (!stripped) return 'trigger.yaml'
   const cleaned = safePathSegment(stripped, 'trigger')
   if (forceHash || cleaned !== stripped || stripped.length > 120) {
     const base = cleaned.slice(0, 113).replace(/-+$/u, '') || 'trigger'
-    return `${base}-${shortHash(stripped)}.yaml`
+    const seed = typeof hashSeed === 'string' && hashSeed.trim() ? hashSeed.trim() : stripped
+    return `${base}-${shortHash(seed)}.yaml`
   }
   return `${cleaned}.yaml`
 }
@@ -85,7 +88,8 @@ export function extractTriggerYamlHeader(rawText) {
   const text = typeof rawText === 'string' ? rawText : ''
   const lines = text.split(/\r?\n/)
   let revisionId = null
-  let removedIndex = -1
+  let triggerId = null
+  const removedIndices = new Set()
   let seenDocStart = false
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim()
@@ -95,24 +99,41 @@ export function extractTriggerYamlHeader(rawText) {
       continue
     }
     if (!trimmed.startsWith('#')) break
-    const match = REVISION_HEADER_RE.exec(trimmed)
-    if (match) {
-      revisionId = match[1]
-      removedIndex = i
-      break
+    const revMatch = REVISION_HEADER_RE.exec(trimmed)
+    if (revMatch && revisionId === null) {
+      revisionId = revMatch[1]
+      removedIndices.add(i)
+      continue
+    }
+    const idMatch = TRIGGER_ID_HEADER_RE.exec(trimmed)
+    if (idMatch && triggerId === null) {
+      triggerId = idMatch[1]
+      removedIndices.add(i)
+      continue
     }
   }
-  if (removedIndex < 0) return { revisionId: null, yaml: text }
-  const kept = lines.filter((_, idx) => idx !== removedIndex)
-  return { revisionId, yaml: kept.join('\n') }
+  if (removedIndices.size === 0) return { revisionId: null, triggerId: null, yaml: text }
+  const kept = lines.filter((_, idx) => !removedIndices.has(idx))
+  return { revisionId, triggerId, yaml: kept.join('\n') }
 }
 
-export function formatTriggerYamlWithHeader(yaml, revisionId) {
+export function formatTriggerYamlWithHeader(yaml, revisionId, triggerId = null) {
   const { yaml: body } = extractTriggerYamlHeader(typeof yaml === 'string' ? yaml : '')
   const trimmedRev = typeof revisionId === 'string' ? revisionId.trim() : ''
+  const trimmedId = typeof triggerId === 'string' ? triggerId.trim() : ''
   const bodyWithTrailing = body.length > 0 && !body.endsWith('\n') ? `${body}\n` : body
-  if (!trimmedRev) return bodyWithTrailing
-  return `# revisionId: ${trimmedRev}\n${bodyWithTrailing}`
+  const headers = []
+  if (trimmedId) headers.push(`# triggerId: ${trimmedId}`)
+  if (trimmedRev) headers.push(`# revisionId: ${trimmedRev}`)
+  if (headers.length === 0) return bodyWithTrailing
+  return `${headers.join('\n')}\n${bodyWithTrailing}`
+}
+
+function extractTriggerYamlName(yaml) {
+  const match = TRIGGER_YAML_NAME_RE.exec(typeof yaml === 'string' ? yaml : '')
+  const raw = match?.[1] ?? match?.[2] ?? match?.[3] ?? ''
+  const trimmed = raw.trim()
+  return trimmed || null
 }
 
 export function normalizeBundleRelativePath(rawPath) {
@@ -256,13 +277,50 @@ export function createPaseoFsStore({ bus = null, logger = null, dshHome = getDsh
       throw new Error(`Trigger YAML exceeds ${MAX_PASEO_FILE_CHARS} characters`)
     }
     const target = await ensureTriggerPath(triggerName, options)
-    const content = formatTriggerYamlWithHeader(yaml, revisionId)
+    const content = formatTriggerYamlWithHeader(yaml, revisionId, options.triggerId ?? null)
     await writeFileAtomic(target, content, { readOnly: false })
     bus?.emitChange({ mount: 'paseo', path: target })
     return target
   }
 
-  const updateTriggerRevisionHeader = async (filePath, expectedYaml, revisionId) => {
+  const pruneStaleTriggerFiles = async (keepPaths = []) => {
+    const canonicalTriggers = await canonicalizeNearest(triggersDir)
+    const keepSet = new Set()
+    for (const p of Array.isArray(keepPaths) ? keepPaths : []) {
+      if (typeof p !== 'string' || !p.trim()) continue
+      try {
+        keepSet.add(await assertRealpathWithin(canonicalTriggers, p))
+      } catch {}
+    }
+    let entries = []
+    try {
+      entries = await readdir(canonicalTriggers, { withFileTypes: true })
+    } catch {
+      return { removed: [] }
+    }
+    const removed = []
+    for (const entry of entries) {
+      if (entry.name === '.DS_Store' || entry.name === '_SCHEMA.md' || TEMP_FILE_RE.test(entry.name)) continue
+      if (!entry.isFile() || !/\.(?:ya?ml)$/i.test(entry.name)) continue
+      const full = join(canonicalTriggers, entry.name)
+      let canonicalFile = full
+      try {
+        canonicalFile = await assertRealpathWithin(canonicalTriggers, full)
+      } catch {
+        continue
+      }
+      if (!keepSet.has(canonicalFile)) {
+        await unlink(canonicalFile).catch(() => {})
+        removed.push(canonicalFile)
+      }
+    }
+    if (removed.length > 0) {
+      bus?.emitChange({ mount: 'paseo', path: canonicalTriggers })
+    }
+    return { removed }
+  }
+
+  const updateTriggerRevisionHeader = async (filePath, expectedYaml, revisionId, triggerId = undefined) => {
     const target = await assertRealpathWithin(rwRoot, filePath)
     if (basename(target) === '_SCHEMA.md') {
       return { updated: false, path: target, warning: 'Skipped updating _SCHEMA.md' }
@@ -276,7 +334,8 @@ export function createPaseoFsStore({ bus = null, logger = null, dshHome = getDsh
         warning: `Local file ${target} changed while apply was in flight; skipped updating # revisionId header to ${revisionId}.`,
       }
     }
-    const content = formatTriggerYamlWithHeader(current.yaml, revisionId)
+    const nextTriggerId = triggerId !== undefined ? triggerId : current.triggerId
+    const content = formatTriggerYamlWithHeader(current.yaml, revisionId, nextTriggerId)
     await writeFileAtomic(target, content, { readOnly: false })
     bus?.emitChange({ mount: 'paseo', path: target })
     return { updated: true, path: target }
@@ -344,8 +403,35 @@ export function createPaseoFsStore({ bus = null, logger = null, dshHome = getDsh
     return { root: canonicalBundleRoot, paths }
   }
 
-  const resolveLocalTarget = async ({ path: rawPath, trigger, projectSlug } = {}) => {
-    for (const val of [rawPath, trigger, projectSlug]) {
+  const scanTriggerFiles = async canonicalTriggers => {
+    let entries = []
+    try {
+      entries = await readdir(canonicalTriggers, { withFileTypes: true })
+    } catch {
+      return []
+    }
+    const results = []
+    for (const entry of entries) {
+      if (entry.name === '.DS_Store' || entry.name === '_SCHEMA.md' || TEMP_FILE_RE.test(entry.name)) continue
+      if (!entry.isFile() || !/\.(?:ya?ml)$/i.test(entry.name)) continue
+      const full = join(canonicalTriggers, entry.name)
+      try {
+        const canonical = await assertRealpathWithin(canonicalTriggers, full)
+        const raw = await readFile(canonical, 'utf8')
+        const header = extractTriggerYamlHeader(raw)
+        results.push({
+          path: canonical,
+          fileName: entry.name,
+          triggerId: header.triggerId,
+          yamlName: extractTriggerYamlName(header.yaml),
+        })
+      } catch {}
+    }
+    return results
+  }
+
+  const resolveLocalTarget = async ({ path: rawPath, trigger, triggerId, projectSlug } = {}) => {
+    for (const val of [rawPath, trigger, triggerId, projectSlug]) {
       if (val !== undefined && val !== null && hasNulByte(String(val))) {
         throw new Error('Path parameter contains invalid NUL byte')
       }
@@ -356,25 +442,51 @@ export function createPaseoFsStore({ bus = null, logger = null, dshHome = getDsh
     let candidate = ''
     if (typeof rawPath === 'string' && rawPath.trim()) {
       candidate = expandHome(rawPath)
+    } else if (typeof triggerId === 'string' && triggerId.trim()) {
+      const targetId = triggerId.trim()
+      const scanned = await scanTriggerFiles(canonicalTriggers)
+      const byId = scanned.find(item => item.triggerId === targetId)
+      if (!byId) {
+        throw new Error(`No local trigger file found with # triggerId: ${targetId}`)
+      }
+      candidate = byId.path
     } else if (typeof trigger === 'string' && trigger.trim()) {
-      const yamlPath = join(triggersDir, normalizeTriggerFilename(trigger))
-      try {
-        await stat(yamlPath)
-        candidate = yamlPath
-      } catch {
-        const ymlName = normalizeTriggerFilename(trigger).replace(/\.yaml$/i, '.yml')
-        const ymlPath = join(triggersDir, ymlName)
-        try {
-          await stat(ymlPath)
-          candidate = ymlPath
-        } catch {
+      const query = trigger.trim()
+      const scanned = await scanTriggerFiles(canonicalTriggers)
+      const byHeaderId = scanned.find(item => item.triggerId === query)
+      if (byHeaderId) {
+        candidate = byHeaderId.path
+      } else {
+        const yamlPath = join(triggersDir, normalizeTriggerFilename(query))
+        const ymlPath = join(triggersDir, normalizeTriggerFilename(query).replace(/\.yaml$/i, '.yml'))
+        const hashedPath = join(triggersDir, normalizeTriggerFilename(query, { forceHash: true }))
+        const nameMatches = scanned.filter(item => item.yamlName && item.yamlName === query)
+        const directMatches = []
+        for (const probe of [yamlPath, ymlPath, hashedPath]) {
+          try {
+            await stat(probe)
+            const canonicalProbe = await assertRealpathWithin(canonicalTriggers, probe)
+            if (!directMatches.includes(canonicalProbe)) directMatches.push(canonicalProbe)
+          } catch {}
+        }
+        if (nameMatches.length > 1) {
+          const list = nameMatches
+            .map(item => `${item.fileName}${item.triggerId ? ` (triggerId: ${item.triggerId})` : ''}`)
+            .join(', ')
+          throw new Error(`Multiple local trigger files match "${query}": ${list}. Specify path or triggerId to disambiguate.`)
+        }
+        if (directMatches.length === 1) {
+          candidate = directMatches[0]
+        } else if (nameMatches.length === 1) {
+          candidate = nameMatches[0].path
+        } else {
           candidate = yamlPath
         }
       }
     } else if (typeof projectSlug === 'string' && projectSlug.trim()) {
       candidate = join(projectsDir, safePathSegment(projectSlug, 'project'), '.paseo')
     } else {
-      throw new Error('Specify path, trigger, or projectSlug inside ~/.dsh/fs/paseo/')
+      throw new Error('Specify path, trigger, triggerId, or projectSlug inside ~/.dsh/fs/paseo/')
     }
 
     const canonical = await assertRealpathWithin(canonicalRw, candidate)
@@ -430,11 +542,11 @@ export function createPaseoFsStore({ bus = null, logger = null, dshHome = getDsh
     if (rawText.length > MAX_PASEO_FILE_CHARS) {
       throw new Error(`Trigger file exceeds ${MAX_PASEO_FILE_CHARS} characters: ${canonical}`)
     }
-    const { revisionId, yaml } = extractTriggerYamlHeader(rawText)
+    const { revisionId, triggerId, yaml } = extractTriggerYamlHeader(rawText)
     if (!yaml.trim()) {
       throw new Error(`Trigger file is empty: ${canonical}`)
     }
-    return { path: canonical, rawText, revisionId, yaml }
+    return { path: canonical, rawText, revisionId, triggerId, yaml }
   }
 
   const readBundleDirectory = async bundleRoot => {
@@ -644,6 +756,7 @@ export function createPaseoFsStore({ bus = null, logger = null, dshHome = getDsh
     runsDir,
     initialize,
     writeTriggerFile,
+    pruneStaleTriggerFiles,
     updateTriggerRevisionHeader,
     writeBundleFiles,
     resolveLocalTarget,

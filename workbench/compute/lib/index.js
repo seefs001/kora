@@ -1,6 +1,7 @@
 import { createManager, parseCommand } from './manager.js'
 import { createConversation, localModel, prepareWorkspacePath } from './local-model.js'
 import { createSandboxBridge } from './sandbox-bridge.js'
+import { readOnlyOperations } from './workspace.js'
 
 export { createSandboxBridge }
 export const name = 'compute'
@@ -174,10 +175,41 @@ export function apply(ctx) {
     },
   }), 'compute: user command')
 
+  ctx.effect(() => ctx.on('tools/pre-execute', async (exec, next) => {
+    if (exec.name !== 'compute_remote') return next()
+    const args = exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {}
+    const action = typeof args.action === 'string' ? args.action : ''
+    if (!action || action === 'status' || readOnlyOperations.has(action)) {
+      return next()
+    }
+    const session = exec.agent?.session
+    const preset = session ? ctx.get('permissionPresets')?.current?.(session) : undefined
+    if (preset === 'danger-full-access' || preset === 'auto') {
+      return next()
+    }
+    if (session && preset === undefined) {
+      const sandboxMode = ctx.get('sandboxPolicy')?.resolve?.({
+        session,
+        ...(exec.parent?.token !== undefined ? { parent: exec.parent.token } : {}),
+      })?.mode
+      const approvalPolicy = ctx.get('approval')?.policyOf?.(session)
+      if (sandboxMode === 'danger-full-access' && approvalPolicy === 'never') {
+        return next()
+      }
+    }
+    const approvalInfo = manager.describeToolApproval(session, args)
+    if (!approvalInfo?.requiresApproval) {
+      return next()
+    }
+    const downstream = await next()
+    if (downstream.kind !== 'allow') return downstream
+    return { kind: 'ask', reason: approvalInfo.reason }
+  }), 'compute: pre-execute approval policy')
+
   ctx.effect(() => ctx.tools.register({
     name: 'compute_remote',
     host: 'independent',
-    description: 'Check the current ComputeSDK binding or operate on its remote files, shell, or headless DSH agent with single-use approval. Built-in tools only run remotely in sessions created over a shared execution host. No automatic retries.',
+    description: 'Check the current ComputeSDK binding or operate on its remote files, shell, or headless DSH agent. Read-only actions (status, ls, read, jobs, job) run without manual per-call approval; mutating or execution actions follow the session permission preset. Built-in tools only run remotely in sessions created over a shared execution host. No automatic retries.',
     parameters: {
       type: 'object',
       properties: {
@@ -192,17 +224,15 @@ export function apply(ctx) {
       additionalProperties: false,
     },
     output: { schema: { type: 'object' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+    isConcurrencySafe: args => {
+      const action = args && typeof args === 'object' ? args.action : undefined
+      return action === 'status' || readOnlyOperations.has(action)
+    },
     timeoutMs: 150000,
     async execute(args, exec) {
       const { action, path, content, command, prompt, jobId } = args
       if (!toolActions.includes(action)) throw new Error('Unknown compute_remote action')
-      return manager.run(exec.agent?.session, { action, path, content, command, prompt, jobId }, exec.signal, async reason => {
-        const approval = ctx.get('approval')
-        const outcome = await approval?.request({
-          agent: exec.agent, toolName: 'compute_remote', callId: exec.callId, signal: exec.signal, reason,
-        })
-        return outcome === 'allowed-once'
-      })
+      return manager.run(exec.agent?.session, { action, path, content, command, prompt, jobId }, exec.signal, { isTool: true })
     },
   }), 'compute: remote operations')
 }

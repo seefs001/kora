@@ -1,4 +1,4 @@
-import { HOST_PROMPT, isPluginSection } from './prompt-policy.js'
+import { HOST_PROMPT, isMcpToolsSection, isPluginSection, mcpToolsSectionServer } from './prompt-policy.js'
 import { emptyState } from './state.js'
 import { isMcpInputSchemaDeclarable, mcpServerSummary, prepareArguments, toToolExposure } from './pi.js'
 import { DEFAULT_EXCLUDED_GLOBAL_TOOLS, scopeOf, scopeChainOf } from './harness.js'
@@ -152,6 +152,15 @@ export class PiLoadout {
         this.captureNamespaces(context.scope, presentation.sections)
         presentation.sections = presentation.sections.filter(({ name, retire }) => {
           if (retire) return true
+          const mcpToolsServer = mcpToolsSectionServer(name)
+          if (mcpToolsServer !== undefined) {
+            if (this.config.mcpExposure === 'hidden' || !this.serverEnabled(mcpToolsServer)) return false
+            const loader = this.findMcpLoader(mcpToolsServer, context.scope, context.toolStep)
+            if (!loader) return false
+            return context.toolStep
+              ? (context.toolStep.declares(loader) || Boolean(this.capturedDeclared(loader.name, context.toolStep)))
+              : this.isDirect(loader, context.scope)
+          }
           if (name !== HOST_PROMPT.cuaSection) return isPluginSection(name)
           const tool = this.liveDefinition(HOST_PROMPT.cuaTool, context.scope, context.toolStep)
           if (!tool) return false
@@ -444,6 +453,7 @@ export class PiLoadout {
 
   isCodemodeOnly(name, scope, tool, toolStep) {
     if (this.isAcpExecution(scope, toolStep)) return false
+    if (this.isMcpLoader(name)) return false
     if (this.isMcp(name) && this.config.mcpExposure === 'codemode') return true
     if (!this.config.codemode || !this.enabled('codemode', scope, toolStep)) return false
     if (this.codemodeToolNames.has(name)) return true
@@ -569,7 +579,24 @@ export class PiLoadout {
   }
 
   isMcpLoader(name) {
-    return name.startsWith('mcp__') && name.endsWith('__load_tools') && this.serverOf(name) !== undefined
+    return name.startsWith('mcp__')
+      && (name.endsWith('__load_tools') || /__load_tools_[0-9a-f]{12}$/u.test(name))
+      && this.serverOf(name) !== undefined
+  }
+
+  findMcpLoader(server, scope, toolStep) {
+    const direct = this.liveDefinition(`mcp__${server}__load_tools`, scope, toolStep)
+    if (direct) return direct
+    const normalized = server.replace(/[^A-Za-z0-9_-]/g, '_')
+    if (normalized !== server) {
+      const normalizedDirect = this.liveDefinition(`mcp__${normalized}__load_tools`, scope, toolStep)
+      if (normalizedDirect) return normalizedDirect
+    }
+    return this.rawDefinitions(scope, toolStep).find(candidate => {
+      if (!this.isMcpLoader(candidate.name) || !this.enabled(candidate.name, scope, toolStep)) return false
+      const candidateServer = this.serverOf(candidate.name)
+      return candidateServer === server || candidateServer === normalized
+    })
   }
 
   acceptsMcp(name) {
@@ -703,7 +730,7 @@ export class PiLoadout {
   captureNamespaces(scope, sections) {
     const snapshot = new Map()
     const servers = this.allServers
-      ? sections.filter(section => section.name.startsWith('mcp:')).map(section => section.name.slice(4))
+      ? sections.filter(section => section.name.startsWith('mcp:') && !isMcpToolsSection(section.name)).map(section => section.name.slice(4))
       : this.config.mcpServers
     for (const server of servers) {
       const text = sections.find(section => section.name === `mcp:${server}`)?.text.trim()

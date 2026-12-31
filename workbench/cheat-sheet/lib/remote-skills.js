@@ -2,8 +2,21 @@ import { randomUUID } from 'node:crypto'
 import { posix } from 'node:path'
 
 const DEFAULT_CACHE_TTL_MS = 30_000
+const DEFAULT_NEGATIVE_BASE_MS = 2_000
+const DEFAULT_NEGATIVE_MAX_MS = 30_000
 const MAX_CACHE_ENTRIES = 64
 const MAX_SKILLS_PER_DIR = 128
+const READ_CONCURRENCY = 8
+
+/**
+ * Canonical skill subdirectories discovered via formal Execution World `fs.listDir` / `fs.read` RPCs
+ * against concrete absolute remote roots (mirrors `@deepseek-ai/dsh-daemon-protocol/execution-world`).
+ */
+export const REMOTE_SKILL_DISCOVERY_SUBDIRS = [
+  '.dsh/skills',
+  '.agents/skills',
+  '.claude/skills',
+]
 
 const cordisDenied = Symbol('cordisDenied')
 
@@ -74,7 +87,7 @@ const DAEMON_REGISTRY_FN_KEYS = [
   'onMachineChange',
   'onMachineOnline',
 ]
-const DAEMON_REGISTRY_OBJECT_KEYS = ['skills', 'fs']
+const DAEMON_REGISTRY_OBJECT_KEYS = ['fs']
 
 export function isDaemonRegistryLike(value) {
   if (!value || typeof value !== 'object') return false
@@ -144,15 +157,70 @@ function unwrapRpc(response) {
   return inner
 }
 
+function normalizeCanonicalPosixRoot(value) {
+  const raw = cleanStr(value, 512).replaceAll('\\', '/')
+  if (!raw || !raw.startsWith('/') || raw.startsWith('~')) return ''
+  const norm = posix.normalize(raw).replace(/\/+$/u, '')
+  if (!norm || norm === '/' || norm.startsWith('/..')) return ''
+  return norm
+}
+
+function isMissingPathError(err) {
+  const code = String(err?.code ?? '').toUpperCase()
+  if (code === 'NOT_FOUND' || code === 'ENOENT' || code === 'FS_NOT_FOUND') return true
+  const msg = String(err?.message ?? '')
+  return /\bENOENT\b|no such file or directory/iu.test(msg)
+}
+
+function isUnsupportedMethodError(err) {
+  const code = String(err?.code ?? '').toUpperCase()
+  return code === 'UNSUPPORTED_CAPABILITY' || code === 'METHOD_NOT_FOUND' || code === 'UNKNOWN_METHOD'
+}
+
+function isOfflineError(err) {
+  const code = String(err?.code ?? '').toUpperCase()
+  return code === 'MACHINE_OFFLINE' || code === 'CARRIER_FENCED' || code === 'MACHINE_DISCONNECTED'
+}
+
+function toStructuredRemoteError(err, { retryAfterMs = 0, failures = 1 } = {}) {
+  return {
+    code: cleanStr(err?.code, 64) || 'REMOTE_SKILLS_FAILED',
+    message: cleanStr(err?.message, 320) || 'Remote skill discovery failed',
+    retryAfterMs: Math.max(0, Math.round(retryAfterMs)),
+    failures: Math.max(1, Math.round(failures)),
+  }
+}
+
+function raceWithSignal(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      err => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
 async function signSkillsReadPolicy(registry, machineId, params = {}, opts = {}) {
   if (opts.policyEnvelope) return opts.policyEnvelope
   const signer = typeof registry.signPolicyEnvelope === 'function'
     ? registry.signPolicyEnvelope.bind(registry)
     : (typeof registry.issuePolicyEnvelope === 'function' ? registry.issuePolicyEnvelope.bind(registry) : null)
   if (!signer) return undefined
-  const workspaceRoot = cleanStr(opts.workspaceRoot ?? params.cwd ?? params.path, 512)
-  if (!workspaceRoot || workspaceRoot === '/') {
-    const err = new Error('Concrete workspaceRoot is required for daemon skills RPC')
+  const workspaceRoot = normalizeCanonicalPosixRoot(opts.workspaceRoot ?? params.cwd ?? params.path)
+  if (!workspaceRoot) {
+    const err = new Error('Concrete canonical absolute workspaceRoot is required for remote skill discovery RPC')
     err.code = 'MISSING_WORKSPACE_ROOT'
     throw err
   }
@@ -229,24 +297,26 @@ function buildMachineProvenance(machineId, machineLabel) {
   }
 }
 
-function normalizeRemoteSkill(raw, { machineId, machineLabel, fallbackPath = null }) {
+function normalizeRemoteSkill(raw, { machineId, machineLabel, fallbackPath = null, workspaceRoot = '' }) {
   if (!raw || typeof raw !== 'object') return null
   const name = cleanStr(raw.name, 128)
   if (!name) return null
   const provenance = buildMachineProvenance(machineId, machineLabel)
+  const path = cleanStr(raw.path ?? fallbackPath, 512) || null
   return {
     name,
     description: typeof raw.description === 'string' ? raw.description : '',
     whenToUse: typeof raw.whenToUse === 'string' ? raw.whenToUse : '',
-    path: cleanStr(raw.path ?? fallbackPath, 512) || null,
+    path,
     source: 'daemon',
     provider: `daemon:${machineId}`,
-    resourceBase: raw.resourceBase ?? null,
+    resourceBase: raw.resourceBase ?? (path ? { kind: 'directory', path: posix.dirname(path), host: machineId } : null),
     machineId,
     machineLabel: provenance.machineLabel,
     provenance,
     modelInvocable: raw.invocation?.modelInvocable !== false,
     userInvocable: raw.invocation?.userInvocable !== false,
+    ...(workspaceRoot ? { workspaceRoot } : {}),
     ...(typeof raw.content === 'string' ? { content: raw.content } : {}),
   }
 }
@@ -331,60 +401,108 @@ export async function resolveSessionRemoteContext(ctx, { sessionId = '', machine
   }
 }
 
-async function listDirCompat(registry, machineId, dirPath, signal) {
+async function listDirCompat(registry, machineId, dirPath, signal, workspaceRoot) {
   const attempts = [
-    ['fs', 'fs.readdir', { path: dirPath }],
     ['fs', 'fs.listDir', { path: dirPath, limit: MAX_SKILLS_PER_DIR }],
+    ['fs', 'fs.readdir', { path: dirPath }],
   ]
+  let lastUnsupported = null
   for (const [domain, method, params] of attempts) {
     try {
-      const res = await callDaemonRpc(registry, machineId, domain, method, params, signal)
-      if (Array.isArray(res)) return res
-      if (Array.isArray(res?.entries)) return res.entries
-      if (Array.isArray(res?.files)) return res.files
-      return []
+      const res = await callDaemonRpc(registry, machineId, domain, method, params, signal, { workspaceRoot })
+      if (Array.isArray(res)) return { entries: res, missing: false }
+      if (Array.isArray(res?.entries)) return { entries: res.entries, missing: false }
+      if (Array.isArray(res?.files)) return { entries: res.files, missing: false }
+      return { entries: [], missing: false }
     } catch (err) {
-      if (err?.code === 'NOT_FOUND' || err?.code === 'ENOENT') return []
-      if (err?.code !== 'UNSUPPORTED_CAPABILITY') return []
+      if (signal?.aborted) throw err
+      if (isMissingPathError(err)) return { entries: [], missing: true }
+      if (isUnsupportedMethodError(err)) {
+        lastUnsupported = err
+        continue
+      }
+      throw err
     }
   }
-  return []
+  if (lastUnsupported) throw lastUnsupported
+  return { entries: [], missing: false }
 }
 
-async function readFileCompat(registry, machineId, filePath, signal) {
+async function readFileCompat(registry, machineId, filePath, signal, workspaceRoot) {
   const attempts = [
     ['fs', 'fs.read', { path: filePath }],
     ['fs', 'fs.readFile', { path: filePath }],
   ]
+  let lastUnsupported = null
   for (const [domain, method, params] of attempts) {
     try {
-      const res = await callDaemonRpc(registry, machineId, domain, method, params, signal)
+      const res = await callDaemonRpc(registry, machineId, domain, method, params, signal, { workspaceRoot })
       if (typeof res === 'string') return res
       if (typeof res?.content === 'string') return res.content
       if (typeof res?.text === 'string') return res.text
       return null
     } catch (err) {
-      if (err?.code === 'NOT_FOUND' || err?.code === 'ENOENT') return null
-      if (err?.code !== 'UNSUPPORTED_CAPABILITY') return null
+      if (signal?.aborted) throw err
+      if (isMissingPathError(err)) return null
+      if (isUnsupportedMethodError(err)) {
+        lastUnsupported = err
+        continue
+      }
+      throw err
     }
   }
+  if (lastUnsupported) throw lastUnsupported
   return null
 }
 
-async function discoverSkillsViaFs(registry, { machineId, machineLabel, cwd, signal }) {
-  const dirs = []
-  if (cwd) {
-    const cleanCwd = cwd.replaceAll('\\', '/').replace(/\/+$/, '')
-    dirs.push(posix.join(cleanCwd, '.agents', 'skills'))
-    dirs.push(posix.join(cleanCwd, '.claude', 'skills'))
+function resolveCanonicalDiscoveryRoots(machine, cwd) {
+  const roots = []
+  const addRoot = raw => {
+    const norm = normalizeCanonicalPosixRoot(raw)
+    if (norm && !roots.includes(norm)) roots.push(norm)
   }
-  dirs.push('~/.agents/skills')
+  addRoot(cwd)
+  addRoot(machine?.homeDir ?? machine?.home ?? machine?.capabilities?.homeDir)
+  if (roots.length === 0) {
+    addRoot(machine?.defaultCwd ?? machine?.workspaceRoot)
+  }
+  return roots
+}
+
+async function discoverSkillsViaFs(registry, { machineId, machineLabel, machine, cwd, signal }) {
+  const roots = resolveCanonicalDiscoveryRoots(machine, cwd)
+  if (roots.length === 0) {
+    const err = new Error('No canonical absolute remote root (cwd or machine homeDir) is available for skill discovery')
+    err.code = 'MISSING_WORKSPACE_ROOT'
+    throw err
+  }
+
+  const targets = []
+  for (const root of roots) {
+    for (const subdir of REMOTE_SKILL_DISCOVERY_SUBDIRS) {
+      targets.push({ workspaceRoot: root, dir: posix.join(root, subdir) })
+    }
+  }
+
   const discovered = []
   const seenNames = new Set()
+  let succeededDirs = 0
+  let firstError = null
 
-  for (const dir of dirs) {
-    const entries = await listDirCompat(registry, machineId, dir, signal)
-    for (const rawEntry of entries.slice(0, MAX_SKILLS_PER_DIR)) {
+  for (const { workspaceRoot, dir } of targets) {
+    let listing
+    try {
+      listing = await listDirCompat(registry, machineId, dir, signal, workspaceRoot)
+      succeededDirs += 1
+    } catch (err) {
+      if (signal?.aborted) throw err
+      if (!firstError) firstError = err
+      if (isOfflineError(err)) break
+      continue
+    }
+
+    const candidates = []
+    for (const rawEntry of listing.entries.slice(0, MAX_SKILLS_PER_DIR)) {
       const entryName = typeof rawEntry === 'string'
         ? rawEntry.trim()
         : cleanStr(rawEntry?.name, 128)
@@ -396,26 +514,60 @@ async function discoverSkillsViaFs(registry, { machineId, machineLabel, cwd, sig
       if (!skillFilePath) continue
       const fallbackName = entryName.replace(/\.md$/i, '')
       if (seenNames.has(fallbackName)) continue
-      const content = await readFileCompat(registry, machineId, skillFilePath, signal)
-      if (content === null) continue
-      const meta = parseSkillFrontmatter(content, fallbackName)
-      const norm = normalizeRemoteSkill({
-        name: meta.name || fallbackName,
-        description: meta.description,
-        whenToUse: meta.whenToUse,
-        path: skillFilePath,
-      }, { machineId, machineLabel, fallbackPath: skillFilePath })
+      candidates.push({ skillFilePath, fallbackName })
+    }
+
+    if (candidates.length === 0) continue
+    const results = new Array(candidates.length).fill(null)
+    let cursor = 0
+    const worker = async () => {
+      while (true) {
+        const index = cursor++
+        if (index >= candidates.length) return
+        const { skillFilePath, fallbackName } = candidates[index]
+        try {
+          const content = await readFileCompat(registry, machineId, skillFilePath, signal, workspaceRoot)
+          if (content === null) continue
+          const meta = parseSkillFrontmatter(content, fallbackName)
+          results[index] = normalizeRemoteSkill({
+            name: meta.name || fallbackName,
+            description: meta.description,
+            whenToUse: meta.whenToUse,
+            path: skillFilePath,
+          }, { machineId, machineLabel, fallbackPath: skillFilePath, workspaceRoot })
+        } catch (err) {
+          if (signal?.aborted) throw err
+          if (!firstError) firstError = err
+        }
+      }
+    }
+    const workers = Array.from({ length: Math.min(READ_CONCURRENCY, candidates.length) }, worker)
+    await Promise.all(workers)
+
+    for (const norm of results) {
       if (norm && !seenNames.has(norm.name)) {
         seenNames.add(norm.name)
         discovered.push(norm)
       }
     }
   }
-  return discovered
+
+  if (succeededDirs === 0 && firstError) {
+    throw firstError
+  }
+  return { skills: discovered, partialError: firstError }
 }
 
-export function createRemoteSkillsFetcher({ ctx, logger = null, ttlMs = DEFAULT_CACHE_TTL_MS } = {}) {
+export function createRemoteSkillsFetcher({
+  ctx,
+  logger = null,
+  ttlMs = DEFAULT_CACHE_TTL_MS,
+  negativeBaseMs = DEFAULT_NEGATIVE_BASE_MS,
+  negativeMaxMs = DEFAULT_NEGATIVE_MAX_MS,
+} = {}) {
   const cache = new Map()
+  const negativeCache = new Map()
+  const inflight = new Map()
   let unsub = null
   let attachedRegistry = null
   let disposed = false
@@ -423,11 +575,15 @@ export function createRemoteSkillsFetcher({ ctx, logger = null, ttlMs = DEFAULT_
   const clearMachineCache = machineId => {
     if (!machineId) {
       cache.clear()
+      negativeCache.clear()
       return
     }
     const prefix = `${machineId}:`
     for (const key of cache.keys()) {
       if (key.startsWith(prefix)) cache.delete(key)
+    }
+    for (const key of negativeCache.keys()) {
+      if (key.startsWith(prefix)) negativeCache.delete(key)
     }
   }
 
@@ -451,50 +607,128 @@ export function createRemoteSkillsFetcher({ ctx, logger = null, ttlMs = DEFAULT_
     return reg
   }
 
+  const trimMap = map => {
+    while (map.size > MAX_CACHE_ENTRIES) {
+      const oldest = map.keys().next().value
+      if (oldest === undefined) break
+      map.delete(oldest)
+    }
+  }
+
   const listRemoteSkills = async ({ machineId, cwd = '', force = false, signal } = {}) => {
     const reg = ensureAttached()
     const cleanMachineId = cleanStr(machineId, 128)
     if (!reg || !cleanMachineId) {
-      return { skills: [], machineId: cleanMachineId || null, machineLabel: null, offline: false, cached: false }
+      return { skills: [], machineId: cleanMachineId || null, machineLabel: null, offline: false, cached: false, remoteError: null }
     }
     const machine = lookupMachine(reg, cleanMachineId)
     const machineLabel = cleanStr(machine?.label ?? machine?.name, 128) || cleanMachineId
     if (machine && !isMachineOnline(machine)) {
-      return { skills: [], machineId: cleanMachineId, machineLabel, offline: true, cached: false }
+      return {
+        skills: [],
+        machineId: cleanMachineId,
+        machineLabel,
+        offline: true,
+        cached: false,
+        remoteError: {
+          code: 'MACHINE_OFFLINE',
+          message: `Remote machine "${machineLabel}" is offline`,
+          retryAfterMs: 0,
+          failures: 1,
+        },
+      }
     }
-    const cacheKey = `${cleanMachineId}:${cleanStr(cwd, 512)}`
+    const cleanCwd = normalizeCanonicalPosixRoot(cwd)
+    const cacheKey = `${cleanMachineId}:${cleanCwd}`
     const now = Date.now()
-    if (!force) {
+    if (force) {
+      cache.delete(cacheKey)
+      negativeCache.delete(cacheKey)
+    } else {
       const hit = cache.get(cacheKey)
       if (hit && now - hit.at < ttlMs) {
-        return { skills: hit.skills, machineId: cleanMachineId, machineLabel, offline: false, cached: true }
+        return { skills: hit.skills, machineId: cleanMachineId, machineLabel, offline: false, cached: true, remoteError: null }
       }
-    }
-    const workspaceRoot = cleanStr(cwd, 512) || cleanStr(machine?.defaultCwd ?? machine?.workspaceRoot ?? machine?.homeDir, 512)
-    let skills = []
-    try {
-      const res = await callDaemonRpc(reg, cleanMachineId, 'skills', 'skills.list', cwd ? { cwd } : {}, signal, { workspaceRoot })
-      const rows = Array.isArray(res) ? res : (Array.isArray(res?.skills) ? res.skills : [])
-      skills = rows.map(item => normalizeRemoteSkill(item, { machineId: cleanMachineId, machineLabel })).filter(Boolean)
-    } catch (err) {
-      if (err?.code === 'UNSUPPORTED_CAPABILITY' || err?.code === 'NOT_FOUND') {
-        try {
-          skills = await discoverSkillsViaFs(reg, { machineId: cleanMachineId, machineLabel, cwd, signal })
-        } catch (fsErr) {
-          logger?.warn?.(`cheat-sheet: remote skills fs fallback failed (${cleanMachineId}): ${fsErr?.message ?? fsErr}`)
+      const negHit = negativeCache.get(cacheKey)
+      if (negHit && now < negHit.expiresAt) {
+        return {
+          skills: [],
+          machineId: cleanMachineId,
+          machineLabel,
+          offline: negHit.offline,
+          cached: true,
+          remoteError: {
+            ...negHit.error,
+            retryAfterMs: Math.max(0, negHit.expiresAt - now),
+          },
         }
-      } else {
-        logger?.warn?.(`cheat-sheet: remote skills.list failed (${cleanMachineId}): ${err?.message ?? err}`)
-        return { skills: [], machineId: cleanMachineId, machineLabel, offline: err?.code === 'MACHINE_OFFLINE', cached: false }
       }
     }
-    cache.delete(cacheKey)
-    cache.set(cacheKey, { at: Date.now(), skills })
-    if (cache.size > MAX_CACHE_ENTRIES) {
-      const oldest = cache.keys().next().value
-      if (oldest !== undefined) cache.delete(oldest)
+
+    const existing = inflight.get(cacheKey)
+    if (existing) {
+      return raceWithSignal(existing, signal)
     }
-    return { skills, machineId: cleanMachineId, machineLabel, offline: false, cached: false }
+
+    const fetchPromise = (async () => {
+      try {
+        const { skills, partialError } = await discoverSkillsViaFs(reg, {
+          machineId: cleanMachineId,
+          machineLabel,
+          machine,
+          cwd: cleanCwd,
+        })
+        if (partialError) {
+          const remoteError = toStructuredRemoteError(partialError, { retryAfterMs: 0, failures: 1 })
+          logger?.warn?.(`cheat-sheet: partial remote skill discovery failure (${cleanMachineId}): ${remoteError.message}`)
+          return {
+            skills,
+            machineId: cleanMachineId,
+            machineLabel,
+            offline: isOfflineError(partialError),
+            cached: false,
+            remoteError,
+          }
+        }
+        negativeCache.delete(cacheKey)
+        cache.delete(cacheKey)
+        cache.set(cacheKey, { at: Date.now(), skills })
+        trimMap(cache)
+        return {
+          skills,
+          machineId: cleanMachineId,
+          machineLabel,
+          offline: false,
+          cached: false,
+          remoteError: null,
+        }
+      } catch (err) {
+        const prevNeg = negativeCache.get(cacheKey)
+        const failures = (prevNeg?.failures ?? 0) + 1
+        const backoffMs = Math.min(negativeMaxMs, negativeBaseMs * (2 ** Math.min(failures - 1, 6)))
+        const failedAt = Date.now()
+        const expiresAt = failedAt + backoffMs
+        const offline = isOfflineError(err)
+        const remoteError = toStructuredRemoteError(err, { retryAfterMs: backoffMs, failures })
+        negativeCache.delete(cacheKey)
+        negativeCache.set(cacheKey, { at: failedAt, expiresAt, failures, offline, error: remoteError })
+        trimMap(negativeCache)
+        logger?.warn?.(`cheat-sheet: remote skills discovery failed (${cleanMachineId}): [${remoteError.code}] ${remoteError.message}`)
+        return {
+          skills: [],
+          machineId: cleanMachineId,
+          machineLabel,
+          offline,
+          cached: false,
+          remoteError,
+        }
+      } finally {
+        if (inflight.get(cacheKey) === fetchPromise) inflight.delete(cacheKey)
+      }
+    })()
+
+    inflight.set(cacheKey, fetchPromise)
+    return raceWithSignal(fetchPromise, signal)
   }
 
   const readRemoteSkillDetail = async ({ machineId, skillName, cwd = '', signal } = {}) => {
@@ -503,24 +737,23 @@ export function createRemoteSkillsFetcher({ ctx, logger = null, ttlMs = DEFAULT_
     const cleanName = cleanStr(skillName, 128)
     if (!reg || !cleanMachineId || !cleanName) return null
     const machine = lookupMachine(reg, cleanMachineId)
-    const machineLabel = cleanStr(machine?.label ?? machine?.name, 128) || cleanMachineId
     if (machine && !isMachineOnline(machine)) return null
-    const workspaceRoot = cleanStr(cwd, 512) || cleanStr(machine?.defaultCwd ?? machine?.workspaceRoot ?? machine?.homeDir, 512)
-    try {
-      const res = await callDaemonRpc(reg, cleanMachineId, 'skills', 'skills.get', {
-        name: cleanName,
-        ...(cwd ? { cwd } : {}),
-      }, signal, { workspaceRoot })
-      if (res && typeof res === 'object' && res.found !== false) {
-        return normalizeRemoteSkill(res, { machineId: cleanMachineId, machineLabel })
-      }
-    } catch {}
     const listed = await listRemoteSkills({ machineId: cleanMachineId, cwd, signal })
     const match = listed.skills.find(s => s.name === cleanName)
     if (!match) return null
     if (typeof match.content === 'string') return match
-    const content = match.path ? await readFileCompat(reg, cleanMachineId, match.path, signal) : null
-    return { ...match, content: content ?? '' }
+    if (!match.path) return { ...match, content: '' }
+    const workspaceRoot = normalizeCanonicalPosixRoot(match.workspaceRoot)
+      || normalizeCanonicalPosixRoot(cwd)
+      || normalizeCanonicalPosixRoot(machine?.homeDir ?? machine?.home ?? machine?.defaultCwd)
+    try {
+      const content = await readFileCompat(reg, cleanMachineId, match.path, signal, workspaceRoot)
+      return { ...match, content: content ?? '' }
+    } catch (err) {
+      if (signal?.aborted) throw err
+      logger?.warn?.(`cheat-sheet: failed to read remote skill "${cleanName}" (${cleanMachineId}): ${err?.message ?? err}`)
+      return null
+    }
   }
 
   const dispose = () => {
@@ -529,6 +762,8 @@ export function createRemoteSkillsFetcher({ ctx, logger = null, ttlMs = DEFAULT_
     unsub = null
     attachedRegistry = null
     cache.clear()
+    negativeCache.clear()
+    inflight.clear()
   }
 
   return {

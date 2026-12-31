@@ -766,15 +766,6 @@ window.__ModuleLoader__.load({
       return { title: meta.title, detail: '' }
     }
 
-    async function github(sessionId, signal, t) {
-      const reply = await fetch('github-panel/overview?sessionId=' + encodeURIComponent(sessionId), { signal })
-      const state = reply.ok && (await reply.json()).value
-      check(state?.repo && state.linked, t('noData'))
-      const summary = ({ number, title, state: status, checksState, updatedAt }) =>
-        ({ number, title, status, checksState: checksState ?? null, updatedAt })
-      return { repo: state.remote.fullName, issues: state.issues.map(summary), pullRequests: state.pullRequests.map(summary) }
-    }
-
     function RawJsonPreview({ renderFactorySlot, value }) {
       const [failed, setFailed] = useState(false)
       const onLoadFailure = useCallback(() => setFailed(true), [])
@@ -797,6 +788,7 @@ window.__ModuleLoader__.load({
         if (key === 'project.git') return Boolean(remote.forgePanel)
         if (key === 'project.schedules') return Boolean(remote.schedule)
         if (key === 'file:workspace://dsh/board.json') return Boolean(capabilities?.taskBoardProject)
+        if (key === 'file:workspace://dsh/github.json') return Boolean(capabilities?.githubPanel)
         if (key === 'file:workspace://dsh/pulse.json') return Boolean(capabilities?.eventRouter)
         return true
       }, [remote, capabilities])
@@ -809,7 +801,7 @@ window.__ModuleLoader__.load({
           ...(remote.schedule ? ['project.schedules'] : []),
           ...(capabilities?.taskBoardProject ? ['file:workspace://dsh/board.json'] : []),
           'file:workspace://dsh/agents.json',
-          'file:workspace://dsh/github.json',
+          ...(capabilities?.githubPanel ? ['file:workspace://dsh/github.json'] : []),
           ...(capabilities?.eventRouter ? ['file:workspace://dsh/pulse.json'] : []),
         ]
         return base.filter(k => !requestedKeys.includes(k))
@@ -845,9 +837,7 @@ window.__ModuleLoader__.load({
         for (const key of selected) {
           if (projection(key)) {
             const path = key.slice('file:workspace://'.length)
-            const value = path === 'dsh/github.json'
-              ? await github(sessionId, signal, t)
-              : await request('snapshot', { id: item.id, sessionId, key }, signal)
+            const value = await request('snapshot', { id: item.id, sessionId, key }, signal)
             const content = JSON.stringify(value)
             data[key] = {
               uri: 'workspace://' + path, path, relativePath: path, content, data: value,

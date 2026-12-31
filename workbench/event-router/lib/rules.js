@@ -889,7 +889,7 @@ function validateWebhookUrlField(rawUrl) {
   return null
 }
 
-export function validateRulesYamlContent(text) {
+export function validateRulesYamlContent(text, currentRules = null) {
   let parsed
   try {
     parsed = parseYaml(text)
@@ -923,6 +923,24 @@ export function validateRulesYamlContent(text) {
         code: 'invalid_schema',
         field: 'policy.defaultPaseoDeskId',
         hint: 'policy.defaultPaseoDeskId must match ^[a-z0-9][a-z0-9_-]{0,47}$',
+      }
+    }
+  }
+  if (parsed.policy?.allowedDispatchProjects !== undefined) {
+    if (!Array.isArray(parsed.policy.allowedDispatchProjects)) {
+      return {
+        ok: false,
+        code: 'invalid_schema',
+        field: 'policy.allowedDispatchProjects',
+        hint: 'policy.allowedDispatchProjects must be a list of explicit project IDs/keys',
+      }
+    }
+    if (parsed.policy.allowedDispatchProjects.some(item => cleanStr(item) === '*')) {
+      return {
+        ok: false,
+        code: 'wildcard_not_allowed',
+        field: 'policy.allowedDispatchProjects',
+        hint: 'policy.allowedDispatchProjects must list explicit project IDs/keys (wildcard "*" is not allowed)',
       }
     }
   }
@@ -1008,10 +1026,120 @@ export function validateRulesYamlContent(text) {
       }
     }
   }
-  return { ok: true, value: normalizeRulesDoc(parsed) }
+  const normalized = normalizeRulesDoc(parsed)
+  if (isRecord(currentRules)) {
+    const cur = normalizeRulesDoc(currentRules)
+    if (cur.enabled !== false && normalized.enabled === false) {
+      return {
+        ok: false,
+        code: 'router_disable_owner_only',
+        field: 'enabled',
+        hint: 'Disabling the event router via rules.yaml is only permitted via local owner UI or owner-authenticated event-router API.',
+      }
+    }
+    if (cur.policy.allowGrokDispatchL2 !== true && normalized.policy.allowGrokDispatchL2 === true) {
+      return {
+        ok: false,
+        code: 'l2_policy_owner_only',
+        field: 'policy.allowGrokDispatchL2',
+        hint: 'Enabling policy.allowGrokDispatchL2 is only permitted via local owner UI or owner-authenticated event-router API.',
+      }
+    }
+    if (cur.policy.allowPaseoCosDispatchL2 !== true && normalized.policy.allowPaseoCosDispatchL2 === true) {
+      return {
+        ok: false,
+        code: 'l2_policy_owner_only',
+        field: 'policy.allowPaseoCosDispatchL2',
+        hint: 'Enabling policy.allowPaseoCosDispatchL2 is only permitted via local owner UI or owner-authenticated event-router API.',
+      }
+    }
+    const curDispatchSet = new Set(cur.policy.allowedDispatchProjects)
+    const addedDispatch = normalized.policy.allowedDispatchProjects.filter(p => !curDispatchSet.has(p))
+    if (addedDispatch.length > 0) {
+      return {
+        ok: false,
+        code: 'l2_policy_owner_only',
+        field: 'policy.allowedDispatchProjects',
+        hint: 'Widening policy.allowedDispatchProjects is only permitted via local owner UI or owner-authenticated event-router API.',
+      }
+    }
+    const curCreate = cur.policy.allowedCreateProjects
+    if (curCreate.length > 0 && !curCreate.includes('*')) {
+      const curCreateSet = new Set(curCreate)
+      const nextCreate = normalized.policy.allowedCreateProjects
+      if (nextCreate.length === 0 || nextCreate.includes('*') || nextCreate.some(p => !curCreateSet.has(p))) {
+        return {
+          ok: false,
+          code: 'l2_policy_owner_only',
+          field: 'policy.allowedCreateProjects',
+          hint: 'Widening policy.allowedCreateProjects is only permitted via local owner UI or owner-authenticated event-router API.',
+        }
+      }
+    }
+    if (normalized.policy.maxSnoozeHours > cur.policy.maxSnoozeHours) {
+      return {
+        ok: false,
+        code: 'circuit_breaker_owner_only',
+        field: 'policy.maxSnoozeHours',
+        hint: 'Increasing policy.maxSnoozeHours is only permitted via local owner UI or owner-authenticated event-router API.',
+      }
+    }
+    if (normalized.policy.maxHop > cur.policy.maxHop) {
+      return {
+        ok: false,
+        code: 'circuit_breaker_owner_only',
+        field: 'policy.maxHop',
+        hint: 'Increasing policy.maxHop is only permitted via local owner UI or owner-authenticated event-router API.',
+      }
+    }
+    const curRulesById = new Map(cur.rules.map(r => [r.id, r]))
+    for (let i = 0; i < normalized.rules.length; i += 1) {
+      const nextRule = normalized.rules[i]
+      if (!nextRule.deskRoute) continue
+      const prevRule = curRulesById.get(nextRule.id)
+      const prevDr = prevRule?.deskRoute ?? null
+      const nextDr = nextRule.deskRoute
+      if (nextDr.allowCosDispatchL2 === true) {
+        if (prevDr?.allowCosDispatchL2 !== true) {
+          return {
+            ok: false,
+            code: 'l2_policy_owner_only',
+            field: `rules[${i}].deskRoute.allowCosDispatchL2`,
+            hint: 'Enabling rule deskRoute.allowCosDispatchL2 is only permitted via local owner UI or owner-authenticated event-router API.',
+          }
+        }
+        const prevAllowedSet = new Set(prevDr.allowedProjects ?? [])
+        if ((nextDr.allowedProjects ?? []).some(p => !prevAllowedSet.has(p))) {
+          return {
+            ok: false,
+            code: 'l2_policy_owner_only',
+            field: `rules[${i}].deskRoute.allowedProjects`,
+            hint: 'Widening rule deskRoute.allowedProjects is only permitted via local owner UI or owner-authenticated event-router API.',
+          }
+        }
+        if (nextDr.maxDispatchesPerTurn > (prevDr.maxDispatchesPerTurn ?? 1)) {
+          return {
+            ok: false,
+            code: 'l2_policy_owner_only',
+            field: `rules[${i}].deskRoute.maxDispatchesPerTurn`,
+            hint: 'Increasing rule deskRoute.maxDispatchesPerTurn is only permitted via local owner UI or owner-authenticated event-router API.',
+          }
+        }
+        if (prevDr.requireWorktree !== false && nextDr.requireWorktree === false) {
+          return {
+            ok: false,
+            code: 'l2_policy_owner_only',
+            field: `rules[${i}].deskRoute.requireWorktree`,
+            hint: 'Disabling rule deskRoute.requireWorktree is only permitted via local owner UI or owner-authenticated event-router API.',
+          }
+        }
+      }
+    }
+  }
+  return { ok: true, value: normalized }
 }
 
-export function validateStateYamlContent(text, currentState) {
+export function validateStateYamlContent(text, currentState, options = {}) {
   let parsed
   try {
     parsed = parseYaml(text)
@@ -1021,7 +1149,8 @@ export function validateStateYamlContent(text, currentState) {
   if (!isRecord(parsed)) {
     return { ok: false, code: 'invalid_schema', hint: 'state.yaml must contain a top-level mapping' }
   }
-  if (parsed.mode !== undefined && !isValidRouterMode(parsed.mode)) {
+  const hasMode = parsed.mode !== undefined && parsed.mode !== null
+  if (hasMode && !isValidRouterMode(parsed.mode)) {
     return {
       ok: false,
       code: 'invalid_schema',
@@ -1029,7 +1158,9 @@ export function validateStateYamlContent(text, currentState) {
       hint: 'mode must be normal, quiet, or freeze',
     }
   }
-  if (currentState?.mode === 'freeze' && parsed.mode && parsed.mode !== 'freeze') {
+  const currentMode = isValidRouterMode(currentState?.mode) ? currentState.mode : 'normal'
+  const effectiveMode = hasMode ? parsed.mode : currentMode
+  if (currentState?.mode === 'freeze' && effectiveMode !== 'freeze') {
     return {
       ok: false,
       code: 'freeze_unlock_owner_only',
@@ -1037,16 +1168,120 @@ export function validateStateYamlContent(text, currentState) {
       hint: 'Unlocking freeze mode is only permitted via local owner UI or POST /event-router/mode.',
     }
   }
-  const currentMode = isValidRouterMode(currentState?.mode) ? currentState.mode : 'normal'
-  if (parsed.mode && MODE_RANK[parsed.mode] < MODE_RANK[currentMode]) {
+  if (MODE_RANK[effectiveMode] < MODE_RANK[currentMode]) {
     return {
       ok: false,
       code: 'mode_loosen_owner_only',
       field: 'mode',
-      hint: `Loosening router mode (${currentMode} -> ${parsed.mode}) is only permitted via local owner UI or POST /event-router/mode.`,
+      hint: `Loosening router mode (${currentMode} -> ${effectiveMode}) is only permitted via local owner UI or POST /event-router/mode.`,
     }
   }
-  return { ok: true, value: normalizeStateDoc(parsed) }
+  const hasCurrentState = isRecord(currentState)
+  const currentWebhookPaused = currentState?.webhookPaused === true
+  if (hasCurrentState && parsed.webhookPaused !== undefined && parsed.webhookPaused !== null) {
+    if (typeof parsed.webhookPaused !== 'boolean') {
+      return {
+        ok: false,
+        code: 'invalid_schema',
+        field: 'webhookPaused',
+        hint: 'webhookPaused must be a boolean',
+      }
+    }
+    if (parsed.webhookPaused !== currentWebhookPaused) {
+      return {
+        ok: false,
+        code: 'webhook_paused_owner_only',
+        field: 'webhookPaused',
+        hint: 'Modifying webhookPaused is only permitted via local owner UI or owner-authenticated event-router API.',
+      }
+    }
+  }
+  const now = typeof options?.now === 'number' && Number.isFinite(options.now) ? options.now : Date.now()
+  const rawMaxHours = options?.maxSnoozeHours
+  const maxHours = typeof rawMaxHours === 'number' && Number.isFinite(rawMaxHours) && rawMaxHours > 0
+    ? Math.min(MAX_SNOOZE_HOURS, Math.trunc(rawMaxHours))
+    : MAX_SNOOZE_HOURS
+  const maxTtlMs = maxHours * 60 * 60 * 1000
+  if (parsed.snoozes !== undefined && parsed.snoozes !== null) {
+    if (!Array.isArray(parsed.snoozes)) {
+      return {
+        ok: false,
+        code: 'invalid_schema',
+        field: 'snoozes',
+        hint: 'snoozes must be a list',
+      }
+    }
+    for (let i = 0; i < parsed.snoozes.length; i += 1) {
+      const item = parsed.snoozes[i]
+      if (!isRecord(item)) {
+        return {
+          ok: false,
+          code: 'invalid_schema',
+          field: `snoozes[${i}]`,
+          hint: 'Each snooze entry must be a mapping',
+        }
+      }
+      if (item.scope === 'entity' && !cleanStr(item.entityId)) {
+        return {
+          ok: false,
+          code: 'invalid_schema',
+          field: `snoozes[${i}].entityId`,
+          hint: 'Entity-scoped snoozes require entityId',
+        }
+      }
+      const hasSelector = Boolean(
+        cleanStr(item.ruleId)
+        || cleanStr(item.type)
+        || cleanStr(item.source)
+        || cleanStr(item.entityId)
+        || cleanStr(item.deskId)
+      )
+      if (!hasSelector) {
+        return {
+          ok: false,
+          code: 'invalid_schema',
+          field: `snoozes[${i}]`,
+          hint: 'Each snooze entry requires at least one selector (ruleId, type, source, entityId, or deskId)',
+        }
+      }
+      const expiresAtStr = cleanStr(item.expiresAt)
+      const expFromStr = expiresAtStr ? Date.parse(expiresAtStr) : NaN
+      const expFromMs = typeof item.expiresAtMs === 'number' && Number.isFinite(item.expiresAtMs)
+        ? item.expiresAtMs
+        : NaN
+      const expMs = expiresAtStr ? expFromStr : expFromMs
+      if (!Number.isFinite(expMs)) {
+        return {
+          ok: false,
+          code: 'invalid_schema',
+          field: `snoozes[${i}].expiresAt`,
+          hint: 'Each snooze entry must specify a valid expiresAt timestamp',
+        }
+      }
+      if (expMs > now + maxTtlMs || (Number.isFinite(expFromMs) && expFromMs > now + maxTtlMs)) {
+        return {
+          ok: false,
+          code: 'snooze_ttl_exceeded',
+          field: `snoozes[${i}].expiresAt`,
+          hint: `Snooze TTL must not exceed ${maxHours}h from now.`,
+        }
+      }
+    }
+  }
+  const merged = {
+    ...parsed,
+    mode: effectiveMode,
+    ...(!hasMode && hasCurrentState ? {
+      modeUpdatedAt: currentState.modeUpdatedAt,
+      modeUpdatedBy: currentState.modeUpdatedBy,
+      modeReason: currentState.modeReason,
+    } : {}),
+    ...(hasCurrentState ? {
+      webhookPaused: currentWebhookPaused,
+      webhookPausedReason: currentState.webhookPausedReason,
+    } : {}),
+  }
+  return { ok: true, value: normalizeStateDoc(merged, now) }
 }
 
 export function createRouterStore(ctx, options = {}) {
@@ -1149,8 +1384,8 @@ export function createRouterStore(ctx, options = {}) {
             }
           }
           const checked = base === 'rules.yaml'
-            ? validateRulesYamlContent(content)
-            : validateStateYamlContent(content, stateDoc)
+            ? validateRulesYamlContent(content, rulesDoc)
+            : validateStateYamlContent(content, stateDoc, { maxSnoozeHours: rulesDoc.policy?.maxSnoozeHours })
           if (!checked.ok) {
             return {
               ok: false,
@@ -1175,7 +1410,7 @@ export function createRouterStore(ctx, options = {}) {
               try { content = await readFile(target, 'utf8') } catch { return undefined }
             }
             if (base === 'rules.yaml') {
-              const checked = validateRulesYamlContent(content)
+              const checked = validateRulesYamlContent(content, rulesDoc)
               if (!checked.ok) {
                 try {
                   await writeFileAtomic(rulesPath, `${serializeYaml(rulesDoc)}\n`, { echoSuppressor, skipIfUnchanged: true })
@@ -1188,7 +1423,7 @@ export function createRouterStore(ctx, options = {}) {
               return { ok: true, mount: ROUTER_MOUNT_ID, path: 'rules.yaml' }
             }
             if (base === 'state.yaml') {
-              const checked = validateStateYamlContent(content, stateDoc)
+              const checked = validateStateYamlContent(content, stateDoc, { maxSnoozeHours: rulesDoc.policy?.maxSnoozeHours })
               if (!checked.ok) {
                 try {
                   await writeFileAtomic(statePath, `${serializeYaml(stateDoc)}\n`, { echoSuppressor, skipIfUnchanged: true })
@@ -1196,6 +1431,9 @@ export function createRouterStore(ctx, options = {}) {
                 return { ok: false, error: checked }
               }
               stateDoc = checked.value
+              try {
+                await writeFileAtomic(statePath, `${serializeYaml(stateDoc)}\n`, { echoSuppressor, skipIfUnchanged: true })
+              } catch {}
               options.onStateChange?.(stateDoc)
               getDshFsBus().emitChange({ mount: ROUTER_MOUNT_ID, path: 'state.yaml' })
               return { ok: true, mount: ROUTER_MOUNT_ID, path: 'state.yaml' }

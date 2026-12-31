@@ -161,7 +161,7 @@ export const BOARD_SCHEMA_MD = [
   '- `routines/<id>.md` frontmatter: `rev`, `id`, `title`, `project?`, `priority`, `labels?`, `cadenceDays?` (`1-365`), `useWorktree?`, `modelSelection?` (`{ provider, model, reasoningEffort? }`), `pinned?`, `position`, `runCount?`, `lastRunAt?`, `lastTaskId?`, `createdAt`, `updatedAt`.',
   '- Keep `rev` intact on edits; host increments it on accept.',
   '- Close/cancel tasks by moving `stage` to a `completed` or `cancelled` category stage; do not `rm` task files.',
-  '- Subtasks are separate task files whose frontmatter sets `parent: <parent_uid>`; mark each completed subtask by setting its `stage` to a `completed` category stage (or via `board_write`).',
+  '- Subtasks are separate task files whose frontmatter sets `parent: <parent_uid>`; mark each completed subtask by setting its `stage` to a `completed` category stage.',
   '- Validation errors: sync tools fail with `DSH_FS_ERROR <json>` (containing `allowed`); external CLIs inspect `tasks/<KEY>-<N>.error.json` or `*.conflict.md`.',
   '',
 ].join('\n')

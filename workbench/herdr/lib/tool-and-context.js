@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { encodeTerminalKeys } from './daemon-pty.js'
 
 export const HERDR_TOOL_NAME = 'herdr'
 export const HERDR_CONTEXT_SOURCE_KIND = 'herdr-terminal-context'
@@ -522,7 +523,7 @@ export function registerHerdrAgentIntegration(ctx, coreClient, fsProjection, dae
             throw new Error('Non-empty array "keys" is required for action "keys".')
           }
           const res = isDaemonTerm
-            ? await daemonPty.writeTerminal(addr, args.keys.map(String).join(''))
+            ? await daemonPty.writeTerminal(addr, encodeTerminalKeys(args.keys))
             : await coreClient.rpc('terminal.keys', { terminal: addr, keys: args.keys.map(String) })
           return { ok: true, action, ...target, result: res }
         }
@@ -540,10 +541,12 @@ export function registerHerdrAgentIntegration(ctx, coreClient, fsProjection, dae
           if (addr) params.terminal = addr
           if (typeof args?.output === 'string' && args.output) params.output = args.output
           if (args?.children === 'any' || args?.children === 'all') params.children = args.children
-          const res = await coreClient.rpc('terminal.wait', params, (timeoutSec + 10) * 1000)
+          const res = isDaemonTerm
+            ? await daemonPty.waitTerminal(addr, { timeoutSec, output: params.output || '' })
+            : await coreClient.rpc('terminal.wait', params, (timeoutSec + 10) * 1000)
           const targetAddr = addr || (typeof res?.terminal === 'string' ? res.terminal : '')
           const tail = targetAddr
-            ? await readTerminalScreen(coreClient, fsProjection, targetAddr, 40, 4000).catch(() => null)
+            ? await readTerminalScreen(coreClient, fsProjection, targetAddr, 40, 4000, daemonPty).catch(() => null)
             : null
           return {
             ok: true,
@@ -568,12 +571,16 @@ export function registerHerdrAgentIntegration(ctx, coreClient, fsProjection, dae
           if (!args?.labels || typeof args.labels !== 'object' || Object.keys(args.labels).length === 0) {
             throw new Error('Non-empty object "labels" is required for action "label".')
           }
-          const res = await coreClient.rpc('terminal.label', { terminal: addr, labels: args.labels })
+          const res = isDaemonTerm
+            ? daemonPty.labelTerminal(addr, args.labels)
+            : await coreClient.rpc('terminal.label', { terminal: addr, labels: args.labels })
           return { ok: true, action, ...target, result: res }
         }
 
         if (action === 'keep') {
-          const res = await coreClient.rpc('terminal.keep', { terminal: addr, keep: args?.keep !== false })
+          const res = isDaemonTerm
+            ? daemonPty.keepTerminal(addr, args?.keep !== false)
+            : await coreClient.rpc('terminal.keep', { terminal: addr, keep: args?.keep !== false })
           return { ok: true, action, ...target, result: res }
         }
 

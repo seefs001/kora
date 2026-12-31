@@ -255,22 +255,6 @@ window.__ModuleLoader__.load({
       const normalized = text.replace(/\s+/g, ' ').trim()
       return normalized.length > 96 ? `${normalized.slice(0, 96)}…` : normalized
     }
-    function isSeqInRanges(seq, ranges) {
-      if (typeof seq !== 'number') return false
-      for (const [afterSeq, beforeSeq] of ranges) {
-        if (seq > afterSeq && seq < beforeSeq) return true
-      }
-      return false
-    }
-    function isNodeHidden(node, state, hiddenRetryRpcIds) {
-      if (!node) return false
-      if (isSeqInRanges(node.anchorSeq, state.hiddenRanges)) return true
-      if (state.hiddenSeqs.includes(node.anchorSeq)) return true
-      if (node.kind === 'turn-process' && isSeqInRanges(node.location?.turn?.end?.seq, state.hiddenRanges)) return true
-      if (node.kind === 'turn-trigger' && node.data?.source?.kind === 'retry'
-        && typeof node.data.source.rpcId === 'string' && hiddenRetryRpcIds.has(node.data.source.rpcId)) return true
-      return false
-    }
 
     const lists = new Map()
     const editSessions = new Map()
@@ -343,84 +327,11 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function syncFlow(ctx, flowEl, rec, sessionId, entry, force) {
-      const binding = ctx.sessions.binding?.(sessionId)
-      const conversation = binding && ctx.uiConversation?.binding?.(binding)
-      const chat = conversation?.target?.('chat')?.getSnapshot?.()
-      const grouped = conversation?.snapshot?.getSnapshot?.()?.views?.grouped?.('chat')
-      const { value, hiddenRetryRpcIds } = entry
-      const hasHiding = value.hiddenRanges.length > 0 || value.hiddenSeqs.length > 0 || hiddenRetryRpcIds.size > 0
-      const childCount = flowEl.children.length
-      if (!force && rec.lastOrder === chat?.order && rec.lastEntries === grouped?.entries
-        && rec.lastValue === value && rec.lastRetrySize === hiddenRetryRpcIds.size
-        && rec.lastChildCount === childCount) return
-      rec.lastOrder = chat?.order
-      rec.lastEntries = grouped?.entries
-      rec.lastValue = value
-      rec.lastRetrySize = hiddenRetryRpcIds.size
-      rec.lastChildCount = childCount
-      const hiddenNodes = new Set()
-      const hiddenGroups = new Set()
-      if (hasHiding && chat?.nodes) {
-        for (const key of chat.order ?? []) {
-          if (isNodeHidden(chat.nodes.get(key), value, hiddenRetryRpcIds)) hiddenNodes.add(key)
-        }
-        for (const item of grouped?.entries ?? []) {
-          if (item.kind !== 'group') continue
-          const members = grouped.groupSource?.(item.key)?.getSnapshot?.()?.members
-          if (members?.length && members.every(m => hiddenNodes.has(m.key) || isNodeHidden(chat.nodes.get(m.key), value, hiddenRetryRpcIds))) {
-            hiddenGroups.add(item.key)
-          }
-        }
-      }
-      let anyHidden = false
-      let lastVisibleUser = null
-      for (const child of flowEl.children) {
-        let hidden = false
-        if (hasHiding || rec.hadHidden) {
-          const nodeKey = child.getAttribute('data-chat-node-key')
-          const groupKey = child.getAttribute('data-chat-group-key')
-          hidden = (nodeKey !== null && hiddenNodes.has(nodeKey))
-            || (groupKey !== null && hiddenGroups.has(groupKey))
-          if (hidden) {
-            anyHidden = true
-            if (!child.hasAttribute('data-dme-hidden')) child.setAttribute('data-dme-hidden', '')
-          } else if (child.hasAttribute('data-dme-hidden')) {
-            child.removeAttribute('data-dme-hidden')
-          }
-        }
-        const kind = child.getAttribute('data-chat-flow-kind')
-        if (!hidden && (kind === 'user' || kind === 'steering')) lastVisibleUser = child
-      }
-      for (const child of flowEl.children) {
-        const kind = child.getAttribute('data-chat-flow-kind')
-        const markNotLast = (kind === 'user' || kind === 'steering') && child !== lastVisibleUser && !child.hasAttribute('data-dme-hidden')
-        if (markNotLast) {
-          if (!child.hasAttribute('data-dme-not-last')) child.setAttribute('data-dme-not-last', '')
-        } else if (child.hasAttribute('data-dme-not-last')) {
-          child.removeAttribute('data-dme-not-last')
-        }
-      }
-      rec.hadHidden = anyHidden
-    }
-
-    function syncAllFlows(ctx, sessionId, entry, force) {
-      for (const [flowEl, rec] of entry.flows) syncFlow(ctx, flowEl, rec, sessionId, entry, force)
-    }
-
     function ensureBinding(ctx, sessionId, entry) {
       if (entry.bindingCleanup) return
       const binding = ctx.sessions.binding?.(sessionId)
-      const conversation = binding && ctx.uiConversation?.binding?.(binding)
-      if (!binding || !conversation) return
+      if (!binding) return
       const unsubs = []
-      const chatTarget = conversation.target?.('chat')
-      if (typeof chatTarget?.subscribe === 'function') {
-        unsubs.push(chatTarget.subscribe(() => syncAllFlows(ctx, sessionId, entry, false)))
-      }
-      if (typeof conversation.snapshot?.subscribe === 'function') {
-        unsubs.push(conversation.snapshot.subscribe(() => syncAllFlows(ctx, sessionId, entry, false)))
-      }
       if (typeof binding.eventSource?.subscribe === 'function') {
         unsubs.push(binding.eventSource.subscribe(() => {
           const change = binding.eventSource.getSnapshot?.()?.change
@@ -497,25 +408,14 @@ window.__ModuleLoader__.load({
       entry.bindingCleanup = () => { for (const unsub of unsubs) unsub() }
     }
 
-    function disposeStore(entry, restoreDom) {
-      for (const [flowEl, rec] of entry.flows) {
-        if (rec.frame) cancelAnimationFrame(rec.frame)
-        rec.observer.disconnect()
-        if (restoreDom) {
-          for (const child of flowEl.children) {
-            if (child.hasAttribute('data-dme-hidden')) child.removeAttribute('data-dme-hidden')
-            if (child.hasAttribute('data-dme-not-last')) child.removeAttribute('data-dme-not-last')
-          }
-        }
-      }
-      entry.flows.clear()
+    function disposeStore(entry) {
       entry.bindingCleanup?.()
       entry.bindingCleanup = null
     }
 
     function maybeDisposeStore(sessionId, entry) {
-      if (entry.listeners.size || entry.flows.size) return
-      disposeStore(entry, false)
+      if (entry.listeners.size) return
+      disposeStore(entry)
       if (lists.get(sessionId) === entry) lists.delete(sessionId)
     }
 
@@ -524,10 +424,8 @@ window.__ModuleLoader__.load({
       if (!entry) {
         entry = {
           value: EMPTY_STATE,
-          hiddenRetryRpcIds: new Set(),
           messageTexts: new Map(),
           listeners: new Set(),
-          flows: new Map(),
           generation: 0,
           bindingCleanup: null,
         }
@@ -558,7 +456,6 @@ window.__ModuleLoader__.load({
               latestFailure,
               loaded: true,
             }
-            syncAllFlows(ctx, sessionId, entry, true)
             notifyStore(entry)
           }).catch(() => {})
         }
@@ -574,7 +471,6 @@ window.__ModuleLoader__.load({
     function applyMutationResult(ctx, sessionId, messageId, text, originalText, result) {
       const store = lists.get(sessionId)
       if (!store) return
-      if (typeof result?.continuationRpcId === 'string') store.hiddenRetryRpcIds.add(result.continuationRpcId)
       const hiddenRanges = result?.cleared && typeof result.originalSeq === 'number' && typeof result.seq === 'number'
         ? [...store.value.hiddenRanges, [result.originalSeq, result.seq]]
         : store.value.hiddenRanges
@@ -607,84 +503,8 @@ window.__ModuleLoader__.load({
         lastUserMessageId: inContextUserIds.at(-1) ?? store.value.lastUserMessageId,
         latestFailure: result?.cleared || result?.continued ? null : store.value.latestFailure,
       }
-      syncAllFlows(ctx, sessionId, store, true)
       notifyStore(store)
       void store.refresh()
-    }
-
-    function attachFlow(ctx, sessionId, flowEl) {
-      const entry = editsStore(ctx, sessionId)
-      ensureBinding(ctx, sessionId, entry)
-      let rec = entry.flows.get(flowEl)
-      if (!rec) {
-        const schedule = () => {
-          if (rec.frame) return
-          rec.frame = requestAnimationFrame(() => {
-            rec.frame = 0
-            syncFlow(ctx, flowEl, rec, sessionId, entry, true)
-          })
-        }
-        const observer = new MutationObserver(schedule)
-        rec = { refs: 0, observer, frame: 0, hadHidden: false, lastOrder: null, lastEntries: null, lastValue: null, lastRetrySize: -1, lastChildCount: -1 }
-        entry.flows.set(flowEl, rec)
-        observer.observe(flowEl, { childList: true })
-      }
-      rec.refs++
-      syncFlow(ctx, flowEl, rec, sessionId, entry, rec.refs === 1)
-      return () => {
-        rec.refs--
-        if (rec.refs <= 0) {
-          if (rec.frame) cancelAnimationFrame(rec.frame)
-          rec.observer.disconnect()
-          entry.flows.delete(flowEl)
-          maybeDisposeStore(sessionId, entry)
-        }
-      }
-    }
-
-    function mirrorComponent(Component, module, Tag, names) {
-      return function Mirror(props) {
-        const { renderSlot, renderSlotChain } = props
-        const slots = React.useMemo(() => names.size ? {
-          renderSlot: (key, ...args) => renderSlot(names.get(key), ...args),
-          ...(renderSlotChain && { renderSlotChain: (key, ...args) => renderSlotChain(names.get(key), ...args) }),
-        } : null, [renderSlot, renderSlotChain])
-        const body = h(Component, slots ? { ...props, ...slots } : props)
-        return module ? h(Tag, { style: { display: 'contents' }, 'data-plugin': module }, body) : body
-      }
-    }
-    // external: only the declaring user renderer may dispatch its child slots; relay registrations under private names.
-    function mirrorSlot(ctx, source, target) {
-      const active = new Map()
-      const sync = () => {
-        const entries = ctx.slots.entriesOfSlot(source)
-        for (const [entry, dispose] of active) {
-          if (!entries.includes(entry)) {
-            dispose()
-            active.delete(entry)
-          }
-        }
-        for (const entry of entries) {
-          if (active.has(entry)) continue
-          const names = new Map(Object.keys(entry.children ?? {}).map(key => [key, `message-edit.mirror.${key}`]))
-          const children = entry.children && Object.fromEntries([...names].map(([key, alias]) => [alias, entry.children[key]]))
-          const Tag = ctx.slots.spec(source)?.inline ? 'span' : 'div'
-          const { component, options, ...declaration } = entry
-          const dispose = ctx.slots.register({ ...declaration, ...options, name: target, children }, mirrorComponent(component, entry.module, Tag, names))
-          const nested = [...names].map(([key, alias]) => mirrorSlot(ctx, key, alias))
-          active.set(entry, () => {
-            for (const stop of nested) stop()
-            dispose()
-          })
-        }
-      }
-      sync()
-      const off = ctx.slots.subscribe(source, sync)
-      return () => {
-        off()
-        for (const dispose of active.values()) dispose()
-        active.clear()
-      }
     }
 
     function Tip({ label, side = 'top', disabled = false, children }) {
@@ -774,10 +594,11 @@ window.__ModuleLoader__.load({
             for (const fn of entry.listeners) fn()
           }
           editSessions.clear()
-          for (const entry of lists.values()) disposeStore(entry, true)
+          for (const entry of lists.values()) disposeStore(entry)
           lists.clear()
           if (typeof document !== 'undefined') {
             for (const el of document.querySelectorAll('[data-dme-editing]')) el.removeAttribute('data-dme-editing')
+            for (const el of document.querySelectorAll('[data-dme-editing-msg]')) el.removeAttribute('data-dme-editing-msg')
           }
         }, 'message-edit: edit cache')
         const useLocale = () => React.useSyncExternalStore(fn => ctx.locale.subscribe(fn), () => ctx.locale.getSnapshot())
@@ -1168,9 +989,9 @@ window.__ModuleLoader__.load({
               }
               const msgEls = lastUserMessageId
                 ? null
-                : ownSeat.closest('[data-conversation-content]')?.querySelectorAll('[data-dme-message-id]')
+                : ownSeat.closest('[data-conversation-content]')?.querySelectorAll('[data-chat-flow-kind="user"][data-chat-message-id]')
               const targetId = lastUserMessageId
-                ?? (msgEls && msgEls.length > 0 ? msgEls[msgEls.length - 1]?.getAttribute('data-dme-message-id') : null)
+                ?? (msgEls && msgEls.length > 0 ? msgEls[msgEls.length - 1]?.getAttribute('data-chat-message-id') : null)
               if (!targetId) return
               e.preventDefault()
               e.stopPropagation()
@@ -1463,74 +1284,27 @@ window.__ModuleLoader__.load({
               : null)
         }
 
-        function UserMessage({ node, sessionId, loadImage, renderFactorySlot, renderSlotChain, renderSlot }) {
+        function EditStatusBadge({ sessionId, messageId, revisionCount, clearedLater }) {
           useLocale()
-          const rowRef = React.useRef(null)
-          const data = node?.data ?? {}
-          const messageId = data.messageId
+          const markerRef = React.useRef(null)
           const edited = useEditsSelector(sessionId, state => state.edited[messageId])
-          const laterHidden = useEditsSelector(sessionId, state => typeof node.anchorSeq === 'number'
-            && state.hiddenRanges.some(([after, before]) => after === node.anchorSeq || before === node.anchorSeq))
           const isEditingThis = useEditState(sessionId)?.messageId === messageId
-          React.useLayoutEffect(() => {
-            const seat = rowRef.current?.closest('[data-chat-node-key]')
-            const flowEl = rowRef.current?.closest('[data-slot="conversation.chat.flow"]') ?? seat?.parentElement
-            if (!flowEl) return
-            return attachFlow(ctx, sessionId, flowEl)
-          }, [sessionId])
-          const [copied, setCopied] = React.useState(false)
-          const [copyError, setCopyError] = React.useState(false)
           const [diffModalOpen, setDiffModalOpen] = React.useState(false)
           const [diffHistory, setDiffHistory] = React.useState({ loading: false, originalText: null, error: '' })
-          const content = React.useMemo(() => {
-            const texts = [], attachments = [], extraBlocks = []
-            for (const block of (Array.isArray(data.content) ? data.content : [])) {
-              if (block.type === 'text' && typeof block.text === 'string') texts.push(block.text)
-              else if (block.type === 'image' && block.attachment) attachments.push({ type: 'image', image: { attachment: block.attachment } })
-              else if (block.type === 'file' && block.attachment) attachments.push({ type: 'file', file: block.attachment })
-              else extraBlocks.push(block)
-            }
-            return { text: edited?.text ?? texts.join(''), attachments, extraBlocks, referenceLabels: data.referenceLabels }
-          }, [data.content, data.referenceLabels, edited?.text])
+          const hasEdit = Boolean(edited) || (typeof revisionCount === 'number' && revisionCount > 0)
+          const showLaterHidden = Boolean(clearedLater)
+
           React.useEffect(() => {
-            if (typeof messageId !== 'string') return
-            const store = lists.get(sessionId)
-            if (store) store.messageTexts.set(messageId, content.text)
-          }, [sessionId, messageId, content.text])
-          const facts = React.useMemo(() => ({
-            ...(data.referenceLabels === undefined ? {} : { sessionLabels: data.referenceLabels }),
-            ...(data.skillNames === undefined ? {} : { skillNames: data.skillNames }),
-          }), [data.referenceLabels, data.skillNames])
+            const row = markerRef.current?.closest?.('[data-chat-message-id]') ?? null
+            if (!row) return undefined
+            if (isEditingThis) row.setAttribute('data-dme-editing-msg', '')
+            else row.removeAttribute('data-dme-editing-msg')
+            return () => { row.removeAttribute('data-dme-editing-msg') }
+          }, [isEditingThis])
+
           React.useEffect(() => {
-            setCopied(false); setCopyError(false)
-          }, [content.text])
-          React.useEffect(() => {
-            if (!copied) return
-            const timer = setTimeout(() => setCopied(false), 2000)
-            return () => clearTimeout(timer)
-          }, [copied])
-          React.useEffect(() => {
-            if (!copyError) return
-            const timer = setTimeout(() => setCopyError(false), 3500)
-            return () => clearTimeout(timer)
-          }, [copyError])
-          const copy = async () => {
-            if (await copyToClipboard(content.text)) {
-              setCopied(true); setCopyError(false)
-            } else {
-              setCopyError(true)
-            }
-          }
-          const date = new Date(data.time)
-          const validTime = Number.isFinite(date.getTime())
-          const clock = !validTime
-            ? ''
-            : date.toDateString() === new Date().toDateString()
-              ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-              : date.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-          React.useEffect(() => {
-            if (!diffModalOpen || !edited) return undefined
-            if (typeof edited.originalText === 'string') {
+            if (!diffModalOpen || !hasEdit) return undefined
+            if (typeof edited?.originalText === 'string') {
               setDiffHistory({ loading: false, originalText: edited.originalText, error: '' })
               return undefined
             }
@@ -1540,62 +1314,50 @@ window.__ModuleLoader__.load({
               .then(info => { if (alive) setDiffHistory({ loading: false, originalText: info.originalText ?? '', error: '' }) })
               .catch(error => { if (alive) setDiffHistory({ loading: false, originalText: null, error: error?.message || 'Error' }) })
             return () => { alive = false }
-          }, [diffModalOpen, sessionId, messageId, edited?.originalText])
+          }, [diffModalOpen, sessionId, messageId, hasEdit, edited?.originalText])
 
-          const editedDiffModal = diffModalOpen && edited && Modal
+          if (!isEditingThis && !hasEdit && !showLaterHidden) return null
+
+          const editedDiffModal = diffModalOpen && hasEdit && Modal
             ? h(LazyEditorView, {
               viewName: 'EditedDiffModal',
               diffHistory,
-              editedText: edited.text,
-              contentText: content.text,
+              editedText: edited?.text ?? '',
+              contentText: edited?.text ?? '',
               onClose: () => setDiffModalOpen(false),
             })
             : null
 
-          return h('div', {
-            ref: rowRef,
-            className: 'dme-row',
-            'data-dme-message-id': messageId,
-            'data-dme-editing-msg': isEditingThis ? '' : undefined,
+          return h('span', {
+            ref: markerRef,
+            className: 'dme-status-group',
+            ...(isEditingThis ? { 'data-action-ongoing': '' } : {}),
           },
-          renderSlotChain?.('message-edit.user.before', { source: data.source, kind: node?.kind }, { fallback: null }) ?? null,
-          renderFactorySlot?.('conversation.chat.user.content', { content, facts, interactive: true, loadImage }) ?? null,
-          h('div', { className: 'dme-actions' },
-            isEditingThis ? h('span', { className: 'dme-badge dme-badge-editing' }, t('editing')) : null,
-            edited
-              ? h(Tip, { label: t('editedHint'), side: 'top' },
-                h('button', {
-                  type: 'button',
-                  className: 'dme-badge dme-badge-btn',
-                  onClick: () => {
-                    loadEditor()?.catch(() => {})
-                    setDiffModalOpen(true)
-                  },
-                }, t('edited'), edited.inContext ? '' : ` ${t('compacted')}`))
-              : null,
-            laterHidden
-              ? h(Tip, { label: t('laterHiddenHint'), side: 'top' },
-                h('span', { className: 'dme-badge-tip' },
-                  PrimTag
-                    ? h(PrimTag, { tone: 'neutral' }, t('laterHidden'))
-                    : h('span', { className: 'dme-badge dme-badge-hidden' }, t('laterHidden'))))
-              : null,
-            validTime ? h(Tip, { label: date.toLocaleString(), side: 'top' }, h('time', { className: 'dme-time', dateTime: date.toISOString() }, clock)) : null,
-            h(Tip, { label: t(copied ? 'copied' : 'copy'), side: 'top' },
-              renderBtn({ variant: 'ghost', size: 'sm', className: 'dme-action', onClick: copy, 'aria-label': t(copied ? 'copied' : 'copy') },
-                copied ? h(CheckIcon) : h(CopyIcon))),
-            messageId !== undefined ? (renderSlot?.('message-edit.user-actions', { messageId }) ?? null) : null),
-          copyError ? h('p', { className: 'dme-error', role: 'alert' }, t('copyFailed')) : null,
+          isEditingThis ? h('span', { className: 'dme-badge dme-badge-editing' }, t('editing')) : null,
+          hasEdit
+            ? h(Tip, { label: t('editedHint'), side: 'top' },
+              h('button', {
+                type: 'button',
+                className: 'dme-badge dme-badge-btn',
+                onClick: () => {
+                  loadEditor()?.catch(() => {})
+                  setDiffModalOpen(true)
+                },
+              }, t('edited'), edited && !edited.inContext ? ` ${t('compacted')}` : ''))
+            : null,
+          showLaterHidden
+            ? h(Tip, { label: t('laterHiddenHint'), side: 'top' },
+              h('span', { className: 'dme-badge-tip' },
+                PrimTag
+                  ? h(PrimTag, { tone: 'neutral' }, t('laterHidden'))
+                  : h('span', { className: 'dme-badge dme-badge-hidden' }, t('laterHidden'))))
+            : null,
           editedDiffModal)
         }
 
-        ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
-          name: 'conversation.chat.node', key: 'user', priority: -10,
-          children: {
-            'message-edit.user.before': { kind: 'chain', scope: 'session' },
-            'message-edit.user-actions': { kind: 'list', scope: 'session' },
-          },
-        }, UserMessage))
+        ctx.slots.inject('conversation.chat.user-actions', () => ctx.slots.register({
+          name: 'conversation.chat.user-actions', id: 'message-edit-status', order: 5,
+        }, EditStatusBadge))
         ctx.slots.inject('conversation.chat.user-actions', () => ctx.slots.register({
           name: 'conversation.chat.user-actions', id: 'message-edit', order: 10,
         }, EditAction))
@@ -1610,8 +1372,6 @@ window.__ModuleLoader__.load({
           priority: -10,
           select: ({ sessionId }) => (editSessions.get(sessionId)?.value ? true : null),
         }, EditPlaceholder))
-        ctx.slots.inject('message-edit.user-actions', () => mirrorSlot(ctx, 'conversation.chat.user-actions', 'message-edit.user-actions'))
-        ctx.slots.inject('message-edit.user.before', () => mirrorSlot(ctx, 'conversation.chat.user.before', 'message-edit.user.before'))
       },
     }
   },
@@ -1619,25 +1379,16 @@ window.__ModuleLoader__.load({
     stylesheets: {
       'client.css': { text: () => `
 .dme-anchor{display:none}
-.dme-row{display:flex;flex-direction:column;align-items:flex-end;gap:6px;border-radius:var(--dsw-radius-md,12px);transition:background 120ms ease}
-.dme-row[data-dme-editing-msg]{outline:1px solid var(--dsw-alias-state-business-primary);outline-offset:4px}
-.dme-row[data-dme-flash]{animation:dme-flash 150ms ease}
-@keyframes dme-flash{0%{background:var(--dsw-alias-interactive-bg-active)}100%{background:transparent}}
-.dme-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;min-height:calc(28px + var(--dsh-content-font-delta,0px));color:var(--dsw-alias-label-tertiary)}
-.dme-time,.dme-badge{font-size:var(--dsh-content-font-size-secondary,13px);line-height:24px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.dme-status-group{display:inline-flex;align-items:center;gap:6px}
+[data-chat-message-id][data-dme-editing-msg]{outline:1px solid var(--dsw-alias-state-business-primary);outline-offset:4px;border-radius:var(--dsw-radius-md,12px)}
+.dme-badge{font-size:var(--dsh-content-font-size-secondary,13px);line-height:24px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .dme-badge-editing{padding:0 7px;border-radius:999px;corner-shape:round;background:var(--dsw-alias-state-business-tertiary);color:var(--dsw-alias-label-primary-bluish);font-size:12px;font-weight:500;line-height:20px}
-.dme-time{padding-right:8px}
 .dme-action.dme-action{display:inline-flex;align-items:center;justify-content:center;width:calc(28px + var(--dsh-content-font-delta,0px));height:calc(28px + var(--dsh-content-font-delta,0px));padding:6px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;cursor:pointer}
 .dme-action.dme-action:disabled{cursor:default}
 .dme-action.is-active{background:var(--dsw-alias-interactive-bg-active);color:var(--dsw-alias-state-business-primary)}
 .dme-action svg{flex:none;width:calc(15px + var(--dsh-content-font-delta,0px));height:calc(15px + var(--dsh-content-font-delta,0px))}
-.dme-row[data-dme-editing-msg] .dme-actions,.dme-actions:has(.dme-retry-confirm){opacity:1}
-@media(hover:hover){.dme-action.dme-action:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}
-[data-actions-reveal='hover'] .dme-actions,[data-dme-not-last] .dme-actions{opacity:0;transition:opacity 80ms ease}
-[data-actions-reveal='hover']:is(:hover,:focus-within) .dme-actions,[data-dme-not-last]:is(:hover,:focus-within) .dme-actions,.dme-row[data-dme-editing-msg] .dme-actions,.dme-actions:has(.dme-retry-confirm){opacity:1}}
-[data-dme-hidden]{display:none!important}
+@media(hover:hover){.dme-action.dme-action:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}}
 [data-composer-card][data-dme-editing]{--dsw-elevation-stroke-color:var(--dsw-alias-state-business-primary)}
-[data-composer-card][data-dme-editing] > div > div:not([data-slot]) > button[aria-busy]:not(:has(rect)){display:none!important}
 .dme-dock{container-type:inline-size;box-sizing:border-box;flex:none;width:calc(100% - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-dock-inset,12px) - var(--dsh-composer-dock-inset,12px));max-width:calc(var(--dsh-composer-card-max-width,820px) - var(--dsh-composer-dock-inset,12px) - var(--dsh-composer-dock-inset,12px));margin:0 auto calc(0px - var(--dsh-composer-stack-gap,8px) - 3px);padding:0 var(--dsh-composer-dock-inset,12px)}
 .dme-panel{position:relative;overflow:hidden;box-sizing:border-box;width:100%;padding:8px 10px 9px;border:0;border-radius:var(--dsw-radius-lg,16px) var(--dsw-radius-lg,16px) 0 0;background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-card-fill));--dsw-elevation-stroke-color:var(--dsw-alias-border-l2);box-shadow:var(--dsw-elevation-soft);display:flex;flex-direction:column;gap:7px;color:var(--dsw-alias-label-primary)}
 .dme-panel-failure{--dsw-elevation-stroke-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 40%,var(--dsw-alias-border-l2))}

@@ -34,7 +34,7 @@ import { checkBashInterception } from './bash-interceptor.js'
 import { PathRuleTracker } from './path-rules.js'
 import { observePiAiRequest, registerContextRoute } from './context-report.js'
 import { formatDirectRepeatNote, ReadTracker } from './read-tracker.js'
-import { Config, normalizeConfig } from './harness.js'
+import { Config, normalizeConfig, SANDBOX_ESCALATION_SCHEMA_FIELDS } from './harness.js'
 import { registerPiState, STATE_META } from './state.js'
 import { PiLoadout } from './loadout.js'
 import { registerOptionsRoute, selectionDefinition } from './selection.js'
@@ -228,12 +228,39 @@ function appendResultNote(result, note) {
   }
 }
 
+const ESCALATION_SUBJECT_BY_TOOL = {
+  write: 'operation',
+  edit: 'operation',
+  bash: 'command',
+}
+
+function withEscalationSchema(definition, ctx) {
+  const base = schemaOf(definition)
+  const subject = ESCALATION_SUBJECT_BY_TOOL[definition.name]
+  const fields = subject && SANDBOX_ESCALATION_SCHEMA_FIELDS?.[subject]
+  const hasSandboxPolicy = Boolean(ctx?.get?.('sandboxPolicy') ?? ctx?.sandboxPolicy)
+  if (!subject || !fields || !hasSandboxPolicy) return base
+  const params = base.parameters && typeof base.parameters === 'object' ? base.parameters : { type: 'object', properties: {} }
+  const properties = params.properties && typeof params.properties === 'object' ? params.properties : {}
+  return {
+    ...base,
+    sandboxEscalation: subject,
+    parameters: {
+      ...params,
+      properties: {
+        ...properties,
+        ...structuredClone(fields),
+      },
+    },
+  }
+}
+
 export function createTools(ctx, config = normalizeConfig(), executor, toolOptions = {}) {
   const errors = new WeakMap()
   const readTracker = executor?.readTracker ?? new ReadTracker()
   const pathRules = executor?.pathRules ?? new PathRuleTracker()
   return piDefinitions(ctx.workingDirectory.defaultDirectory, config).map(definition => ({
-    ...schemaOf(definition),
+    ...withEscalationSchema(definition, ctx),
     host: definition.name === 'tool_search' ? 'independent' : 'bound',
     isConcurrencySafe: () => ['read', 'ls', 'find', 'grep'].includes(definition.name),
     output: {
@@ -476,7 +503,13 @@ export function createTools(ctx, config = normalizeConfig(), executor, toolOptio
           const tool = definition.name === 'grep' || useRemoteFsExecutor
             ? definition
             : createDefinitions(cwd, operations, [definition.name])[0]
-          const input = prepareArguments(tool, args, exec)
+          let rawToolArgs = args
+          if (ESCALATION_SUBJECT_BY_TOOL[definition.name] && args && typeof args === 'object' && !Array.isArray(args)
+            && (Object.hasOwn(args, 'sandbox_permissions') || Object.hasOwn(args, 'justification'))) {
+            const { sandbox_permissions: _sp, justification: _just, ...cleanArgs } = args
+            rawToolArgs = cleanArgs
+          }
+          const input = prepareArguments(tool, rawToolArgs, exec)
           const isSloppyEdit = definition.name === 'edit' && typeof input.input === 'string' && !input.path && !input.edits
           if (definition.name === 'edit' && !isSloppyEdit) editBatch = input.edits
           try {
@@ -1073,27 +1106,74 @@ async function pruneStaleSessionRunDirs(ctx, isDisposed) {
   }
 }
 
+function promoteRunPruneOwner(bus) {
+  const stack = bus.hostRuntime.runPruneStack
+  if (!Array.isArray(stack)) return
+  if (bus.hostRuntime.runPruneActive && !bus.hostRuntime.runPruneActive.disposed) return
+  bus.hostRuntime.runPruneActive = null
+  bus.hostRuntime.runPruneOwner = null
+  while (stack.length > 0) {
+    const next = stack[0]
+    if (!next || next.disposed) {
+      stack.shift()
+      continue
+    }
+    bus.hostRuntime.runPruneActive = next
+    bus.hostRuntime.runPruneOwner = next.token
+    next.start()
+    return
+  }
+}
+
 function scheduleStaleRunDirCleanup(ctx) {
   const bus = getDshFsBus()
-  if (bus.hostRuntime.runPruneOwner) return
-  const ownerToken = Symbol('pi-tools-run-prune')
-  bus.hostRuntime.runPruneOwner = ownerToken
-  let disposed = false
-  let running = false
-  const runOnce = () => {
-    if (disposed || running) return
-    running = true
-    void pruneStaleSessionRunDirs(ctx, () => disposed).catch(() => {}).finally(() => { running = false })
+  if (!Array.isArray(bus.hostRuntime.runPruneStack)) {
+    bus.hostRuntime.runPruneStack = []
   }
-  const startupTimer = setTimeout(runOnce, RUN_DIR_PRUNE_DELAY_MS)
-  startupTimer.unref?.()
-  const intervalTimer = setInterval(runOnce, RUN_DIR_PRUNE_INTERVAL_MS)
-  intervalTimer.unref?.()
+  const entry = {
+    token: Symbol('pi-tools-run-prune'),
+    disposed: false,
+    running: false,
+    startupTimer: null,
+    intervalTimer: null,
+    start() {
+      if (this.disposed || this.startupTimer || this.intervalTimer) return
+      const runOnce = () => {
+        if (this.disposed || this.running) return
+        this.running = true
+        void pruneStaleSessionRunDirs(ctx, () => this.disposed).catch(() => {}).finally(() => { this.running = false })
+      }
+      this.startupTimer = setTimeout(runOnce, RUN_DIR_PRUNE_DELAY_MS)
+      this.startupTimer.unref?.()
+      this.intervalTimer = setInterval(runOnce, RUN_DIR_PRUNE_INTERVAL_MS)
+      this.intervalTimer.unref?.()
+    },
+    stop() {
+      if (this.startupTimer) {
+        clearTimeout(this.startupTimer)
+        this.startupTimer = null
+      }
+      if (this.intervalTimer) {
+        clearInterval(this.intervalTimer)
+        this.intervalTimer = null
+      }
+    },
+  }
+  bus.hostRuntime.runPruneStack.push(entry)
+  promoteRunPruneOwner(bus)
   ctx.effect(() => () => {
-    disposed = true
-    clearTimeout(startupTimer)
-    clearInterval(intervalTimer)
-    if (bus.hostRuntime.runPruneOwner === ownerToken) bus.hostRuntime.runPruneOwner = null
+    entry.disposed = true
+    entry.stop()
+    const stack = bus.hostRuntime.runPruneStack
+    if (Array.isArray(stack)) {
+      const idx = stack.indexOf(entry)
+      if (idx !== -1) stack.splice(idx, 1)
+    }
+    if (bus.hostRuntime.runPruneActive === entry || bus.hostRuntime.runPruneOwner === entry.token) {
+      bus.hostRuntime.runPruneActive = null
+      bus.hostRuntime.runPruneOwner = null
+      promoteRunPruneOwner(bus)
+    }
   }, 'pi-tools: stale run dir cleanup')
 }
 
@@ -1172,7 +1252,25 @@ export async function apply(ctx, rawConfig = {}) {
   ctx.effect(() => {
     const tools = ctx.tools
     const disposers = []
-    if (typeof tools?.useMiddleware === 'function') {
+    if (typeof tools?.preBatch === 'function') {
+      const dispose = tools.preBatch(input => {
+        if (!input?.agent || !loadout.contains(input.agent) || !Array.isArray(input.calls)) return
+        const releaseStep = input.toolStep ? executor.beginStepExecution(input.agent, input.toolStep) : undefined
+        const capturedStep = input.toolStep && loadout.hasStep(input.toolStep) ? input.toolStep : undefined
+        const available = (aliasName, target) => !executor.get(aliasName, input.agent, input.toolStep)
+          && loadout.enabled(target, input.agent, capturedStep) && executor.get(target, input.agent, input.toolStep) !== undefined
+        const calls = input.calls.map(block => aliasToolCall(block, available, loadout.ownNames))
+        const changed = calls.some((block, index) => block !== input.calls[index])
+        const nextInput = changed || input.maxParallelToolCalls === undefined
+          ? { ...input, ...(changed ? { calls } : {}), maxParallelToolCalls: input.maxParallelToolCalls ?? config.maxParallel }
+          : undefined
+        return {
+          ...(nextInput !== undefined ? { input: nextInput } : {}),
+          ...(releaseStep !== undefined ? { cleanup: releaseStep } : {}),
+        }
+      })
+      if (typeof dispose === 'function') disposers.push(dispose)
+    } else if (typeof tools?.useMiddleware === 'function') {
       const dispose = tools.useMiddleware(async (context, next) => {
         const exec = context?.execution
         const agent = exec?.agent
@@ -1189,45 +1287,10 @@ export async function apply(ctx, rawConfig = {}) {
       })
       if (typeof dispose === 'function') disposers.push(dispose)
     }
-    if (typeof tools?.execute === 'function') {
-      const original = tools.execute
-      const hadOwn = Object.hasOwn(tools, 'execute')
-      let hooked = true
-      const wrapped = function piExecute(input) {
-        if (hooked && input?.agent && loadout.contains(input.agent) && Array.isArray(input.calls)) {
-          const releaseStep = input.toolStep ? executor.beginStepExecution(input.agent, input.toolStep) : null
-          try {
-            const capturedStep = input.toolStep && loadout.hasStep(input.toolStep) ? input.toolStep : undefined
-            const available = (aliasName, target) => !executor.get(aliasName, input.agent, input.toolStep)
-              && loadout.enabled(target, input.agent, capturedStep) && executor.get(target, input.agent, input.toolStep) !== undefined
-            const calls = input.calls.map(block => aliasToolCall(block, available, loadout.ownNames))
-            const changed = calls.some((block, index) => block !== input.calls[index])
-            const nextInput = changed || input.maxParallelToolCalls === undefined
-              ? { ...input, ...(changed ? { calls } : {}), maxParallelToolCalls: input.maxParallelToolCalls ?? config.maxParallel }
-              : input
-            const result = original.call(this, nextInput)
-            if (!releaseStep) return result
-            return Promise.resolve(result).finally(releaseStep)
-          } catch (error) {
-            releaseStep?.()
-            throw error
-          }
-        }
-        return original.call(this, input)
-      }
-      tools.execute = wrapped
-      disposers.push(() => {
-        hooked = false
-        if (tools.execute === wrapped) {
-          if (hadOwn) tools.execute = original
-          else delete tools.execute
-        }
-      })
-    }
     return () => {
       for (const dispose of disposers.toReversed()) dispose()
     }
-  }, 'pi-tools: execute middleware')
+  }, 'pi-tools: pre-batch hook')
   ctx.effect(() => {
     const release = [
       registerPromptSectionRole('pi-tools:persona', PROMPT_SECTION_ROLES.runtimePreset),

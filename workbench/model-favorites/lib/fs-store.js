@@ -6,6 +6,8 @@ import {
   createEchoSuppressor,
   getDshHomeDir,
   hasNulByte,
+  registerPrefsSchemaFragment,
+  renderPrefsSchemaMd,
   writeFileAtomic,
 } from './dsh-fs.js'
 import { MAX_FAVORITES, MAX_ID_LENGTH, favoriteKey } from './state.js'
@@ -19,25 +21,17 @@ export const MIGRATED_FILE_NAME = '.migrated-model-favorites.json'
 
 const WATCH_DEBOUNCE_MS = 120
 const MAX_FILE_BYTES = 256 * 1024
-const TOP_ALLOWED_KEYS = ['favorites']
+const TOP_ALLOWED_KEYS = ['rev', 'favorites']
 const ITEM_ALLOWED_KEYS = ['provider', 'model']
 const YAML_SPECIAL_START_RE = /^[-?:,[\]{}#&*!|>'"%@`~]/
 const YAML_BOOL_NULL_RE = /^(?:true|false|null|yes|no|on|off|~|\.inf|-\.inf|\.nan)$/i
 const YAML_NUM_RE = /^[+-]?(?:0|[1-9]\d*|0x[0-9a-fA-F]+|0o[0-7]+)(?:\.\d+)?(?:[eE][+-]?\d+)?$/
 
-export const PREFS_SCHEMA_MD = [
-  '# prefs/_SCHEMA.md (read-only)',
-  '',
-  'One plugin per file (never shared across plugins):',
-  '- `model-favorites.yaml` [rw, owner: dsh-model-favorites] - `{ favorites: [{ provider, model }] }` (max 200)',
-  '- `session-groups.yaml` [rw, owner: dsh-session-groups] - `{ groups: [{ id, name (<=80), sessionIds, pinned }] }` (max 200 groups)',
-  '- `cheat-sheet.yaml` [rw, owner: dsh-cheat-sheet] - `{ pinned: ["skill-a", "skill-b"] }`',
-  '',
-  'Read-only mirrors (managed via Web UI / profile configEditor / dedicated tools, never edit on disk):',
-  '- `~/.dsh/ro/prefs/cheat-sheet-usage.json` - `{ counts, manualCounts, manualBackfilled }`',
-  '- `~/.dsh/ro/config/{service-tiers,model-efforts,bark-notify}.yaml`, `auto-review/*`, `pi-tools-defaults.json`',
-  '',
-].join('\n')
+export const SCHEMA_RW_ENTRY = '- `model-favorites.yaml` [rw, owner: dsh-model-favorites] - `{ rev?: <int>, favorites: [{ provider, model }] }` (max 200)'
+
+export const PREFS_SCHEMA_MD = renderPrefsSchemaMd([
+  { id: MOUNT_ID, rwEntry: SCHEMA_RW_ENTRY },
+])
 
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 
@@ -60,10 +54,13 @@ function formatYamlString(value) {
   return str
 }
 
-export function serializeFavoritesYaml(favorites) {
+export function serializeFavoritesYaml(favorites, options = {}) {
   const list = Array.isArray(favorites) ? favorites : []
-  if (list.length === 0) return 'favorites: []\n'
-  const lines = ['favorites:']
+  const prefix = typeof options?.rev === 'number' && Number.isSafeInteger(options.rev) && options.rev >= 0
+    ? `rev: ${options.rev}\n`
+    : ''
+  if (list.length === 0) return `${prefix}favorites: []\n`
+  const lines = prefix ? [`rev: ${options.rev}`, 'favorites:'] : ['favorites:']
   for (const item of list) {
     lines.push(`  - provider: ${formatYamlString(item.provider)}`)
     lines.push(`    model: ${formatYamlString(item.model)}`)
@@ -623,7 +620,7 @@ function validateIdField(path, value, field, line) {
   return { ok: true, value: trimmed }
 }
 
-export function validateFavoritesText(targetPath, rawText) {
+export function validateFavoritesText(targetPath, rawText, options = {}) {
   if (typeof rawText !== 'string') {
     return makeError(targetPath, 'invalid_yaml', {
       line: 1,
@@ -660,9 +657,32 @@ export function validateFavoritesText(targetPath, rawText) {
         field: key,
         got: data[key],
         allowed: TOP_ALLOWED_KEYS,
-        hint: `Only "favorites" is allowed in ${FILE_NAME}.`,
+        hint: `Only ${TOP_ALLOWED_KEYS.join(', ')} are allowed in ${FILE_NAME}.`,
       })
     }
+  }
+  let parsedRev
+  if (Object.hasOwn(data, 'rev') && data.rev !== null && data.rev !== undefined) {
+    if (typeof data.rev !== 'number' || !Number.isSafeInteger(data.rev) || data.rev < 0) {
+      return makeError(targetPath, 'invalid_field', {
+        line: lineByKey.get('rev'),
+        field: 'rev',
+        got: data.rev,
+        allowed: ['non-negative integer'],
+        hint: 'rev must be a non-negative integer.',
+      })
+    }
+    if (typeof options?.expectedRev === 'number' && Number.isSafeInteger(options.expectedRev) && data.rev !== options.expectedRev) {
+      return makeError(targetPath, 'rev_conflict', {
+        line: lineByKey.get('rev'),
+        field: 'rev',
+        got: data.rev,
+        currentRev: options.expectedRev,
+        allowed: [options.expectedRev],
+        hint: `Revision conflict: expected rev ${options.expectedRev}, got ${data.rev}. Re-read ${FILE_NAME} and retry with rev: ${options.expectedRev}.`,
+      })
+    }
+    parsedRev = data.rev
   }
   if (!Object.hasOwn(data, 'favorites')) {
     return makeError(targetPath, 'missing_field', {
@@ -728,13 +748,20 @@ export function validateFavoritesText(targetPath, rawText) {
     }
   }
 
-  const normalizedText = serializeFavoritesYaml(favorites)
+  const normalizedRev = typeof options?.nextRev === 'number' && Number.isSafeInteger(options.nextRev)
+    ? options.nextRev
+    : parsedRev
+  const normalizedText = serializeFavoritesYaml(favorites, normalizedRev !== undefined ? { rev: normalizedRev } : undefined)
   return {
     ok: true,
     canonicalPath: targetPath,
     normalizedText,
     meta: { favorites },
-    receipt: { count: favorites.length },
+    expectedRev: parsedRev,
+    receipt: {
+      count: favorites.length,
+      ...(normalizedRev !== undefined ? { rev: normalizedRev } : {}),
+    },
   }
 }
 
@@ -757,6 +784,7 @@ export function createModelFavoritesFsStore({
   let watcher = null
   let watchTimer = null
   let unregisterMount = null
+  let unregisterSchema = null
 
   const errorSidecarPath = () => join(canonicalPrefsDir, ERROR_FILE_NAME)
 
@@ -771,8 +799,8 @@ export function createModelFavoritesFsStore({
     await unlink(target).catch(() => {})
   }
 
-  const writeYaml = async favorites => {
-    const text = serializeFavoritesYaml(favorites)
+  const writeYaml = async (favorites, rev = mountRev) => {
+    const text = serializeFavoritesYaml(favorites, { rev })
     await writeFileAtomic(canonicalFilePath, text, { echoSuppressor, skipIfUnchanged: true })
     return text
   }
@@ -785,28 +813,29 @@ export function createModelFavoritesFsStore({
     } catch (error) {
       if (error?.code === 'ENOENT') {
         const current = getState?.() ?? { version: 1, favorites: [] }
-        await writeFileAtomic(canonicalFilePath, serializeFavoritesYaml(current.favorites), { echoSuppressor })
+        await writeFileAtomic(canonicalFilePath, serializeFavoritesYaml(current.favorites, { rev: mountRev }), { echoSuppressor })
         await clearErrorSidecar()
       }
       return
     }
     if (echoSuppressor.isEcho(canonicalFilePath, text)) return
     const current = getState?.() ?? { version: 1, favorites: [] }
-    if (text === serializeFavoritesYaml(current.favorites)) {
+    if (text === serializeFavoritesYaml(current.favorites, { rev: mountRev })) {
       await clearErrorSidecar()
       return
     }
-    const validation = validateFavoritesText(canonicalFilePath, text)
+    const validation = validateFavoritesText(canonicalFilePath, text, { expectedRev: mountRev, nextRev: mountRev + 1 })
     if (!validation.ok) {
       await writeErrorSidecar(validation.error)
       return
     }
     await clearErrorSidecar()
     const nextFavorites = validation.meta.favorites
-    await writeFileAtomic(canonicalFilePath, validation.normalizedText, { echoSuppressor, skipIfUnchanged: true })
+    const nextRev = ++mountRev
+    await writeFileAtomic(canonicalFilePath, serializeFavoritesYaml(nextFavorites, { rev: nextRev }), { echoSuppressor, skipIfUnchanged: true })
     if (!favoritesEqual(current.favorites, nextFavorites)) {
       await applyExternalState?.({ version: 1, favorites: nextFavorites }, {
-        rev: ++mountRev,
+        rev: nextRev,
         path: canonicalFilePath,
       })
     }
@@ -864,7 +893,10 @@ export function createModelFavoritesFsStore({
         hint: `Only ${FILE_NAME} is writable under ${MOUNT_ID}.`,
       })
     }
-    const result = validateFavoritesText(canonicalFilePath, input?.afterText)
+    const result = validateFavoritesText(canonicalFilePath, input?.afterText, {
+      expectedRev: mountRev,
+      nextRev: mountRev + 1,
+    })
     if (result.ok && typeof result.normalizedText === 'string') {
       echoSuppressor.record(canonicalFilePath, result.normalizedText)
     }
@@ -881,26 +913,43 @@ export function createModelFavoritesFsStore({
         hint: `Only ${FILE_NAME} is writable under ${MOUNT_ID}.`,
       })
     }
-    let meta = input?.validation?.meta ?? input?.result?.meta ?? null
-    let receipt = input?.validation?.receipt ?? input?.result?.receipt ?? null
+    const prevalidated = input?.validation ?? input?.result ?? null
+    let meta = prevalidated?.meta ?? null
+    let receipt = prevalidated?.receipt ?? null
+    let expectedRev = prevalidated ? prevalidated.expectedRev : undefined
     if (!meta) {
-      const checked = validateFavoritesText(canonicalFilePath, input?.afterText)
+      const checked = validateFavoritesText(canonicalFilePath, input?.afterText, {
+        expectedRev: mountRev,
+        nextRev: mountRev + 1,
+      })
       if (!checked.ok) return checked
       meta = checked.meta
       receipt = checked.receipt
+      expectedRev = checked.expectedRev
+    } else if (typeof expectedRev === 'number' && expectedRev !== mountRev) {
+      return makeError(canonicalFilePath, 'rev_conflict', {
+        field: 'rev',
+        got: expectedRev,
+        currentRev: mountRev,
+        allowed: [mountRev],
+        hint: `Revision conflict: expected rev ${mountRev}, got ${expectedRev}. Re-read ${FILE_NAME} and retry with rev: ${mountRev}.`,
+      })
     }
+    const nextRev = ++mountRev
+    const canonicalText = serializeFavoritesYaml(meta.favorites, { rev: nextRev })
     if (typeof input?.afterText === 'string') {
       echoSuppressor.record(canonicalFilePath, input.afterText)
     }
+    await writeFileAtomic(canonicalFilePath, canonicalText, { echoSuppressor, skipIfUnchanged: true })
     await clearErrorSidecar()
     const current = getState?.() ?? { version: 1, favorites: [] }
     if (!favoritesEqual(current.favorites, meta.favorites)) {
       await applyExternalState?.({ version: 1, favorites: meta.favorites }, {
-        rev: ++mountRev,
+        rev: nextRev,
         path: canonicalFilePath,
       })
     }
-    return { ok: true, receipt: receipt ?? { count: meta.favorites.length } }
+    return { ok: true, receipt: { ...(receipt ?? { count: meta.favorites.length }), rev: nextRev } }
   })
 
   const init = async domainState => {
@@ -911,12 +960,17 @@ export function createModelFavoritesFsStore({
     if (closed) return domainState
 
     const schemaPath = await assertRealpathWithin(canonicalPrefsDir, join(canonicalPrefsDir, SCHEMA_FILE_NAME))
-    await writeFileAtomic(schemaPath, PREFS_SCHEMA_MD, {
-      readOnly: true,
-      skipIfUnchanged: true,
+    unregisterSchema = await registerPrefsSchemaFragment({
+      prefsDir: canonicalPrefsDir,
+      id: MOUNT_ID,
+      rwEntry: SCHEMA_RW_ENTRY,
       echoSuppressor,
     })
-    if (closed) return domainState
+    if (closed) {
+      unregisterSchema?.()
+      unregisterSchema = null
+      return domainState
+    }
 
     const migratedPath = await assertRealpathWithin(canonicalPrefsDir, join(canonicalPrefsDir, MIGRATED_FILE_NAME))
     let hasMigratedMarker = false
@@ -959,7 +1013,8 @@ export function createModelFavoritesFsStore({
           merged.push(item)
         }
       }
-      await writeFileAtomic(canonicalFilePath, serializeFavoritesYaml(merged), { echoSuppressor })
+      const initialRev = Math.max(1, mountRev + 1)
+      await writeFileAtomic(canonicalFilePath, serializeFavoritesYaml(merged, { rev: initialRev }), { echoSuppressor })
       const verifyText = await readFile(canonicalFilePath, 'utf8')
       const verify = validateFavoritesText(canonicalFilePath, verifyText)
       if (!verify.ok) {
@@ -974,28 +1029,35 @@ export function createModelFavoritesFsStore({
       await writeFileAtomic(migratedPath, marker, { readOnly: true, echoSuppressor })
       await clearErrorSidecar()
       resolvedFavorites = verify.meta.favorites
+      mountRev = initialRev
     } else if (diskText !== null) {
       const diskCheck = validateFavoritesText(canonicalFilePath, diskText)
       if (diskCheck.ok) {
+        const initialRev = typeof diskCheck.expectedRev === 'number' && diskCheck.expectedRev > 0
+          ? diskCheck.expectedRev
+          : Math.max(1, mountRev + 1)
         await clearErrorSidecar()
-        await writeFileAtomic(canonicalFilePath, diskCheck.normalizedText, {
+        await writeFileAtomic(canonicalFilePath, serializeFavoritesYaml(diskCheck.meta.favorites, { rev: initialRev }), {
           echoSuppressor,
           skipIfUnchanged: true,
         })
         resolvedFavorites = diskCheck.meta.favorites
+        mountRev = initialRev
       } else {
         await writeErrorSidecar(diskCheck.error)
         resolvedFavorites = domainFavorites
+        mountRev = Math.max(1, mountRev + 1)
       }
     } else {
+      const initialRev = Math.max(1, mountRev + 1)
       resolvedFavorites = hasMigratedMarker ? [] : domainFavorites
-      await writeFileAtomic(canonicalFilePath, serializeFavoritesYaml(resolvedFavorites), { echoSuppressor })
+      await writeFileAtomic(canonicalFilePath, serializeFavoritesYaml(resolvedFavorites, { rev: initialRev }), { echoSuppressor })
       await clearErrorSidecar()
+      mountRev = initialRev
     }
 
     if (closed) return { version: 1, favorites: resolvedFavorites }
     initialized = true
-    mountRev += 1
 
     if (bus && typeof bus.registerMount === 'function') {
       unregisterMount = bus.registerMount({
@@ -1016,9 +1078,9 @@ export function createModelFavoritesFsStore({
             if (!check.ok) {
               throw new Error(check.error?.hint || `Invalid ${FILE_NAME} content in restore`)
             }
-            await writeFileAtomic(canonicalFilePath, file.content, { echoSuppressor })
-            await clearErrorSidecar()
             mountRev += 1
+            await writeFileAtomic(canonicalFilePath, serializeFavoritesYaml(check.meta.favorites, { rev: mountRev }), { echoSuppressor })
+            await clearErrorSidecar()
             await enqueue(() => applyExternalState({ version: 1, favorites: check.meta.favorites }, { rev: mountRev, path: canonicalFilePath }))
           }
         },
@@ -1031,9 +1093,10 @@ export function createModelFavoritesFsStore({
 
   const syncToDisk = async nextState => {
     if (closed || !initialized) return
-    await writeYaml(nextState.favorites)
+    mountRev += 1
+    await writeYaml(nextState.favorites, mountRev)
     await clearErrorSidecar()
-    bus?.emitChange?.({ mount: MOUNT_ID, rev: ++mountRev, path: canonicalFilePath })
+    bus?.emitChange?.({ mount: MOUNT_ID, rev: mountRev, path: canonicalFilePath })
   }
 
   const dispose = () => {
@@ -1049,6 +1112,10 @@ export function createModelFavoritesFsStore({
     if (unregisterMount) {
       try { unregisterMount() } catch {}
       unregisterMount = null
+    }
+    if (unregisterSchema) {
+      try { unregisterSchema() } catch {}
+      unregisterSchema = null
     }
     echoSuppressor.clear()
   }

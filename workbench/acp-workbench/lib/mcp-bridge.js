@@ -79,7 +79,6 @@ const EXCLUDED_HOST_TOOLS = new Set([
   'list_agents',
   'wait_agent',
   'ask_user_question',
-  'skill',
   'exit_plan_mode',
   'todo_write',
   'workflow',
@@ -112,6 +111,7 @@ export const RETIRED_DSH_FS_TOOLS = new Set([
 
 const EXTERNAL_SESSION_ONLY_TOOLS = new Set([
   HOST_PROMPT.cuaTool,
+  'skill',
   'branch_switcher',
   'session_projects',
   'message_actions',
@@ -158,16 +158,19 @@ function isPlainObject(value) {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
-export function getCodemodeBridge() {
+export function getCodemodeBridge(ctx, scope) {
   const bridge = globalThis[CODEMODE_BRIDGE_KEY]
   if (!bridge || bridge.version !== 1 || typeof bridge.execute !== 'function' || typeof bridge.describe !== 'function') {
     return null
   }
+  if (typeof bridge.resolve === 'function') {
+    return bridge.resolve({ ctx, scope }) ?? null
+  }
   return bridge
 }
 
-export function hasCodemodeBridge() {
-  return getCodemodeBridge() !== null
+export function hasCodemodeBridge(ctx, scope) {
+  return getCodemodeBridge(ctx, scope) !== null
 }
 
 function readHeader(headers, targetName) {
@@ -376,35 +379,33 @@ export function parseMcpToolName(publicName, knownServers = []) {
 
 function visibleDefinitions(ctx, scope) {
   const tools = ctx?.get?.('tools')
-  if (typeof tools?.getAll !== 'function') return []
+  if (typeof tools?.getAll !== 'function' && typeof tools?.getRegistrations !== 'function') return []
   let list = []
-  try {
-    const scoped = tools.getAll(scope)
-    list = Array.isArray(scoped) ? scoped : []
-  } catch {
-    if (scope === undefined) return []
+  if (typeof tools?.getAll === 'function') {
     try {
-      const unscoped = tools.getAll()
-      return Array.isArray(unscoped) ? unscoped.filter(def => def?.name !== HOST_PROMPT.cuaTool) : []
+      const scoped = tools.getAll(scope)
+      list = Array.isArray(scoped) ? scoped : []
     } catch {
-      return []
+      list = []
     }
   }
-  if (scope === undefined || list.some(def => typeof def?.name === 'string' && def.name.startsWith(MCP_TOOL_PREFIX))) {
-    return list
+  // When a scope uses a PTC root (such as codemode), tools.getAll(scope) only returns root entries.
+  // Merge scoped registrations via tools.getRegistrations(scope), which strictly enforces tools.restrict().
+  // Never fall back to unscoped tools.getAll() when scope !== undefined.
+  if (typeof tools?.getRegistrations === 'function') {
+    try {
+      const registered = tools.getRegistrations(scope)
+      if (Array.isArray(registered) && registered.length > 0) {
+        const merged = new Map(list.filter(def => typeof def?.name === 'string').map(def => [def.name, def]))
+        for (const def of registered) {
+          if (def?.name === HOST_PROMPT.cuaTool) continue
+          if (typeof def?.name === 'string' && !merged.has(def.name)) merged.set(def.name, def)
+        }
+        return [...merged.values()]
+      }
+    } catch {}
   }
-  try {
-    const unscoped = tools.getAll()
-    if (!Array.isArray(unscoped) || unscoped.length === 0) return list
-    const merged = new Map(list.map(def => [def?.name, def]))
-    for (const def of unscoped) {
-      if (def?.name === HOST_PROMPT.cuaTool) continue
-      if (typeof def?.name === 'string' && !merged.has(def.name)) merged.set(def.name, def)
-    }
-    return [...merged.values()]
-  } catch {
-    return list
-  }
+  return list
 }
 
 export function discoverDshMcpServers(ctx, scope, excludedNames = new Set(), { external = false } = {}) {
@@ -484,12 +485,12 @@ function findForwardedDefinition(ctx, serverName, toolName, scope) {
         const direct = tools.get(toolName, scope)
         if (direct) return direct
       } catch {}
-      if (scope !== undefined) {
-        try {
-          const unscoped = tools.get(toolName)
-          if (unscoped) return unscoped
-        } catch {}
-      }
+    }
+    if (toolName !== HOST_PROMPT.cuaTool && typeof tools?.getRegistration === 'function') {
+      try {
+        const registered = tools.getRegistration(toolName, scope)
+        if (registered) return registered
+      } catch {}
     }
     for (const definition of visibleDefinitions(ctx, scope)) {
       if (definition?.name === toolName) return definition
@@ -502,12 +503,12 @@ function findForwardedDefinition(ctx, serverName, toolName, scope) {
       const direct = tools.get(directName, scope)
       if (direct) return direct
     } catch {}
-    if (scope !== undefined) {
-      try {
-        const unscoped = tools.get(directName)
-        if (unscoped) return unscoped
-      } catch {}
-    }
+  }
+  if (typeof tools?.getRegistration === 'function') {
+    try {
+      const registered = tools.getRegistration(directName, scope)
+      if (registered) return registered
+    } catch {}
   }
   const states = managerServerStates(ctx)
   const knownServers = sortedNames(new Set([...states.keys(), serverName]))
@@ -742,6 +743,10 @@ export async function callForwardedMcpTool(ctx, serverName, toolName, toolArgs, 
   if (!definition || typeof definition.execute !== 'function') {
     throw new RpcError(`Unknown tool "${toolName}" on MCP server "${serverName}".`, JSONRPC_INVALID_PARAMS_CODE)
   }
+  const scopeTools = ctx?.get?.('tools')
+  if (scope !== undefined && typeof scopeTools?.admits === 'function' && !scopeTools.admits(definition.name, scope)) {
+    throw new RpcError(`Unknown tool "${toolName}" on MCP server "${serverName}".`, JSONRPC_INVALID_PARAMS_CODE)
+  }
   if (external && !caller && isVirtualHostServer(serverName) && isExternalSessionOnlyTool(definition)) {
     return errorToolResult(`Tool "${toolName}" requires an active DSH session and cannot be called from an external client.`)
   }
@@ -799,7 +804,23 @@ export async function callForwardedMcpTool(ctx, serverName, toolName, toolArgs, 
     const wrapperSignal = exec.signal
     if (wrapperSignal !== execSignal) exec.signal = AbortSignal.any([execSignal, wrapperSignal])
     try {
-      const value = await executeForwardedDefinition(definition, argsObj, exec)
+      const middlewares = typeof tools?.getMiddlewares === 'function' ? tools.getMiddlewares(exec) : []
+      let value
+      if (middlewares.length === 0) {
+        value = await executeForwardedDefinition(definition, argsObj, exec)
+      } else {
+        const invokeAt = async index => {
+          if (index >= middlewares.length) return executeForwardedDefinition(definition, argsObj, exec)
+          const middleware = middlewares[index]
+          let nextCalled = false
+          return middleware(exec, () => {
+            if (nextCalled) throw new Error('Tool middleware called next() multiple times')
+            nextCalled = true
+            return invokeAt(index + 1)
+          })
+        }
+        value = await invokeAt(0)
+      }
       const formatted = formatForwardedToolResult(definition, argsObj, value)
       if (includeMeta && typeof definition.output?.presentationMeta === 'function') {
         try {
@@ -820,12 +841,26 @@ export async function callForwardedMcpTool(ctx, serverName, toolName, toolArgs, 
   }
   let result
   try {
-    result = definition.timeoutMs !== undefined && typeof ctx?.waterfall === 'function'
+    result = typeof ctx?.waterfall === 'function'
       ? await ctx.waterfall('tools/execute', exec, dispatch)
       : await dispatch()
     if (!result.isError) execSignal.throwIfAborted()
   } catch (error) {
     result = forwardedFailure(error, { toolName: definition.name, caller, external })
+  }
+  if (typeof ctx?.waterfall === 'function') {
+    try {
+      const postDecision = await ctx.waterfall('tools/post-execute', exec, result, () => Promise.resolve({ kind: 'accept' }))
+      if (postDecision?.kind === 'block') {
+        const feedback = Array.isArray(postDecision.feedback) && postDecision.feedback.length > 0
+          ? postDecision.feedback
+          : [{ type: 'text', text: 'Tool result blocked by DSH policy.' }]
+        const message = feedback.find(block => block?.type === 'text')?.text ?? 'Tool result blocked by DSH policy.'
+        result = { content: feedback, isError: true, error: { message } }
+      }
+    } catch (error) {
+      result = forwardedFailure(error, { toolName: definition.name, caller, external })
+    }
   }
   const { content, isError, structuredContent, meta, error } = result
   emitForwardedToolResult(ctx, exec, {
@@ -974,6 +1009,7 @@ function buildCodemodeExternalTools(catalog) {
         toolName: item.name,
         description: item.description,
         parameters: item.inputSchema,
+        ...(item.definition ? { definition: item.definition } : {}),
         ...(outputSchema ? { outputSchema } : {}),
         ...(isHostServer ? { serverDescription: 'DSH host plugin tools' } : {}),
       })
@@ -987,12 +1023,12 @@ function collectCodemodeExternalTools(ctx, scope, excludedNames = new Set(), { e
 }
 
 export function describeCodemodeMcpTool(ctx, scope, excludedNames = new Set(), { external = false, catalog } = {}) {
-  const bridge = getCodemodeBridge()
+  const bridge = getCodemodeBridge(ctx, scope)
   if (!bridge) return null
   const externalTools = catalog
     ? buildCodemodeExternalTools(catalog)
     : collectCodemodeExternalTools(ctx, scope, excludedNames, { external })
-  const described = bridge.describe({ externalTools })
+  const described = bridge.describe({ ctx, scope, externalTools })
   if (!described || typeof described !== 'object') return null
   const baseDescription = typeof described.description === 'string'
     ? described.description
@@ -1006,7 +1042,7 @@ export function describeCodemodeMcpTool(ctx, scope, excludedNames = new Set(), {
 }
 
 export async function callCodemodeMcpTool(ctx, toolArgs, caller, signal, excludedNames = new Set(), { attachCodemodeTrace, scope = caller, external = false, cwd } = {}) {
-  const bridge = getCodemodeBridge()
+  const bridge = getCodemodeBridge(ctx, scope)
   if (!bridge) return errorToolResult('DSH codemode is unavailable (enable dsh-pi-tools).')
   const args = isPlainObject(toolArgs) ? toolArgs : {}
   const code = typeof args.code === 'string' ? args.code : ''
@@ -1014,6 +1050,8 @@ export async function callCodemodeMcpTool(ctx, toolArgs, caller, signal, exclude
   const externalTools = collectCodemodeExternalTools(ctx, scope, excludedNames, { external })
   const trace = typeof attachCodemodeTrace === 'function' ? attachCodemodeTrace(code) : undefined
   return bridge.execute({
+    ctx,
+    scope,
     code,
     caller,
     externalTools,
@@ -1202,7 +1240,7 @@ export async function callProxyMcpTool(ctx, toolName, toolArgs, caller, signal, 
     const targetTool = typeof args.tool === 'string' ? args.tool.trim() : ''
     if (!server || !targetTool) return errorToolResult('Both "server" and "tool" are required.')
     if (server === MCP_PROXY_SERVER_NAME) {
-      if (targetTool === CODEMODE_TOOL_NAME && allowCodemode && hasCodemodeBridge()) {
+      if (targetTool === CODEMODE_TOOL_NAME && allowCodemode && hasCodemodeBridge(ctx, scope)) {
         const parsedArgs = parseProxyArguments(args.arguments)
         if (!parsedArgs.ok) return errorToolResult(parsedArgs.error)
         return callCodemodeMcpTool(ctx, parsedArgs.value, caller, signal, excludedNames, { attachCodemodeTrace, scope, external, cwd })
@@ -1222,11 +1260,11 @@ export async function callProxyMcpTool(ctx, toolName, toolArgs, caller, signal, 
     }
   }
 
-  if (toolName === CODEMODE_TOOL_NAME && allowCodemode && hasCodemodeBridge()) {
+  if (toolName === CODEMODE_TOOL_NAME && allowCodemode && hasCodemodeBridge(ctx, scope)) {
     return callCodemodeMcpTool(ctx, args, caller, signal, excludedNames, { attachCodemodeTrace, scope, external, cwd })
   }
 
-  const availableTools = allowCodemode && hasCodemodeBridge()
+  const availableTools = allowCodemode && hasCodemodeBridge(ctx, scope)
     ? 'list_tools, get_tool_schema, call_tool, codemode'
     : 'list_tools, get_tool_schema, call_tool'
   throw new RpcError(`Unknown dsh_mcp tool "${String(toolName)}". Available: ${availableTools}.`, JSONRPC_INVALID_PARAMS_CODE)
@@ -1280,7 +1318,7 @@ export async function handleMcpBridgeRequest(ctx, message, {
 
   if (method === 'initialize') {
     const instructions = isProxy
-      ? buildProxyMcpInstructions(discoverDshMcpServers(ctx, scope, excludedNames, { external }), allowCodemode && hasCodemodeBridge())
+      ? buildProxyMcpInstructions(discoverDshMcpServers(ctx, scope, excludedNames, { external }), allowCodemode && hasCodemodeBridge(ctx, scope))
       : isCodemode
         ? CODEMODE_SERVER_INSTRUCTIONS
         : undefined
@@ -1294,7 +1332,7 @@ export async function handleMcpBridgeRequest(ctx, message, {
 
   if (method === 'server/discover') {
     const instructions = isProxy
-      ? buildProxyMcpInstructions(discoverDshMcpServers(ctx, scope, excludedNames, { external }), allowCodemode && hasCodemodeBridge())
+      ? buildProxyMcpInstructions(discoverDshMcpServers(ctx, scope, excludedNames, { external }), allowCodemode && hasCodemodeBridge(ctx, scope))
       : isCodemode
         ? CODEMODE_SERVER_INSTRUCTIONS
         : undefined

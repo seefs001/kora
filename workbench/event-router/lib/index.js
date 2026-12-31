@@ -34,6 +34,7 @@ import {
   isTriageEligibleEnvelope,
   listNonAcpCatalogModels,
   normalizeTriageModel,
+  TRIAGE_MODEL_TIMEOUT_MS,
   triageRouterEnvelope,
 } from './triage-model.js'
 import {
@@ -603,6 +604,14 @@ export async function apply(ctx, config = {}) {
       if (record) record.deskRoute = blocked
       return blocked
     }
+    if (
+      record?.guardReason === 'triage_model_noise'
+      || (record?.triage?.classification === 'noise' && record?.triage?.confidence === 'high')
+    ) {
+      const blocked = { attempted: false, queued: false, deskId: targetDeskId, delivery: null, grantIssued: false, grantMode: 'L3', reason: 'triage_model_noise' }
+      if (record) record.deskRoute = blocked
+      return blocked
+    }
 
     const finalEnv = guarded.envelope
     let { effectiveDelivery, downgradeReason, canMintL2 } = resolveDeskDelivery({
@@ -610,16 +619,23 @@ export async function apply(ctx, config = {}) {
       hop: finalEnv.hop, maxHop, hopLimitReached: guarded.hopLimitReached,
     })
 
-    if (
-      policy?.triageModel
+    if (record?.triage?.classification === 'routine_info' && record.triage.confidence === 'high') {
+      effectiveDelivery = 'inbox'
+      canMintL2 = false
+      downgradeReason = 'triage_model_routine_info'
+    } else if (
+      !record?.triageAttempted
+      && !record?.triage
+      && policy?.triageModel
       && isTriageEligibleEnvelope(finalEnv)
-      && (effectiveDelivery === 'wake_once' || canMintL2)
     ) {
       const triage = await triageRouterEnvelope(ctx, {
         modelSelection: policy.triageModel,
         envelope: finalEnv,
         ruleResult,
+        timeoutMs: TRIAGE_MODEL_TIMEOUT_MS,
       }).catch(() => null)
+      if (record) record.triageAttempted = true
       if (triage?.ok) {
         if (record) {
           record.triage = {
@@ -630,7 +646,19 @@ export async function apply(ctx, config = {}) {
             latencyMs: triage.latencyMs,
           }
         }
-        if ((triage.classification === 'noise' || triage.classification === 'routine_info') && triage.confidence === 'high') {
+        if (triage.classification === 'noise' && triage.confidence === 'high') {
+          const blocked = { attempted: false, queued: false, deskId: targetDeskId, delivery: null, grantIssued: false, grantMode: 'L3', reason: 'triage_model_noise' }
+          if (record) {
+            record.attention = 'silent'
+            record.suppressed = true
+            record.guardReason = 'triage_model_noise'
+            record.deskRoute = blocked
+          }
+          if (record?.eventId) cancelPendingBarkByEventOrNotice(record.eventId)
+          if (record?.noticeId) cancelPendingBarkByEventOrNotice(record.noticeId)
+          return blocked
+        }
+        if (triage.classification === 'routine_info' && triage.confidence === 'high') {
           effectiveDelivery = 'inbox'
           canMintL2 = false
           downgradeReason = `triage_model_${triage.classification}`
@@ -763,13 +791,137 @@ export async function apply(ctx, config = {}) {
     }
   }
 
+  const finalizeDelivery = ({
+    rawEnvelope,
+    finalEnv,
+    record,
+    ruleResult,
+    guarded,
+    rulesDoc,
+    options,
+    suppressedByFocus,
+    triage,
+  }) => {
+    if (closed) return null
+    if (triage?.ok) {
+      record.triage = {
+        classification: triage.classification,
+        confidence: triage.confidence,
+        ...(triage.summary ? { summary: triage.summary } : {}),
+        model: triage.model,
+        latencyMs: triage.latencyMs,
+      }
+    }
+
+    const isHighConfidenceNoise = triage?.ok === true
+      && triage.classification === 'noise'
+      && triage.confidence === 'high'
+    if (isHighConfidenceNoise) {
+      record.attention = 'silent'
+      record.suppressed = true
+      record.guardReason = 'triage_model_noise'
+      record.barkStatus = 'skipped'
+      record.barkNotified = false
+      record.webhookQueued = false
+      if (options.skipDeskRoute !== true && ruleResult.deskRoute) {
+        const defaultDesk = cleanStr(rulesDoc.policy?.defaultPaseoDeskId) || 'default'
+        record.deskRoute = {
+          attempted: false,
+          queued: false,
+          deskId: cleanStr(ruleResult.deskRoute.deskId) || defaultDesk,
+          delivery: null,
+          grantIssued: false,
+          grantMode: 'L3',
+          reason: 'triage_model_noise',
+        }
+      }
+      scheduleFsBroadcast('events')
+      return null
+    }
+
+    const isHighConfidenceRoutine = triage?.ok === true
+      && triage.classification === 'routine_info'
+      && triage.confidence === 'high'
+
+    let notice = null
+    if (guarded.reason === 'deduplicated') {
+      notice = noticeManager.mergeDeduplicated(rawEnvelope)
+      if (notice) {
+        record.noticeId = notice.id
+        record.noticeDelivery = notice.deliveryPolicy
+      }
+    } else if (!suppressedByFocus && guarded.reason !== 'grok_intermediate_suppressed' && guarded.reason !== 'rule_silent') {
+      notice = noticeManager.upsertFromEnvelope(finalEnv, {
+        ruleResult,
+        policy: rulesDoc.policy,
+        mode: loopGuard.getModeState().mode,
+        fallbackKey: alertKeyOf(finalEnv),
+      })
+      if (notice) {
+        record.noticeId = notice.id
+        record.noticeDelivery = notice.deliveryPolicy
+      }
+    } else if (suppressedByFocus) {
+      record.suppressedByFocus = true
+    }
+
+    if (finalEnv.attention === 'digest') {
+      pushBounded(digestQueue, record, MAX_DIGEST_ENTRIES)
+    } else if (finalEnv.attention === 'wake_owner' && !suppressedByFocus && !isHighConfidenceRoutine) {
+      const key = alertKeyOf(finalEnv)
+      removeAlert(key)
+      setBounded(activeAlerts, key, record, MAX_ACTIVE_ALERTS)
+    }
+
+    scheduleFsBroadcast('events')
+    if (guarded.deliverBark && !suppressedByFocus && !isHighConfidenceRoutine) {
+      emitBarkOwner(record, notice, options.barkSource)
+    } else if (suppressedByFocus || (guarded.deliverBark && isHighConfidenceRoutine)) {
+      record.barkStatus = 'skipped'
+      if (notice && isHighConfidenceRoutine) {
+        noticeManager.setBarkState(notice, { barkStatus: 'skipped', barkEtaAt: null })
+      }
+    }
+
+    if (guarded.deliverWebhook) {
+      let allowWebhook = true
+      if (guarded.webhookCooldownDeferred) {
+        const cd = loopGuard.checkEntityWebhookCooldown(entityKeyOf(finalEnv.entityRef))
+        if (!cd.allowed) {
+          allowWebhook = false
+          record.guardReason = 'entity_cooldown_exceeded'
+          if (finalEnv.attention !== 'wake_owner') record.attention = 'digest'
+        }
+      }
+      if (allowWebhook) {
+        const q = webhook.enqueue(finalEnv)
+        record.webhookQueued = q.queued === true
+      }
+    }
+
+    if (options.skipDeskRoute !== true && ruleResult.deskRoute) {
+      const task = Promise.resolve(deliverToDesk({ record, ruleResult, guarded })).catch(() => {})
+      pendingDeskDeliveries.add(task)
+      void task.finally(() => pendingDeskDeliveries.delete(task))
+      return task
+    }
+    return null
+  }
+
   function ingestEnvelopeWithMeta(rawEnvelope, options = {}) {
     if (closed) return null
     const now = Date.now()
     const rulesDoc = store.getRules()
     const stateDoc = store.getState(now)
     const ruleResult = evaluateRules(rawEnvelope, rulesDoc, stateDoc, now, { snoozesPruned: true })
-    const guarded = loopGuard.evaluate(rawEnvelope, ruleResult.attention)
+    const mayPreTriage = Boolean(
+      rulesDoc.policy?.triageModel
+      && isTriageEligibleEnvelope(rawEnvelope)
+      && !ruleResult.snoozedBy
+    )
+    const guarded = loopGuard.evaluate(rawEnvelope, ruleResult.attention, {
+      deferWebhookCooldown: mayPreTriage,
+    })
     const finalEnv = guarded.envelope
 
     if (ruleResult.matchedRuleId) {
@@ -800,59 +952,69 @@ export async function apply(ctx, config = {}) {
       runAutoExec(finalEnv)
     }
 
-    let notice = null
     const suppressedByFocus = guarded.reason !== 'deduplicated'
       && noticeManager.shouldSuppressForFocusedSession(finalEnv)
 
-    if (guarded.reason === 'deduplicated') {
-      notice = noticeManager.mergeDeduplicated(rawEnvelope)
-      if (notice) {
-        record.noticeId = notice.id
-        record.noticeDelivery = notice.deliveryPolicy
-      }
-    } else if (!suppressedByFocus && guarded.reason !== 'grok_intermediate_suppressed' && guarded.reason !== 'rule_silent') {
-      notice = noticeManager.upsertFromEnvelope(finalEnv, {
-        ruleResult,
-        policy: rulesDoc.policy,
-        mode: loopGuard.getModeState().mode,
-        fallbackKey: alertKeyOf(finalEnv),
-      })
-      if (notice) {
-        record.noticeId = notice.id
-        record.noticeDelivery = notice.deliveryPolicy
-      }
-    } else if (suppressedByFocus) {
-      record.suppressedByFocus = true
-    }
-
-    if (finalEnv.attention === 'digest') {
-      pushBounded(digestQueue, record, MAX_DIGEST_ENTRIES)
-    } else if (finalEnv.attention === 'wake_owner' && !suppressedByFocus) {
-      const key = alertKeyOf(finalEnv)
-      removeAlert(key)
-      setBounded(activeAlerts, key, record, MAX_ACTIVE_ALERTS)
-    }
-
     pushBounded(recentEvents, record, MAX_RECENT_EVENTS)
-    scheduleFsBroadcast('events')
-    if (guarded.deliverBark && !suppressedByFocus) {
-      emitBarkOwner(record, notice, options.barkSource)
-    } else if (suppressedByFocus) {
-      record.barkStatus = 'skipped'
+
+    const alreadyBlocked = guarded.reason === 'deduplicated'
+      || guarded.reason === 'grok_intermediate_suppressed'
+      || Boolean(ruleResult.snoozedBy)
+    const hasDeliveryOutput = (
+      (!suppressedByFocus && guarded.reason !== 'rule_silent')
+      || guarded.deliverWebhook
+      || Boolean(ruleResult.deskRoute)
+    )
+    const shouldPreTriage = Boolean(
+      rulesDoc.policy?.triageModel
+      && isTriageEligibleEnvelope(finalEnv)
+      && !alreadyBlocked
+      && hasDeliveryOutput
+    )
+
+    if (!shouldPreTriage) {
+      finalizeDelivery({
+        rawEnvelope,
+        finalEnv,
+        record,
+        ruleResult,
+        guarded,
+        rulesDoc,
+        options,
+        suppressedByFocus,
+        triage: null,
+      })
+      return { record, ruleResult, guarded, ready: null }
     }
 
-    if (guarded.deliverWebhook) {
-      const q = webhook.enqueue(finalEnv)
-      record.webhookQueued = q.queued === true
-    }
+    record.triagePending = true
+    const task = (async () => {
+      const triage = await triageRouterEnvelope(ctx, {
+        modelSelection: rulesDoc.policy.triageModel,
+        envelope: finalEnv,
+        ruleResult,
+        timeoutMs: TRIAGE_MODEL_TIMEOUT_MS,
+      }).catch(() => null)
+      delete record.triagePending
+      record.triageAttempted = true
+      if (closed) return
+      const deskTask = finalizeDelivery({
+        rawEnvelope,
+        finalEnv,
+        record,
+        ruleResult,
+        guarded,
+        rulesDoc,
+        options,
+        suppressedByFocus,
+        triage,
+      })
+      if (deskTask) await deskTask
+    })()
+    pendingDeskDeliveries.add(task)
+    void task.finally(() => pendingDeskDeliveries.delete(task))
 
-    if (options.skipDeskRoute !== true && ruleResult.deskRoute) {
-      const task = Promise.resolve(deliverToDesk({ record, ruleResult, guarded })).catch(() => {})
-      pendingDeskDeliveries.add(task)
-      void task.finally(() => pendingDeskDeliveries.delete(task))
-    }
-
-    return { record, ruleResult, guarded }
+    return { record, ruleResult, guarded, ready: task }
   }
 
   function ingestEnvelope(rawEnvelope, options = {}) {
@@ -1045,7 +1207,25 @@ export async function apply(ctx, config = {}) {
     ingestEnvelope(normalizeSessionLifecycleEvent('turn/ready', payload), { barkSource: payload })
   })
   lifecycle.on('turn/start', payload => {
-    ingestEnvelope(normalizeSessionLifecycleEvent('turn/start', payload))
+    const env = normalizeSessionLifecycleEvent('turn/start', payload)
+    const sid = cleanStr(payload?.sessionId || env.entityRef?.sessionId)
+    let linkedTaskId = null
+    if (sid) {
+      try {
+        const state = resolveBridges(ctx).taskBoard?.getState?.()
+        if (state && typeof state.then !== 'function' && Array.isArray(state.tasks)) {
+          const task = state.tasks.find(
+            t => t?.primarySessionId === sid || (Array.isArray(t?.sessionIds) && t.sessionIds.includes(sid)),
+          )
+          if (task) linkedTaskId = cleanStr(task.id) || null
+        }
+      } catch {}
+    }
+    ingestEnvelope(
+      linkedTaskId
+        ? { ...env, entityRef: { ...env.entityRef, taskId: linkedTaskId } }
+        : env,
+    )
   })
   lifecycle.on('agent/disposed', ({ sessionId, reapingToCold }) => {
     if (reapingToCold) return
@@ -1178,6 +1358,7 @@ export async function apply(ctx, config = {}) {
   const eventRouterService = {
     version: 1,
     getState: buildPublicState,
+    getPolicy: () => store.getRules().policy,
     setMode,
     ingestEnvelope,
     consumeDispatchGrant: (token, opts) => loopGuard.consumeDispatchGrant(token, opts),

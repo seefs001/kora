@@ -25,7 +25,7 @@ const (
 	memoryLimit           = 16 << 20
 )
 
-var emptyResetResult = json.RawMessage(`{"tree":null,"stateCount":0,"dirty":false,"warnings":[],"intents":[]}`)
+var emptyResetResult = json.RawMessage(`{"tree":null,"stateCount":0,"state":[],"dirty":false,"warnings":[],"intents":[]}`)
 
 type requestFrame struct {
 	ID          int64           `json:"id"`
@@ -36,6 +36,8 @@ type requestFrame struct {
 	Code        string          `json:"code"`
 	HandlerID   string          `json:"handlerId"`
 	Value       json.RawMessage `json:"value"`
+	State       json.RawMessage `json:"state,omitempty"`
+	Dirty       *bool           `json:"dirty,omitempty"`
 	Seq         *int64          `json:"seq,omitempty"`
 	Repaired    bool            `json:"repaired,omitempty"`
 }
@@ -446,7 +448,16 @@ func (m *manager) runOp(inst *liveInst, req requestFrame, ctrl *opControl) respo
 			if err != nil {
 				return err
 			}
-			res, callErr = rt.CallFunction(inst.updateFn, inst.apiObj, fn, js.Bool(req.Repaired))
+			if len(req.State) > 0 && string(req.State) != "null" && string(req.State) != "undefined" {
+				stateVal, err := rt.ParseJSON(req.State)
+				if err != nil {
+					return err
+				}
+				dirtyVal := js.Bool(req.Dirty != nil && *req.Dirty)
+				res, callErr = rt.CallFunction(inst.updateFn, inst.apiObj, fn, js.Bool(req.Repaired), stateVal, dirtyVal)
+			} else {
+				res, callErr = rt.CallFunction(inst.updateFn, inst.apiObj, fn, js.Bool(req.Repaired))
+			}
 		case "event":
 			val := js.Undefined()
 			if len(req.Value) > 0 && string(req.Value) != "undefined" {

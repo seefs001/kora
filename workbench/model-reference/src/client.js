@@ -5,63 +5,6 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const NS = 'model-reference'
     const SOURCE = 'model-reference'
-    const HASH_HOST_ID = 'model-reference'
-
-    function hashMenuBus() {
-      if (typeof window === 'undefined') return null
-      if (!window.__DSH_HASH_MENU__) {
-        const sources = new Map()
-        const listeners = new Set()
-        const hosts = new Set()
-        let rev = 0
-        const emit = () => { rev += 1; listeners.forEach(fn => fn()) }
-        window.__DSH_HASH_MENU__ = {
-          version: 2,
-          register(source) {
-            sources.set(source.id, source)
-            emit()
-            return () => {
-              if (sources.get(source.id) === source) {
-                sources.delete(source.id)
-                emit()
-              }
-            }
-          },
-          registerHost(hostId) {
-            hosts.add(hostId)
-            emit()
-            return () => {
-              hosts.delete(hostId)
-              emit()
-            }
-          },
-          isActiveHost(hostId) {
-            return hosts.values().next().value === hostId
-          },
-          listSources() {
-            return [...sources.values()].toSorted((a, b) => (a.order ?? 100) - (b.order ?? 100) || a.id.localeCompare(b.id))
-          },
-          subscribe(fn) {
-            listeners.add(fn)
-            return () => listeners.delete(fn)
-          },
-          getSnapshot() { return rev },
-        }
-      }
-      return window.__DSH_HASH_MENU__
-    }
-
-    function detectHash(card) {
-      const sel = typeof window !== 'undefined' ? window.getSelection?.() : null
-      if (!card || !sel || sel.rangeCount === 0 || !sel.isCollapsed || sel.anchorOffset <= 0) return null
-      const node = sel.anchorNode
-      if (!node || node.nodeType !== 3) return null
-      const text = node.textContent ?? ''
-      if (!text.includes('#') || !card.contains(node)) return null
-      const m = /(^|\s)#([^\s#]*)$/u.exec(text.slice(0, sel.anchorOffset))
-      if (!m || /^\d/u.test(m[2])) return null
-      return { query: m[2], length: m[2].length + 1 }
-    }
 
     function tokenMatcher(query) {
       const parts = query.toLowerCase().split(/[\s/]+/u).filter(Boolean)
@@ -131,6 +74,7 @@ window.__ModuleLoader__.load({
 
     const prefs = {
       state: { efforts: {}, tiers: {}, fastProviders: [] },
+      loadedAt: 0,
       listeners: new Set(),
       get: () => prefs.state,
       subscribe(fn) { prefs.listeners.add(fn); return () => prefs.listeners.delete(fn) },
@@ -142,10 +86,14 @@ window.__ModuleLoader__.load({
         } catch {}
         return prefs.state.efforts
       },
-      refresh() {
+      async refresh() {
         const json = path => fetch(path, { headers: { accept: 'application/json' } }).then(r => r.ok ? r.json() : null).catch(() => null)
-        prefs.loadEfforts()
-        json('service-tier/state').then(d => { if (d) prefs.set({ tiers: d.tiers ?? {}, fastProviders: d.responsesProviders ?? [] }) })
+        const [, tierData] = await Promise.all([
+          prefs.loadEfforts(),
+          json('service-tier/state'),
+        ])
+        if (tierData) prefs.set({ tiers: tierData.tiers ?? {}, fastProviders: tierData.responsesProviders ?? [] })
+        prefs.loadedAt = Date.now()
       },
     }
 
@@ -177,21 +125,6 @@ window.__ModuleLoader__.load({
       return { ...selection, reasoningEffort: effort }
     }
 
-    // external: Both host model pickers call ModelDirectory.select directly.
-    function installEffortMemory(ModelDirectory) {
-      const original = ModelDirectory.prototype.select
-      async function select(selection) {
-        const state = this.store.getSnapshot()
-        const sameModel = state.current?.provider === selection.provider && state.current.model === selection.model
-        const efforts = sameModel ? prefs.state.efforts : await prefs.loadEfforts()
-        return original.call(this, restoreEffort(selection, state, efforts))
-      }
-      ModelDirectory.prototype.select = select
-      return () => {
-        if (ModelDirectory.prototype.select === select) ModelDirectory.prototype.select = original
-      }
-    }
-
     function isGenericModelName(name) {
       return /^(?:cli\s+)?default$/iu.test(String(name ?? '').trim())
     }
@@ -215,40 +148,37 @@ window.__ModuleLoader__.load({
       return { name, desc: qualify ? '' : provider, meta, label: [`#${name}`, meta].filter(Boolean).join(' · ') }
     }
 
-    const ModelGlyph = () => h('svg', {
-      viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none', stroke: 'currentColor',
+    const ModelGlyph = ({ size = 14 }) => h('svg', {
+      viewBox: '0 0 16 16', width: size, height: size, fill: 'none', stroke: 'currentColor',
       strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
       style: { display: 'block', margin: 'auto' },
     },
     h('path', { d: 'M8 1.9 13.3 5v6L8 14.1 2.7 11V5z' }),
     h('path', { d: 'M8 8 13.3 5M8 8v6.1M8 8 2.7 5' }))
 
-
     return {
       inject: ['slots', 'locale', 'modelDirectories', 'inputTriggers', 'sessions', 'uiConversation'],
       apply(ctx) {
-        const { ModelDirectory } = require('@deepseek-ai/dsh-client-ui-model-selection')
-        ctx.effect(() => installEffortMemory(ModelDirectory), 'model-reference: restore model efforts')
+        ctx.effect(() => {
+          if (typeof ctx.modelDirectories?.registerSelectionHook !== 'function') return undefined
+          return ctx.modelDirectories.registerSelectionHook(async (selection, { state }) => {
+            const sameModel = state.current?.provider === selection.provider && state.current.model === selection.model
+            const efforts = sameModel ? prefs.state.efforts : await prefs.loadEfforts()
+            return restoreEffort(selection, state, efforts)
+          })
+        }, 'model-reference: restore model efforts')
         ctx.effect(() => ctx.locale.register(NS, 'en', { title: 'Reference a model', aria: 'Models', fast: 'Fast', ultrafast: 'Ultra-fast' }), 'model-reference: en')
         ctx.effect(() => ctx.locale.register(NS, 'zh', { title: '引用模型', aria: '模型', fast: '快速', ultrafast: '极速' }), 'model-reference: zh')
         const t = ctx.locale.bind(NS)
 
-        ctx.effect(() => ctx.inputTriggers.registerSource({
-          trigger: '@', name: SOURCE, showGroupTitle: false, order: 1000,
-          candidates: async () => [],
-          onPick: () => undefined,
-          codec: { clipboardText: ref => serialize(ref), serialize: ref => Promise.resolve(serialize(ref)) },
-        }), 'model-reference: codec source')
-
-        const { ReferenceChip, MenuSurface, useAnchoredMaxHeight, IconSparkleRegular } = require('@deepseek-ai/dsh-client-ui-primitives')
-        const fallbackMaxHeight = () => 0
-        const useMenuMaxHeight = typeof useAnchoredMaxHeight === 'function' ? useAnchoredMaxHeight : fallbackMaxHeight
+        const { ReferenceChip, IconSparkleRegular } = require('@deepseek-ai/dsh-client-ui-primitives')
         ctx.slots.inject('conversation.input.reference.icon', () => ctx.slots.register({
           name: 'conversation.input.reference.icon', key: SOURCE,
         }, function DraftModelReferenceIcon({ size, className }) {
           return IconSparkleRegular ? h(IconSparkleRegular, { size, className, 'aria-hidden': true }) : null
         }))
         ctx.effect(() => ctx.uiConversation.userText.register(sentRule), 'model-reference: userText rule')
+
         function SentModelReference({ node, raw, directory }) {
           React.useSyncExternalStore(fn => ctx.locale.subscribe(fn), () => ctx.locale.getSnapshot())
           const groups = React.useSyncExternalStore(
@@ -261,6 +191,7 @@ window.__ModuleLoader__.load({
           const label = chipLabel(node.data, groups, t)
           return h(ReferenceChip, { label, title: `${label}\n${raw}` })
         }
+
         ctx.slots.inject('conversation.user.text.node', () => ctx.slots.register({
           name: 'conversation.user.text.node', key: 'model', priority: 100,
           inject: sessionId => {
@@ -273,305 +204,67 @@ window.__ModuleLoader__.load({
         const directoryFor = sessionId => {
           try { return ctx.modelDirectories.directoryFor(sessionId) } catch { return null }
         }
-        const bus = hashMenuBus()
-        if (bus) {
-          ctx.effect(() => bus.registerHost(HASH_HOST_ID), 'model-reference: hash menu host')
-          ctx.effect(() => bus.register({
-            id: 'models',
-            order: 20,
-            title: () => t('title'),
-            onOpen(sessionId) {
-              prefs.refresh()
-              const directory = directoryFor(sessionId)
-              const s = directory?.store.getSnapshot()
-              if (s && s.groups.length === 0 && s.status !== 'loading') directory.load().catch(() => {})
-            },
-            subscribe(sessionId, listener) {
-              const directory = directoryFor(sessionId)
-              const offs = [
-                prefs.subscribe(listener),
-                ctx.locale.subscribe(listener),
-                directory ? directory.store.subscribe(listener) : null,
-              ].filter(Boolean)
-              return () => { for (const off of offs) off() }
-            },
-            getItems(sessionId, query) {
-              const dir = directoryFor(sessionId)?.store.getSnapshot()
-              if (!dir) return []
-              const p = prefs.get()
-              const counts = modelNameCounts(dir.groups)
-              return match(dir.groups, query).map(it => {
-                const decorated = decorate(it, p, dir.current)
-                const labels = formatModelLabels(decorated, counts, t)
-                return {
-                  key: `model:${decorated.provider}/${decorated.model}`,
-                  prefix: h(ModelGlyph),
-                  name: labels.name,
-                  meta: labels.meta,
-                  desc: labels.desc,
-                  raw: { ...decorated, label: labels.label },
-                }
-              })
-            },
-            pick(item, { sessionId, span, inputActions }) {
-              const { ref, label } = item
-              const serialized = serialize(ref)
-              const reference = { source: SOURCE, ref, label, clipboardText: serialized }
-              const actx = ctx.sessions.scope(sessionId)
-              const ok = actx?.bail(actx, 'slash/input-insert-reference', { reference, span }) === true
-              if (!ok) inputActions.insertText(`${serialized} `, span)
-            },
-          }), 'model-reference: hash menu source')
-        }
 
-        function HashMenuBody({ sessionId, useInput, inputActions, bus: activeBus, busRev }) {
-          const localeSnap = React.useSyncExternalStore(fn => ctx.locale.subscribe(fn), () => ctx.locale.getSnapshot())
-          const listId = React.useId()
-          const draftRev = useInput(s => s.draftRev)
-          const phase = useInput(s => s.phase)
-          const anchorRef = React.useRef(null)
-          const cardRef = React.useRef(null)
-          const menuRef = React.useRef(null)
-          const frameRef = React.useRef(0)
-          const [hit, setHit] = React.useState(null)
-          const openRef = React.useRef(false)
-          openRef.current = hit !== null
-          const [index, setIndex] = React.useState(0)
-          const [sourceTick, setSourceTick] = React.useState(0)
-          const dismissed = React.useRef(null)
-
-          const card = React.useCallback(() => {
-            if (cardRef.current?.isConnected) return cardRef.current
-            const next = anchorRef.current?.closest('[data-composer-card]') ?? null
-            cardRef.current = next
-            return next
-          }, [])
-          React.useLayoutEffect(() => {
-            cardRef.current = anchorRef.current?.closest('[data-composer-card]') ?? null
-          }, [])
-          const recompute = React.useCallback(() => {
-            frameRef.current = 0
-            if (phase !== 'plain' && phase !== 'claimed') { setHit(null); return }
-            if (typeof document !== 'undefined' && document.querySelector('[role="dialog"][aria-modal="true"]')) { setHit(null); return }
-            const found = detectHash(card())
-            if (!found) { dismissed.current = null; setHit(null); return }
-            if (dismissed.current === found.query) { setHit(null); return }
-            setHit(prev => prev && prev.query === found.query && prev.length === found.length ? prev : found)
-          }, [phase, card])
-          const scheduleRecompute = React.useCallback(() => {
-            if (frameRef.current) return
-            frameRef.current = requestAnimationFrame(recompute)
-          }, [recompute])
-          React.useEffect(() => {
-            scheduleRecompute()
-          }, [scheduleRecompute, draftRev])
-          React.useEffect(() => {
-            const onSelectionChange = () => {
-              if (!openRef.current) {
-                const c = card()
-                const active = typeof document !== 'undefined' ? document.activeElement : null
-                if (!c || !active || !c.contains(active)) return
-              }
-              scheduleRecompute()
-            }
-            document.addEventListener('selectionchange', onSelectionChange)
-            return () => {
-              document.removeEventListener('selectionchange', onSelectionChange)
-              if (frameRef.current) { cancelAnimationFrame(frameRef.current); frameRef.current = 0 }
-            }
-          }, [card, scheduleRecompute])
-
-          const open = hit !== null
-          const sources = React.useMemo(() => activeBus.listSources(), [activeBus, busRev])
-          React.useEffect(() => {
-            if (!open) return undefined
-            const bump = () => setSourceTick(n => n + 1)
-            const offs = sources.map(src => {
-              src.onOpen?.(sessionId)
-              return src.subscribe?.(sessionId, bump)
-            }).filter(Boolean)
-            return () => { for (const off of offs) off() }
-          }, [open, sources, sessionId])
-
-          const { sections, flat } = React.useMemo(() => {
-            if (!open) return { sections: [], flat: [] }
-            const nextSections = []
-            const nextFlat = []
-            for (const source of sources) {
-              const items = source.getItems(sessionId, hit.query)
-              if (!items.length) continue
-              const mapped = items.map(item => {
-                const entry = { source, item, flatIndex: nextFlat.length }
-                nextFlat.push(entry)
-                return entry
-              })
-              nextSections.push({ id: source.id, title: source.title(), items: mapped })
-            }
-            return { sections: nextSections, flat: nextFlat }
-          }, [open, sources, sessionId, hit, sourceTick, localeSnap])
-
-          React.useEffect(() => { setIndex(0) }, [hit?.query])
-          const visible = open && flat.length > 0
-          const activeIndex = visible ? Math.min(index, flat.length - 1) : 0
-          const maxHeight = useMenuMaxHeight(menuRef, 320, visible ? `${flat.length}:${draftRev}` : null, 56)
-
-          const pick = React.useCallback(entry => {
-            if (!hit || !entry) return
-            const caret = inputActions.captureInsertion()
-            const span = { start: caret.end - hit.length, end: caret.end, draftRev: caret.draftRev }
-            entry.source.pick(entry.item.raw, { sessionId, span, inputActions })
-            setHit(null)
-          }, [hit, inputActions, sessionId])
-
-          const dismiss = React.useCallback(() => {
-            if (hit) dismissed.current = hit.query
-            setHit(null)
-          }, [hit])
-
-          React.useEffect(() => {
-            if (!visible) return undefined
-            const hasModalDialog = () => typeof document !== 'undefined' && Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'))
-            if (hasModalDialog()) { dismiss(); return undefined }
-            const checkModal = () => {
-              if (hasModalDialog()) dismiss()
-            }
-            const onKey = ev => {
-              if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return
-              if (hasModalDialog()) { dismiss(); return }
-              if (ev.key === 'Escape') {
-                dismiss()
-                ev.preventDefault()
-                ev.stopPropagation()
-                ev.stopImmediatePropagation()
-                return
-              }
-              const c = card()
-              const target = ev.target
-              if (!c || !(target instanceof Node) || !c.contains(target)) {
-                queueMicrotask(checkModal)
-                return
-              }
-              const inEditable = target instanceof HTMLElement
-                && (target.isContentEditable || Boolean(target.closest('input, textarea, [contenteditable="true"], .ProseMirror')))
-              if (!inEditable) {
-                queueMicrotask(checkModal)
-                return
-              }
-              if (target.closest('[data-composer-composing]')) return
-              let handled = true
-              if (ev.key === 'ArrowDown') setIndex(i => (i + 1) % flat.length)
-              else if (ev.key === 'ArrowUp') setIndex(i => (i - 1 + flat.length) % flat.length)
-              else if (ev.key === 'Tab' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
-                if (ev.shiftKey) dismiss()
-                else if (!ev.repeat) pick(flat[Math.min(index, flat.length - 1)])
-              } else if (ev.key === 'Enter' && !ev.shiftKey && !ev.altKey && !ev.getModifierState?.('AltGraph') && !(ev.ctrlKey && ev.metaKey)) {
-                if (!ev.repeat) pick(flat[Math.min(index, flat.length - 1)])
-              } else handled = false
-              if (handled) { ev.preventDefault(); ev.stopPropagation(); ev.stopImmediatePropagation() }
-              else queueMicrotask(checkModal)
-            }
-            const onDown = ev => {
-              if (!(ev.target instanceof Node)) return
-              if (menuRef.current?.contains(ev.target)) return
-              const c = card()
-              if (c?.contains(ev.target)) {
-                if (typeof Element !== 'undefined' && ev.target instanceof Element && ev.target.closest('button, [role="button"]')) dismiss()
-                return
-              }
-              dismiss()
-            }
-            const onFocusIn = ev => {
-              if (typeof Element !== 'undefined' && ev.target instanceof Element && ev.target.closest('[role="dialog"][aria-modal="true"]')) {
-                dismiss()
-                return
-              }
-              checkModal()
-            }
-            const onClick = () => {
-              queueMicrotask(checkModal)
-            }
-            window.addEventListener('keydown', onKey, true)
-            document.addEventListener('pointerdown', onDown, true)
-            document.addEventListener('focusin', onFocusIn, true)
-            document.addEventListener('click', onClick, true)
-            return () => {
-              window.removeEventListener('keydown', onKey, true)
-              document.removeEventListener('pointerdown', onDown, true)
-              document.removeEventListener('focusin', onFocusIn, true)
-              document.removeEventListener('click', onClick, true)
-            }
-          }, [visible, flat, index, pick, dismiss, card])
-
-          React.useEffect(() => {
-            if (visible) document.getElementById(`${listId}-opt-${activeIndex}`)?.scrollIntoView({ block: 'nearest' })
-          }, [visible, activeIndex, listId])
-
-          const menuBody = h('div', {
-            className: 'mh-viewport', role: 'listbox', 'aria-label': t('aria'), 'aria-activedescendant': `${listId}-opt-${activeIndex}`,
-          },
-          sections.map(sec => h(React.Fragment, { key: sec.id },
-            h('div', { className: 'mh-title', role: 'presentation' }, sec.title),
-            sec.items.map(entry => {
-              const it = entry.item
-              const i = entry.flatIndex
-              return h('button', {
-                key: it.key, id: `${listId}-opt-${i}`, type: 'button', role: 'option', tabIndex: -1,
-                className: 'mh-item', 'aria-selected': i === activeIndex,
-                onMouseDown: ev => { ev.preventDefault() },
-                onClick: () => pick(entry),
-                onMouseMove: i === activeIndex ? undefined : () => setIndex(i),
-              },
-              h('span', { className: 'mh-hash', 'aria-hidden': true }, it.prefix ?? '#'),
-              h('span', { className: 'mh-name', title: it.name }, it.name),
-              it.meta ? h('span', { className: 'mh-meta' }, it.meta) : null,
-              it.desc ? h('span', { className: 'mh-desc', title: it.desc }, it.desc) : null)
-            }))))
-          const menuStyle = maxHeight > 0 ? { maxHeight } : undefined
-          return h(React.Fragment, null,
-            h('span', { ref: anchorRef, className: 'mh-anchor' }),
-            visible
-              ? (MenuSurface
-                ? h(MenuSurface, { ref: menuRef, className: 'mh-menu', style: menuStyle }, menuBody)
-                : h('div', { ref: menuRef, className: 'mh-menu is-fallback', style: menuStyle }, menuBody))
-              : null)
-        }
-
-        function HashMenu(props) {
-          const activeBus = hashMenuBus()
-          const busRev = React.useSyncExternalStore(
-            fn => activeBus ? activeBus.subscribe(fn) : () => {},
-            () => activeBus ? activeBus.getSnapshot() : 0)
-          if (!activeBus || !activeBus.isActiveHost(HASH_HOST_ID)) return null
-          return h(HashMenuBody, { ...props, bus: activeBus, busRev })
-        }
-
-        ctx.slots.inject('conversation.input.overlay', () => ctx.slots.register({
-          name: 'conversation.input.overlay', id: 'model-reference', order: 1000,
+        ctx.effect(() => ctx.inputTriggers.registerSource({
+          trigger: '#',
+          name: SOURCE,
           label: () => t('title'),
-          inject: sessionId => ({ sessionId }),
-        }, HashMenu))
+          order: 20,
+          warm(session) {
+            void prefs.refresh()
+            const directory = directoryFor(session.sessionId)
+            const snap = directory?.store.getSnapshot()
+            if (snap && snap.groups.length === 0 && snap.status !== 'loading') directory.load().catch(() => {})
+          },
+          async candidates(session, { query }) {
+            const directory = directoryFor(session.sessionId)
+            if (!directory) return []
+            const tasks = []
+            if (Date.now() - prefs.loadedAt > 5000) tasks.push(prefs.refresh())
+            let dir = directory.store.getSnapshot()
+            if (dir.groups.length === 0) {
+              tasks.push(directory.load().then(next => { dir = next }).catch(() => {}))
+            }
+            if (tasks.length > 0) await Promise.all(tasks)
+            dir = directory.store.getSnapshot()
+            if (!dir.groups.length) return []
+            const p = prefs.get()
+            const counts = modelNameCounts(dir.groups)
+            return match(dir.groups, query).map(it => {
+              const decorated = decorate(it, p, dir.current)
+              const labels = formatModelLabels(decorated, counts, t)
+              return {
+                name: labels.name,
+                label: labels.name,
+                ...(labels.meta ? { hint: labels.meta } : {}),
+                ...(labels.desc ? { description: labels.desc } : {}),
+                icon: ModelGlyph,
+                value: JSON.stringify({ ref: decorated.ref, label: labels.label }),
+              }
+            })
+          },
+          onPick({ candidate }) {
+            if (!candidate?.value) return undefined
+            try {
+              const { ref, label } = JSON.parse(candidate.value)
+              if (typeof ref !== 'string' || !ref) return undefined
+              return { insert: { source: SOURCE, ref, label: label || serialize(ref), clipboardText: serialize(ref) } }
+            } catch {
+              return undefined
+            }
+          },
+          codec: {
+            clipboardText: ref => serialize(ref),
+            serialize: ref => Promise.resolve(serialize(ref)),
+          },
+        }), 'model-reference: # trigger source')
       },
-      _internal: { parseRef, serialize, sentRule, chipLabel, match, decorate, restoreEffort, installEffortMemory },
+      _internal: { parseRef, serialize, sentRule, chipLabel, match, decorate, restoreEffort },
     }
   },
   meta: () => ({
     stylesheets: {
       'client.css': { text: () => `
-.mh-anchor{display:none}
-.mh-menu{position:absolute;left:0;right:0;bottom:calc(100% + 4px);z-index:95;box-sizing:border-box;display:flex;flex-direction:column;max-height:min(320px,45dvh);overflow:hidden;padding:4px;border-radius:var(--dsw-radius-lg,12px);box-shadow:var(--dsw-elevation-prominent);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1)}
-.mh-menu.is-fallback{background:var(--dsw-specific-menu);-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter);backdrop-filter:var(--dsw-menu-backdrop-filter)}
-.mh-viewport{display:flex;flex-direction:column;min-height:0;overflow-y:auto;overscroll-behavior:contain}
-@media (max-width:768px),(pointer:coarse){.mh-menu.is-fallback{background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-base));backdrop-filter:none;-webkit-backdrop-filter:none}}
-@media (pointer:coarse){.mh-item{min-height:36px}}
-.mh-title{padding:5px 8px 2px;font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary)}
-.mh-title:not(:first-child){margin-top:4px;padding-top:7px;border-top:.5px solid var(--dsw-alias-border-l1)}
-.mh-item{display:flex;align-items:center;gap:6px;width:100%;min-height:34px;padding:6px 8px;border:0;border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px;text-align:left;cursor:pointer}
-.mh-item:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}
-.mh-item[aria-selected=true]{background:var(--dsw-alias-interactive-bg-hover)}
-.mh-hash,.mh-menu .mh-hash{flex:none;display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;font-size:13px;line-height:1;color:var(--dsw-alias-menu-icon)}
-.mh-name{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mh-meta{flex:none;display:inline-flex;align-items:center;gap:4px;font-size:12px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-tertiary)}
-.mh-desc{flex:0 1 auto;min-width:0;max-width:45%;margin-left:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;font-size:12px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-tertiary)}
 [data-composer-card] [data-composer-chip="model-reference"]>span[title^="#"]>span[aria-hidden="true"]:first-child{display:none}
 ` },
     },

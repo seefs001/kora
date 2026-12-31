@@ -29,6 +29,11 @@ export const CHIEF_OF_STAFF_BRIDGE_KEY = Symbol.for('dsh-plugins.chief-of-staff.
 export const TASK_BOARD_BRIDGE_KEY = Symbol.for('dsh-plugins.task-board.v1')
 export const ARTIFACTS_BRIDGE_KEY = Symbol.for('dsh-plugins.artifacts.v1')
 
+/** Canonical Herdr screen snapshot filename matching `workbench/herdr/lib/fs-projection.js`. */
+export function safeTerminalFileName(addr) {
+  return `${safePathSegment(String(addr ?? '').replace(/\//g, '__'), 'terminal')}.txt`
+}
+
 const ALWAYS_L3_OPS = new Set([
   'git_commit',
   'git_push',
@@ -391,6 +396,14 @@ export function createFacade(ctx, router) {
       taskId: linkedTaskId || null,
       artifactId,
       entityKey: `${proposalRef.kind}:${proposalRef.id}`,
+      entityRef: {
+        kind: artifactId ? 'artifact' : 'proposal',
+        ...(artifactId ? { sessionId: callerSessionId } : {}),
+        id: proposalRef.id,
+        identifier: displayTarget || op,
+        taskId: linkedTaskId || null,
+        ...(artifactId ? { artifactId } : {}),
+      },
     })
 
     const env = createEnvelope({
@@ -688,11 +701,16 @@ export function createFacade(ctx, router) {
       let screenTail = ''
       const targetAddr = cleanStr(hit?.address || liveAtt?.address || ref)
       if (targetAddr) {
-        try {
-          const safeAddr = safePathSegment(targetAddr)
-          const screenPath = await assertRealpathWithin(herdrRoRoot, join(herdrRoRoot, 'screens', `${safeAddr}.txt`))
-          screenTail = await readTextTailSafe(screenPath, 2000)
-        } catch {}
+        const canonicalName = safeTerminalFileName(targetAddr)
+        const legacyName = `${safePathSegment(targetAddr, 'terminal')}.txt`
+        const candidates = canonicalName === legacyName ? [canonicalName] : [canonicalName, legacyName]
+        for (const fileName of candidates) {
+          try {
+            const screenPath = await assertRealpathWithin(herdrRoRoot, join(herdrRoRoot, 'screens', fileName))
+            screenTail = await readTextTailSafe(screenPath, 2000)
+            if (screenTail) break
+          } catch {}
+        }
       }
       if (!hit && !liveAtt) {
         return { ok: false, error: 'not_found', message: `Herdr terminal "${ref}" not found`, recentEvents, redacted: true }
@@ -740,6 +758,94 @@ export function createFacade(ctx, router) {
     return executeAct(action, exec)
   }
 
+  const buildActionEntityRef = ({ op, target, params, dispatch, callerSessionId, requestedDeskId }) => {
+    const taskId = cleanStr(dispatch?.taskId || params.taskId || params.task) || null
+    const sessionId = cleanStr(params.sessionId || dispatch?.task?.primarySessionId) || null
+    const artifactId = cleanStr(params.artifactId) || null
+    if (op === 'append_note') {
+      const taskRef = target || taskId
+      return taskRef ? { kind: 'task', id: taskRef, taskId: taskRef, identifier: taskRef } : null
+    }
+    if (op === 'ack_alert') {
+      const ackTarget = target || cleanStr(params.alertId || params.sessionId || params.eventId)
+      return ackTarget
+        ? { kind: 'alert', id: ackTarget, identifier: ackTarget, ...(sessionId ? { sessionId } : {}) }
+        : null
+    }
+    if (op === 'emit_notice') {
+      const sid = sessionId || cleanStr(callerSessionId) || null
+      const id = artifactId || taskId || sid || target || null
+      if (!id) return null
+      return {
+        kind: artifactId ? 'artifact' : (taskId ? 'task' : (sid ? 'session' : 'notice')),
+        id,
+        ...(sid ? { sessionId: sid } : {}),
+        ...(taskId ? { taskId } : {}),
+        ...(artifactId ? { artifactId } : {}),
+      }
+    }
+    if (op === 'snooze_rule') {
+      const refId = cleanStr(params.entityId || params.ruleId || target) || null
+      return refId ? { kind: 'snooze', id: refId, identifier: refId } : null
+    }
+    if (op === 'set_router_mode') {
+      return { kind: 'system', id: 'router-mode' }
+    }
+    if (op === 'enqueue_desk_event') {
+      const runId = cleanStr(params.runId) || null
+      const deskTarget = cleanStr(params.deskId || requestedDeskId || target) || null
+      const id = runId || taskId || sessionId || deskTarget || null
+      if (!id) return null
+      return {
+        kind: runId ? 'run' : (taskId ? 'task' : 'desk_event'),
+        id,
+        ...(sessionId ? { sessionId } : {}),
+        ...(taskId ? { taskId } : {}),
+      }
+    }
+    if (op === 'create_task') {
+      const refId = taskId || target || null
+      return refId ? { kind: 'task', id: refId, taskId: refId } : null
+    }
+    if (op === 'dispatch_task') {
+      const id = cleanStr(dispatch?.taskId || target || params.taskId) || null
+      const ident = cleanStr(dispatch?.identifier || target) || null
+      if (!id && !ident && !sessionId) return null
+      return {
+        kind: 'task',
+        id: id || ident || sessionId,
+        ...(id ? { taskId: id } : {}),
+        ...(ident ? { identifier: ident } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      }
+    }
+    if (op === 'steer_worker') {
+      const steerSid = cleanStr(params.sessionId) || null
+      const steerTaskId = cleanStr(params.taskId || (!steerSid ? target : '')) || null
+      const id = steerSid || steerTaskId || target || null
+      if (!id) return null
+      return {
+        kind: steerSid ? 'session' : 'task',
+        id,
+        ...(steerSid ? { sessionId: steerSid } : {}),
+        ...(steerTaskId ? { taskId: steerTaskId } : {}),
+      }
+    }
+    if (op === 'run_routine') {
+      const routineId = cleanStr(target || params.routineId || params.id) || null
+      return routineId ? { kind: 'routine', id: routineId, identifier: routineId } : null
+    }
+    const fallbackId = taskId || sessionId || artifactId || target || null
+    if (!fallbackId) return null
+    return {
+      kind: artifactId ? 'artifact' : (sessionId && !taskId ? 'session' : 'task'),
+      id: fallbackId,
+      ...(taskId ? { taskId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      ...(artifactId ? { artifactId } : {}),
+    }
+  }
+
   const executeAct = async (action, exec, runWrite = write => write()) => {
     const { op, target, params, idempotencyKey, origin, correlationId, deskId, callerSessionId, hop } = action
     if (!op) {
@@ -762,7 +868,19 @@ export function createFacade(ctx, router) {
       : null
     if (dispatch?.error) return { ok: false, ...dispatch, correlationId }
     const effectiveDeskId = action.requestedDeskId || dispatch?.deskId || deskId
-    const effectiveHop = router.loopGuard.resolveIncomingHop({ hop, correlationId })
+    const actionEntityRef = buildActionEntityRef({
+      op,
+      target,
+      params,
+      dispatch,
+      callerSessionId,
+      requestedDeskId: action.requestedDeskId,
+    })
+    const effectiveHop = router.loopGuard.resolveIncomingHop({
+      hop,
+      correlationId,
+      entityRef: actionEntityRef,
+    })
     const mode = router.loopGuard.getModeState().mode
     const policy = router.store.getRules().policy
 
@@ -813,7 +931,14 @@ export function createFacade(ctx, router) {
         author: 'agent',
       }, 'L1')
       if (!reply.ok) return reply
-      router.loopGuard.registerCorrelation({ correlationId, hop: effectiveHop, origin, taskId: taskRef })
+      const noteEntityRef = { kind: 'task', id: taskRef, taskId: taskRef, identifier: taskRef }
+      router.loopGuard.registerCorrelation({
+        correlationId,
+        hop: effectiveHop,
+        origin,
+        taskId: taskRef,
+        entityRef: noteEntityRef,
+      })
       router.ingestEnvelope(createEnvelope({
         type: 'grok.act.executed',
         source: origin,
@@ -821,7 +946,7 @@ export function createFacade(ctx, router) {
         correlationId,
         hop: effectiveHop,
         attention: 'digest',
-        entityRef: { kind: 'task', id: taskRef, identifier: taskRef },
+        entityRef: noteEntityRef,
         discriminator: `append_note:${taskRef}`,
         summary: `${origin} appended note to ${taskRef}`,
         payload: { origin, op, target: taskRef },
@@ -1026,6 +1151,7 @@ export function createFacade(ctx, router) {
       if (!ingested) {
         return { ok: false, error: 'router_closed', message: 'event-router is not active', correlationId }
       }
+      if (ingested.ready) await ingested.ready
       const { record, ruleResult, guarded } = ingested
       if (guarded.reason === 'deduplicated') {
         return redactValue({
@@ -1047,6 +1173,17 @@ export function createFacade(ctx, router) {
           suppressed: true,
           reason: 'snoozed',
           snoozedBy: ruleResult.snoozedBy,
+          matchedRuleId: ruleResult.matchedRuleId,
+          correlationId,
+        })
+      }
+      if (record?.guardReason === 'triage_model_noise') {
+        return redactValue({
+          ok: true,
+          level: 'L1',
+          delivered: false,
+          suppressed: true,
+          reason: 'triage_model_noise',
           matchedRuleId: ruleResult.matchedRuleId,
           correlationId,
         })
@@ -1091,7 +1228,10 @@ export function createFacade(ctx, router) {
         correlationId,
         hop: effectiveHop,
         origin,
+        taskId: cleanStr(params.taskId) || null,
+        sessionId: cleanStr(params.sessionId) || null,
         entityKey: delivered.entryId ? `desk_event:${delivered.entryId}` : null,
+        entityRef: env.entityRef,
       })
       return redactValue({
         ok: true,
@@ -1147,7 +1287,14 @@ export function createFacade(ctx, router) {
       const createdTask = reply.result?.task
       const taskId = cleanStr(createdTask?.id) || null
       const ident = cleanStr(reply.result?.identifier || createdTask?.identifier || taskId) || title
-      router.loopGuard.registerCorrelation({ correlationId, hop: effectiveHop, origin, taskId })
+      const createdEntityRef = { kind: 'task', id: taskId, taskId, identifier: ident, projectId: cleanStr(createdTask?.projectId) || null }
+      router.loopGuard.registerCorrelation({
+        correlationId,
+        hop: effectiveHop,
+        origin,
+        taskId,
+        entityRef: createdEntityRef,
+      })
       router.ingestEnvelope(createEnvelope({
         type: 'grok.act.executed',
         source: origin,
@@ -1155,7 +1302,7 @@ export function createFacade(ctx, router) {
         correlationId,
         hop: effectiveHop,
         attention: 'digest',
-        entityRef: { kind: 'task', id: taskId, identifier: ident, projectId: cleanStr(createdTask?.projectId) || null },
+        entityRef: createdEntityRef,
         discriminator: `create_task:${taskId || ident}`,
         summary: `${origin} created task ${ident}`,
         payload: { origin, op, taskId, identifier: ident },
@@ -1172,7 +1319,10 @@ export function createFacade(ctx, router) {
       if (policy.allowGrokDispatchL2 !== true) {
         return escalate('3A policy active (allowGrokDispatchL2=false): dispatch_task requires owner approval')
       }
-      if (!matchProjectWhitelist(projects, project, policy.allowedDispatchProjects)) {
+      const explicitDispatchProjects = Array.isArray(policy.allowedDispatchProjects)
+        ? policy.allowedDispatchProjects.filter(ref => cleanStr(ref) && cleanStr(ref) !== '*')
+        : []
+      if (!matchProjectWhitelist(projects, project, explicitDispatchProjects)) {
         return escalate(`project "${project?.id || '(unspecified)'}" is not in policy.allowedDispatchProjects`)
       }
       if (typeof chiefOfStaff?.dispatchTask !== 'function') {
@@ -1199,6 +1349,14 @@ export function createFacade(ctx, router) {
           ...(idempotencyKey ? { idempotencyKey } : {}),
         }, callerSessionId)
         const canonicalTaskId = linkedTaskId || cleanStr(res?.taskId) || null
+        const dispatchEntityRef = {
+          kind: 'task',
+          id: cleanStr(res?.taskId || linkedTaskId) || null,
+          taskId: canonicalTaskId,
+          identifier: cleanStr(res?.identifier || taskRef) || null,
+          sessionId: cleanStr(res?.sessionId) || null,
+          isDispatched: true,
+        }
         router.loopGuard.registerCorrelation({
           correlationId,
           hop: effectiveHop,
@@ -1206,6 +1364,7 @@ export function createFacade(ctx, router) {
           taskId: canonicalTaskId,
           sessionId: cleanStr(res?.sessionId) || null,
           entityKey: cleanStr(res?.taskId) && cleanStr(res?.taskId) !== canonicalTaskId ? `task:${cleanStr(res?.taskId)}` : null,
+          entityRef: dispatchEntityRef,
         })
         router.ingestEnvelope(createEnvelope({
           type: 'grok.act.executed',
@@ -1214,13 +1373,7 @@ export function createFacade(ctx, router) {
           correlationId,
           hop: effectiveHop,
           attention: 'digest',
-          entityRef: {
-            kind: 'task',
-            id: cleanStr(res?.taskId || linkedTaskId) || null,
-            identifier: cleanStr(res?.identifier || taskRef) || null,
-            sessionId: cleanStr(res?.sessionId) || null,
-            isDispatched: true,
-          },
+          entityRef: dispatchEntityRef,
           discriminator: `dispatch_task:${cleanStr(res?.sessionId || res?.taskId || taskRef)}`,
           summary: `${origin} dispatched ${cleanStr(res?.identifier || taskRef) || 'task'}`,
           payload: { origin, op, sessionId: res?.sessionId ?? null, taskId: res?.taskId ?? null },
@@ -1306,12 +1459,20 @@ export function createFacade(ctx, router) {
       }
       const resolvedSid = cleanStr(res?.sessionId) || sessionId || null
       const resolvedTaskId = cleanStr(res?.taskId) || taskId || null
+      const steerEntityRef = {
+        kind: 'session',
+        id: resolvedSid || resolvedTaskId || target,
+        sessionId: resolvedSid,
+        ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
+        isDispatched: true,
+      }
       router.loopGuard.registerCorrelation({
         correlationId,
         hop: effectiveHop,
         origin,
         taskId: resolvedTaskId,
         sessionId: resolvedSid,
+        entityRef: steerEntityRef,
       })
       const verbSummary = behavior === 'interrupt'
         ? (message ? 'interrupted and redirected' : 'interrupted')
@@ -1323,7 +1484,7 @@ export function createFacade(ctx, router) {
         correlationId,
         hop: effectiveHop,
         attention: 'digest',
-        entityRef: { kind: 'session', id: resolvedSid || resolvedTaskId || target, sessionId: resolvedSid, isDispatched: true },
+        entityRef: steerEntityRef,
         discriminator: `steer:${behavior}:${resolvedSid || resolvedTaskId || target}`,
         summary: `${origin} ${verbSummary} worker ${resolvedSid || resolvedTaskId || target}`,
         payload: {
@@ -1353,7 +1514,14 @@ export function createFacade(ctx, router) {
         action: 'run_routine',
         routineId,
       }, { author: 'agent', sessionId: callerSessionId ?? '' })
-      router.loopGuard.registerCorrelation({ correlationId, hop: effectiveHop, origin, entityKey: `routine:${routineId}` })
+      const routineEntityRef = { kind: 'routine', id: routineId, identifier: routineId }
+      router.loopGuard.registerCorrelation({
+        correlationId,
+        hop: effectiveHop,
+        origin,
+        entityKey: `routine:${routineId}`,
+        entityRef: routineEntityRef,
+      })
       router.ingestEnvelope(createEnvelope({
         type: 'grok.act.executed',
         source: origin,
@@ -1361,7 +1529,7 @@ export function createFacade(ctx, router) {
         correlationId,
         hop: effectiveHop,
         attention: 'digest',
-        entityRef: { kind: 'routine', id: routineId, identifier: routineId },
+        entityRef: routineEntityRef,
         discriminator: `run_routine:${routineId}`,
         summary: `${origin} ran routine ${routineId}`,
         payload: { origin, op, routineId },
@@ -1384,7 +1552,19 @@ export function createFacade(ctx, router) {
     const linkedTaskId = cleanStr(args.linkedTaskId || args.taskId) || null
     const origin = cleanStr(args.origin) || 'grok-bot'
     const correlationId = cleanStr(args.correlationId) || createEventId('corr')
-    const effectiveHop = router.loopGuard.resolveIncomingHop({ hop: args.hop, correlationId })
+    const proposeEntityRef = (linkedTaskId || callerSessionId)
+      ? {
+          kind: linkedTaskId ? 'task' : 'session',
+          id: linkedTaskId || callerSessionId,
+          ...(linkedTaskId ? { taskId: linkedTaskId } : {}),
+          ...(callerSessionId ? { sessionId: callerSessionId } : {}),
+        }
+      : null
+    const effectiveHop = router.loopGuard.resolveIncomingHop({
+      hop: args.hop,
+      correlationId,
+      entityRef: proposeEntityRef,
+    })
     const options = normalizeOptionsList(args.options, args.recommendedOption)
     const risks = Array.isArray(args.risks) ? args.risks.map(r => singleLine(r)).filter(Boolean) : []
     const bodyParts = [summary]
@@ -1423,12 +1603,22 @@ export function createFacade(ctx, router) {
       } catch {}
     }
 
+    const proposalEntityRef = {
+      kind: 'artifact',
+      id: artifactId,
+      identifier: artifactId,
+      artifactId,
+      sessionId: callerSessionId,
+      taskId: linkedTaskId,
+    }
     router.loopGuard.registerCorrelation({
       correlationId,
       hop: effectiveHop,
       origin,
       taskId: linkedTaskId,
+      sessionId: callerSessionId || null,
       artifactId,
+      entityRef: proposalEntityRef,
     })
 
     const env = createEnvelope({
@@ -1438,13 +1628,7 @@ export function createFacade(ctx, router) {
       correlationId,
       hop: effectiveHop,
       attention: 'wake_owner',
-      entityRef: {
-        kind: 'artifact',
-        id: artifactId,
-        identifier: artifactId,
-        sessionId: callerSessionId,
-        taskId: linkedTaskId,
-      },
+      entityRef: proposalEntityRef,
       discriminator: `propose:${artifactId}`,
       summary: `Proposal awaiting owner decision: ${title}`,
       payload: {

@@ -8,6 +8,11 @@ export const PI_AI_PACKAGE = '@deepseek-ai/dsh-llm-pi-ai'
 export const RESPONSES_API = 'openai-responses'
 export const STATE_PATH = '/image-gen/state'
 export const SET_PATH = '/image-gen/set'
+export const IMAGE_GEN_PURPOSE = 'image-gen'
+export const MAX_ERROR_BYTES = 64 * 1024
+export const MAX_JSON_BYTES = 48 * 1024 * 1024
+export const MAX_SSE_BYTES = 64 * 1024 * 1024
+export const MAX_SSE_EVENT_BYTES = 32 * 1024 * 1024
 const MAX_BODY_BYTES = 16 * 1024
 const MAX_PROMPT = 32_000
 
@@ -35,6 +40,16 @@ export class ImageError extends Error {}
 
 const isRecord = v => v !== null && typeof v === 'object' && !Array.isArray(v)
 const str = v => (typeof v === 'string' ? v.trim() : '')
+const isAcpProvider = provider => typeof provider === 'string' && provider.trim().toLowerCase().startsWith('acp-')
+
+function isProviderActiveInLlm(ctx, provider) {
+  if (isAcpProvider(provider)) return false
+  const llm = typeof ctx?.get === 'function' ? ctx.get('llm') : undefined
+  if (typeof llm?.listProviders !== 'function') return true
+  const active = llm.listProviders()
+  if (!Array.isArray(active) || active.length === 0) return true
+  return active.some(item => item?.id === provider)
+}
 
 export function backendOf(kind, raw) {
   const d = DEFAULTS[kind]
@@ -98,14 +113,30 @@ export async function apiKeyOf(ctx, apiKeyEnv) {
   if (apiKeyEnv === '') return null
   try {
     const hit = await ctx.get('credentials')?.resolve(apiKeyEnv)
-    if (typeof hit?.value === 'string' && hit.value !== '') return hit.value
+    if (typeof hit?.value === 'string' && hit.value.trim() !== '') {
+      const cleaned = hit.value.trim()
+      return /[\r\n]/.test(cleaned) ? undefined : cleaned
+    }
   } catch {}
   const env = process.env[apiKeyEnv]
-  return typeof env === 'string' && env !== '' ? env : undefined
+  if (typeof env === 'string' && env.trim() !== '') {
+    const cleaned = env.trim()
+    return /[\r\n]/.test(cleaned) ? undefined : cleaned
+  }
+  return undefined
 }
 
 export async function ready(ctx, b, providers = piAiProviders(ctx.get('configEditor'))) {
   try {
+    if (!isProviderActiveInLlm(ctx, b.provider)) return false
+    const llm = typeof ctx?.get === 'function' ? ctx.get('llm') : undefined
+    if (typeof llm?.invokeResponses === 'function') {
+      if (isRecord(providers[b.provider])) {
+        const route = routeOf(providers, b.provider)
+        return (await apiKeyOf(ctx, route.apiKeyEnv)) !== undefined
+      }
+      return true
+    }
     const route = routeOf(providers, b.provider)
     return (await apiKeyOf(ctx, route.apiKeyEnv)) !== undefined
   } catch {
@@ -172,25 +203,35 @@ export function sniff(bytes) {
 
 const EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' }
 
-export function parseSse(text) {
+function createSseAccumulator() {
   const items = []
   let completed
-  for (const block of text.split(/\r?\n\r?\n/)) {
-    const data = block.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trimStart()).join('\n')
-    if (data === '' || data === '[DONE]') continue
-    let event
-    try { event = JSON.parse(data) } catch { continue }
-    if (!isRecord(event)) continue
-    if (event.type === 'error') throw new ImageError(`stream error: ${event.message ?? event.error?.message ?? event.code ?? 'unknown'}`)
-    if (event.type === 'response.failed') throw new ImageError(`response failed: ${event.response?.error?.message ?? 'unknown'}`)
-    if (event.type === 'response.output_item.done' && isRecord(event.item)) items.push(event.item)
-    if ((event.type === 'response.completed' || event.type === 'response.incomplete') && isRecord(event.response)) completed = event.response
+  return {
+    pushBlock(block) {
+      const data = block.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trimStart()).join('\n')
+      if (data === '' || data === '[DONE]') return
+      let event
+      try { event = JSON.parse(data) } catch { return }
+      if (!isRecord(event)) return
+      if (event.type === 'error') throw new ImageError(`stream error: ${event.message ?? event.error?.message ?? event.code ?? 'unknown'}`)
+      if (event.type === 'response.failed') throw new ImageError(`response failed: ${event.response?.error?.message ?? 'unknown'}`)
+      if (event.type === 'response.output_item.done' && isRecord(event.item)) items.push(event.item)
+      if ((event.type === 'response.completed' || event.type === 'response.incomplete') && isRecord(event.response)) completed = event.response
+    },
+    finish() {
+      if (completed === undefined && items.length === 0) throw new ImageError('stream ended without a response')
+      const finalOutput = Array.isArray(completed?.output) ? completed.output : []
+      const hasImage = list => list.some(i => i?.type === 'image_generation_call' && typeof i.result === 'string' && i.result !== '')
+      const output = hasImage(finalOutput) || !hasImage(items) ? (finalOutput.length > 0 ? finalOutput : items) : items
+      return { ...completed, output }
+    },
   }
-  if (completed === undefined && items.length === 0) throw new ImageError('stream ended without a response')
-  const finalOutput = Array.isArray(completed?.output) ? completed.output : []
-  const hasImage = list => list.some(i => i?.type === 'image_generation_call' && typeof i.result === 'string' && i.result !== '')
-  const output = hasImage(finalOutput) || !hasImage(items) ? (finalOutput.length > 0 ? finalOutput : items) : items
-  return { ...completed, output }
+}
+
+export function parseSse(text) {
+  const acc = createSseAccumulator()
+  for (const block of text.split(/\r?\n\r?\n/)) acc.pushBlock(block)
+  return acc.finish()
 }
 
 export function extractImages(output) {
@@ -227,25 +268,195 @@ function errorDetail(text, secret) {
   return redact(detail, secret).slice(0, 500)
 }
 
-export async function generate(ctx, b, args, signal) {
-  const body = requestBody(b, args)
-  const route = routeOf(piAiProviders(ctx.get('configEditor')), b.provider)
-  const key = await apiKeyOf(ctx, route.apiKeyEnv)
-  if (key === undefined) throw new ImageError(`provider "${b.provider}" has no key: ${route.apiKeyEnv} is not set (store it on the Models page or export it)`)
-  const endpoint = `${route.baseURL}/responses`
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { ...route.headers, 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...(key ? { authorization: `Bearer ${key}` } : {}) },
-    body: JSON.stringify(body),
-    signal,
-  })
-  const text = await response.text()
-  if (!response.ok) throw new ImageError(`${endpoint} HTTP ${response.status}: ${errorDetail(text, key)}`)
-  let parsed
-  if ((response.headers.get('content-type') ?? '').includes('text/event-stream') || /^\s*(event|data):/.test(text)) parsed = parseSse(text)
-  else {
+async function readBoundedErrorText(response, maxBytes) {
+  if (!response?.body || typeof response.body.getReader !== 'function') {
+    if (typeof response?.text !== 'function') return ''
+    return (await response.text()).slice(0, maxBytes)
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let bytes = 0
+  let out = ''
+  let finished = false
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) {
+        finished = true
+        break
+      }
+      if (!value || value.byteLength === 0) continue
+      const remaining = maxBytes - bytes
+      if (value.byteLength >= remaining) {
+        out += decoder.decode(value.subarray(0, remaining), { stream: false })
+        bytes = maxBytes
+        break
+      }
+      bytes += value.byteLength
+      out += decoder.decode(value, { stream: true })
+    }
+    if (finished) out += decoder.decode()
+    return out
+  } finally {
+    if (!finished) await reader.cancel().catch(() => {})
+    try { reader.releaseLock() } catch {}
+  }
+}
+
+async function readBoundedResponse(response, endpoint, key) {
+  if (!response.ok) {
+    const errText = await readBoundedErrorText(response, MAX_ERROR_BYTES)
+    throw new ImageError(`${endpoint} HTTP ${response.status}: ${errorDetail(errText, key)}`)
+  }
+  const contentType = (response.headers?.get?.('content-type') ?? '').toLowerCase()
+  const headerIsSse = contentType.includes('text/event-stream')
+
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    if (typeof response.text !== 'function') throw new ImageError(`${endpoint} returned an unreadable response body`)
+    const text = await response.text()
+    const byteLen = Buffer.byteLength(text, 'utf8')
+    const limit = headerIsSse || /^\s*(event|data):/.test(text) ? MAX_SSE_BYTES : MAX_JSON_BYTES
+    if (byteLen > limit) throw new ImageError(`${endpoint} response exceeded ${limit} bytes limit`)
+    if (headerIsSse || /^\s*(event|data):/.test(text)) return parseSse(text)
+    let parsed
     try { parsed = JSON.parse(text) } catch { throw new ImageError(`${endpoint} returned a body that is neither JSON nor SSE`) }
     if (parsed?.status === 'failed') throw new ImageError(`response failed: ${parsed.error?.message ?? 'unknown'}`)
+    return parsed
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  const sse = createSseAccumulator()
+  let mode = headerIsSse ? 'sse' : 'detect'
+  let totalBytes = 0
+  let sseBuffer = ''
+  let probeText = ''
+  const jsonParts = []
+  let finished = false
+
+  const drainSseBlocks = () => {
+    const parts = sseBuffer.split(/\r?\n\r?\n/)
+    sseBuffer = parts.pop() ?? ''
+    for (const block of parts) {
+      if (block) sse.pushBlock(block)
+    }
+    if (Buffer.byteLength(sseBuffer, 'utf8') > MAX_SSE_EVENT_BYTES) {
+      throw new ImageError(`${endpoint} SSE event exceeded ${MAX_SSE_EVENT_BYTES} bytes limit`)
+    }
+  }
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) {
+        finished = true
+        break
+      }
+      if (!value || value.byteLength === 0) continue
+      totalBytes += value.byteLength
+      const hardLimit = mode === 'sse' ? MAX_SSE_BYTES : MAX_JSON_BYTES
+      if (totalBytes > hardLimit) {
+        throw new ImageError(`${endpoint} ${mode === 'sse' ? 'SSE stream' : 'response'} exceeded ${hardLimit} bytes limit`)
+      }
+      const chunkText = decoder.decode(value, { stream: true })
+      if (!chunkText) continue
+
+      if (mode === 'detect') {
+        probeText += chunkText
+        const trimmed = probeText.trimStart()
+        if (trimmed.length > 0) {
+          if (/^(?:event|data):/.test(trimmed)) {
+            mode = 'sse'
+            sseBuffer = probeText
+            probeText = ''
+            drainSseBlocks()
+          } else if (trimmed[0] === '{' || trimmed[0] === '[' || trimmed.length >= 8) {
+            mode = 'json'
+            jsonParts.push(probeText)
+            probeText = ''
+          }
+        }
+      } else if (mode === 'sse') {
+        sseBuffer += chunkText
+        drainSseBlocks()
+      } else {
+        jsonParts.push(chunkText)
+      }
+    }
+
+    const tail = decoder.decode()
+    if (mode === 'detect') {
+      probeText += tail
+      if (/^\s*(?:event|data):/.test(probeText)) {
+        mode = 'sse'
+        sseBuffer = probeText
+      } else {
+        mode = 'json'
+        if (probeText) jsonParts.push(probeText)
+      }
+    } else if (mode === 'sse') {
+      sseBuffer += tail
+    } else if (tail) {
+      jsonParts.push(tail)
+    }
+
+    if (mode === 'sse') {
+      drainSseBlocks()
+      if (sseBuffer.trim()) sse.pushBlock(sseBuffer)
+      return sse.finish()
+    }
+
+    const jsonText = jsonParts.join('')
+    let parsed
+    try { parsed = JSON.parse(jsonText) } catch { throw new ImageError(`${endpoint} returned a body that is neither JSON nor SSE`) }
+    if (parsed?.status === 'failed') throw new ImageError(`response failed: ${parsed.error?.message ?? 'unknown'}`)
+    return parsed
+  } finally {
+    if (!finished) await reader.cancel().catch(() => {})
+    try { reader.releaseLock() } catch {}
+  }
+}
+
+export async function generate(ctx, b, args, signal) {
+  const body = requestBody(b, args)
+  if (isAcpProvider(b.provider)) {
+    throw new ImageError(`provider "${b.provider}" is an ACP execution engine and does not support hosted Responses image generation`)
+  }
+  const llm = typeof ctx?.get === 'function' ? ctx.get('llm') : undefined
+  if (!isProviderActiveInLlm(ctx, b.provider)) {
+    throw new ImageError(`provider "${b.provider}" is not active in ctx.llm`)
+  }
+  let parsed
+  let key = null
+  if (typeof llm?.invokeResponses === 'function') {
+    const res = await llm.invokeResponses({
+      provider: b.provider,
+      model: b.model,
+      body,
+      purpose: IMAGE_GEN_PURPOSE,
+      maxBytes: MAX_SSE_BYTES,
+      signal,
+    })
+    if (res && typeof res.ok === 'boolean' && (res.body || typeof res.text === 'function')) {
+      parsed = await readBoundedResponse(res, `llm:${b.provider}/responses`, null)
+    } else if (isRecord(res)) {
+      if (res.status === 'failed') throw new ImageError(`response failed: ${res.error?.message ?? 'unknown'}`)
+      parsed = res
+    } else {
+      throw new ImageError(`ctx.llm.invokeResponses returned an invalid payload for "${b.provider}"`)
+    }
+  } else {
+    const route = routeOf(piAiProviders(ctx.get('configEditor')), b.provider)
+    key = await apiKeyOf(ctx, route.apiKeyEnv)
+    if (key === undefined) throw new ImageError(`provider "${b.provider}" has no key: ${route.apiKeyEnv} is not set (store it on the Models page or export it)`)
+    const endpoint = `${route.baseURL}/responses`
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { ...route.headers, 'content-type': 'application/json', accept: 'text/event-stream, application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
+      body: JSON.stringify(body),
+      signal,
+    })
+    parsed = await readBoundedResponse(response, endpoint, key)
   }
   const result = extractImages(parsed.output)
   if (result.images.length === 0) {
@@ -281,7 +492,12 @@ export async function saveImages(ctx, exec, b, images, outputDir, metaInput = un
   const cwd = await cwdOf(ctx, exec)
   const fs = ctx.get('fs')
   const useHostFs = typeof fs?.resolve === 'function' && typeof fs?.writeBytes === 'function'
-  const policy = useHostFs ? ctx.get('sandboxPolicy')?.resolve({ session: exec?.agent?.session }) : undefined
+  const policy = useHostFs
+    ? ctx.get('sandboxPolicy')?.resolve({
+      session: exec?.agent?.session,
+      ...(exec?.parent?.token !== undefined ? { parent: exec.parent.token } : {}),
+    })
+    : undefined
   const dir = useHostFs ? null : resolve(cwd, outputDir)
   if (!useHostFs) await mkdir(dir, { recursive: true })
   const base = `${b.kind}-${stamp()}-${Math.random().toString(36).slice(2, 6)}`
@@ -524,14 +740,39 @@ export async function apply(ctx, config) {
   const disposedAgents = new WeakSet()
   const agentTails = new WeakMap()
   let cachedReady = new Set()
+  let readyState = null
+  let readyDirty = true
+  let readyInFlight = null
+  let lastEmittedReady = new Set()
   let disposed = false
+  const sameNameSet = (a, b) => {
+    if (a === b) return true
+    if (!a || !b || a.size !== b.size) return false
+    for (const item of a) if (!b.has(item)) return false
+    return true
+  }
+  const emitToolsChangeIfChanged = readyNames => {
+    if (disposed || sameNameSet(lastEmittedReady, readyNames)) return
+    lastEmittedReady = new Set(readyNames)
+    try {
+      ctx.emit?.('tools/change')
+    } catch (error) {
+      ctx.logger?.warn?.(`image-gen: tools/change listener failed: ${error?.message ?? error}`)
+    }
+  }
   const registry = {
     get(toolName, scope) {
-      if (scope !== undefined && !added.get(scope)?.has(toolName)) return undefined
+      if (scope === undefined) {
+        return readyState?.has(toolName) ? definitions.get(toolName) : undefined
+      }
+      if (!added.get(scope)?.has(toolName)) return undefined
       return definitions.get(toolName)
     },
     getAll(scope) {
-      if (scope === undefined) return [...definitions.values()]
+      if (scope === undefined) {
+        if (!readyState || readyState.size === 0) return []
+        return [...definitions.values()].filter(definition => readyState.has(definition.name))
+      }
       const names = added.get(scope)
       if (!names || names.size === 0) return []
       return [...definitions.values()].filter(definition => names.has(definition.name))
@@ -545,9 +786,6 @@ export async function apply(ctx, config) {
     disposedAgents.add(agent)
     added.delete(agent)
   })
-  let readyState = null
-  let readyDirty = true
-  let readyInFlight = null
   const computeReady = async () => {
     const providers = piAiProviders(ctx.get('configEditor'))
     const readyNames = new Set()
@@ -595,6 +833,7 @@ export async function apply(ctx, config) {
       signal?.throwIfAborted()
       if (disposed || disposedAgents.has(agent)) return
       added.set(agent, new Set(readyNames))
+      emitToolsChangeIfChanged(readyNames)
     }
     const nextTask = prev.then(run, run)
     agentTails.set(agent, nextTask.catch(() => {}))
@@ -607,6 +846,7 @@ export async function apply(ctx, config) {
       for (const agent of ctx.get('agents')?.list?.() ?? []) {
         if (!disposedAgents.has(agent)) added.set(agent, new Set(readyNames))
       }
+      emitToolsChangeIfChanged(readyNames)
     }, () => {})
   }
   const handlePresetSelected = sessionIdOrPayload => {
@@ -619,6 +859,7 @@ export async function apply(ctx, config) {
   }
   ctx.on('credentials/reference-updated', syncAll)
   ctx.on('credentials/record-updated', syncAll)
+  ctx.on('llm/adapters-updated', syncAll)
   ctx.on('llm/models-updated', syncAll)
   ctx.on('agent/created', syncAgent)
   ctx.on('agent-preset/selected', handlePresetSelected)

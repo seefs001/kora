@@ -324,18 +324,23 @@ function diffManualMembership(prevGroups, nextGroups) {
     for (const sid of g.sessionIds ?? []) nextOwner.set(sid, g.id)
   }
   const added = []
+  const moved = []
   const removed = []
   for (const [sid, gid] of nextOwner) {
-    if (prevOwner.get(sid) !== gid) added.push(sid)
+    const prevGid = prevOwner.get(sid)
+    if (prevGid === undefined) {
+      added.push(sid)
+    } else if (prevGid !== gid) {
+      moved.push({ sessionId: sid, fromGroupId: prevGid, toGroupId: gid })
+    }
   }
   for (const [sid, gid] of prevOwner) {
-    const nextGid = nextOwner.get(sid)
-    if (nextGid === undefined || nextGid !== gid) {
+    if (!nextOwner.has(sid)) {
       removed.push({ sessionId: sid, fromGroupId: gid })
     }
   }
   const deletedGroupIds = [...prevGroupIds].filter(id => !nextGroupIds.has(id))
-  return { added, removed, deletedGroupIds }
+  return { added, moved, removed, deletedGroupIds }
 }
 
 function sendJson(res, status, payload, headers = {}) {
@@ -443,9 +448,9 @@ export function apply(ctx, config) {
     const { state, result } = applyOp(current, op)
     if (state !== current) {
       await domain.global.set(state)
-      if (!op?._fromAi) {
+      if (!op?._fromAi && !op?._systemCleanup) {
         const diff = diffManualMembership(current.groups, state.groups)
-        if (diff.added.length || diff.removed.length || diff.deletedGroupIds.length) {
+        if (diff.added.length || diff.moved.length || diff.removed.length || diff.deletedGroupIds.length) {
           void triage.recordManualChanges(diff).catch(() => {})
         }
       }
@@ -505,7 +510,7 @@ export function apply(ctx, config) {
           if (!groupsEqual(current.groups, nextState.groups)) {
             await openDomainRef.global.set(nextState)
             const diff = diffManualMembership(current.groups, nextState.groups)
-            if (diff.added.length || diff.removed.length || diff.deletedGroupIds.length) {
+            if (diff.added.length || diff.moved.length || diff.removed.length || diff.deletedGroupIds.length) {
               void triage.recordManualChanges(diff).catch(() => {})
             }
             smartRev += 1
@@ -537,7 +542,10 @@ export function apply(ctx, config) {
   ctx.on('workspace/session-deleted', request => {
     const ids = (Array.isArray(request?.sessionIds) ? request.sessionIds : []).filter(id => typeof id === 'string' && id.trim())
     if (ids.length === 0 || closed) return
-    void run({ action: 'remove_many', sessionIds: ids }).catch(() => {})
+    for (const sid of ids) pendingAttentionBySession.delete(sid)
+    facetCollector.invalidate('sessions')
+    void triage.cleanupArchivedSessions(ids).catch(() => {})
+    void run({ action: 'remove_many', sessionIds: ids, _systemCleanup: true }).catch(() => {})
   })
 
   const buildSmartSnapshot = async (force = false) => {
@@ -604,36 +612,58 @@ export function apply(ctx, config) {
       })
     }
 
-    const aiEntries = []
-    const createdGroupIds = []
-    const appliedSessionIds = []
+    const committed = await enqueue(async () => {
+      if (closed) throw new OpError('session groups are unloading')
+      const domain = await ready
+      const current = domain.global.get()
+      let nextState = current
+      const aiEntries = []
+      const createdGroupIds = []
+      const appliedSessionIds = []
 
-    for (const [groupId, sessionIds] of byExisting) {
-      await run({ action: 'add_many', groupId, sessionIds, _fromAi: true })
-      for (const sid of sessionIds) {
-        appliedSessionIds.push(sid)
-        aiEntries.push({ sessionId: sid, groupId, ...metaBySid.get(sid) })
+      for (const [groupId, sessionIds] of byExisting) {
+        const step = applyOp(nextState, { action: 'add_many', groupId, sessionIds })
+        nextState = step.state
+        for (const sid of sessionIds) {
+          appliedSessionIds.push(sid)
+          aiEntries.push({ sessionId: sid, groupId, ...metaBySid.get(sid) })
+        }
       }
-    }
-    for (const [groupName, sessionIds] of byProposed) {
-      const created = await run({ action: 'create', name: groupName, sessionIds, _fromAi: true })
-      createdGroupIds.push(created.groupId)
-      for (const sid of sessionIds) {
-        appliedSessionIds.push(sid)
-        aiEntries.push({ sessionId: sid, groupId: created.groupId, ...metaBySid.get(sid) })
+      for (const [groupName, sessionIds] of byProposed) {
+        const step = applyOp(nextState, { action: 'create', name: groupName, sessionIds })
+        nextState = step.state
+        const newGroupId = step.result.groupId
+        createdGroupIds.push(newGroupId)
+        for (const sid of sessionIds) {
+          appliedSessionIds.push(sid)
+          aiEntries.push({ sessionId: sid, groupId: newGroupId, ...metaBySid.get(sid) })
+        }
       }
-    }
 
-    if (aiEntries.length > 0) {
-      await triage.markAiAssignments(aiEntries)
+      if (nextState !== current) {
+        await domain.global.set(nextState)
+        if (fsStore && !closed) {
+          try {
+            await fsStore.syncToDisk(nextState)
+          } catch (error) {
+            ctx.logger?.warn?.(`session-groups: DSH-FS sync failed: ${error?.message ?? error}`)
+          }
+        }
+        smartRev += 1
+        broadcast(nextState)
+      }
+      return { groups: nextState.groups, aiEntries, appliedSessionIds, createdGroupIds }
+    })
+
+    if (committed.aiEntries.length > 0) {
+      await triage.markAiAssignments(committed.aiEntries)
       notifySmartChanged()
     }
-    const domain = await ready
     return {
-      groups: domain.global.get().groups,
-      appliedCount: appliedSessionIds.length,
-      appliedSessionIds,
-      createdGroupIds,
+      groups: committed.groups,
+      appliedCount: committed.appliedSessionIds.length,
+      appliedSessionIds: committed.appliedSessionIds,
+      createdGroupIds: committed.createdGroupIds,
     }
   }
 
@@ -670,16 +700,29 @@ export function apply(ctx, config) {
       notifySmartChanged()
     }
   })
+  lifecycle.on('turn/start', () => {
+    facetCollector.invalidate('sessions')
+    notifySmartChanged()
+  })
   lifecycle.on('turn/end', ({ sessionId }) => {
+    facetCollector.invalidate('sessions')
+    notifySmartChanged()
     if (typeof sessionId === 'string' && sessionId) {
       triage.scheduleSessionTriage(sessionId)
+    }
+  })
+  ctx.on('session/event', (_session, event) => {
+    if (event?.type === 'session/title') {
+      facetCollector.invalidate('sessions')
+      notifySmartChanged()
     }
   })
   lifecycle.on('session/archived', ({ sessionIds }) => {
     if (sessionIds.length > 0) {
       for (const sid of sessionIds) pendingAttentionBySession.delete(sid)
-      facetCollector.invalidate()
+      facetCollector.invalidate('sessions')
       void triage.cleanupArchivedSessions(sessionIds).catch(() => {})
+      void run({ action: 'remove_many', sessionIds, _systemCleanup: true }).catch(() => {})
     }
   })
 

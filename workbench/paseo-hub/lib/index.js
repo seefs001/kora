@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { CredentialScanner } from '@deepseek-ai/dsh-util-text-secrets'
 import { HubApi, registerApiTools, remoteMutationApproval } from './api.js'
 import { Connector } from './connector.js'
 import {
@@ -143,25 +142,7 @@ function pickCleanField(candidates, maxLen = 120) {
   return null
 }
 
-const loadHostCredentialScanner = async () => {
-  try {
-    const mod = await import('@deepseek-ai/dsh-util-text-secrets')
-    if (typeof mod?.CredentialScanner === 'function') return new mod.CredentialScanner()
-  } catch {}
-  const anchor = process.env.DSH_INSTALL_DIR ? join(process.env.DSH_INSTALL_DIR, 'package.json') : process.argv[1]
-  if (!anchor) return null
-  try {
-    const req = createRequire(anchor)
-    try {
-      const mod = await import(pathToFileURL(req.resolve('@deepseek-ai/dsh-util-text-secrets')).href)
-      if (typeof mod?.CredentialScanner === 'function') return new mod.CredentialScanner()
-    } catch {}
-    const hostReq = createRequire(req.resolve('@deepseek-ai/dsh-client-ui-secret-mask/package.json'))
-    const mod = await import(pathToFileURL(hostReq.resolve('@deepseek-ai/dsh-util-text-secrets')).href)
-    return typeof mod?.CredentialScanner === 'function' ? new mod.CredentialScanner() : null
-  } catch { return null }
-}
-const hostCredentialScanner = await loadHostCredentialScanner()
+const hostCredentialScanner = new CredentialScanner()
 
 function redactWithScanner(text) {
   if (!hostCredentialScanner || !text) return text
@@ -585,14 +566,9 @@ export function apply(ctx, config) {
         }
       },
     },
-    daemonHandlers: {
-      onMachineChange: () => {
-        emitFacetsChange()
-      },
-    },
   })
 
-  const lifecycle = coreSeams.sessionLifecycle.active ? null : attachSessionLifecycleBus(ctx)
+  const lifecycle = coreSeams.sessionLifecycle.eventsActive ? null : attachSessionLifecycleBus(ctx)
 
   const liveOf = run => {
     const live = ctx.agents.get(run.sessionId)
@@ -787,9 +763,21 @@ export function apply(ctx, config) {
   ctx.on('session/event', (session, event) => {
     const sessionId = session?.header?.id
     if (closing || sessionId === undefined || store?.bySession(sessionId) === undefined) return
-    if (event.type === 'turn/start') return
+    const handledByLifecycle = Boolean(lifecycle) || coreSeams.sessionLifecycle.eventsActive === true
+    if (event.type === 'turn/start') {
+      if (!handledByLifecycle) {
+        emitFacetsChange()
+        connector?.bridge?.onSessionEvent(sessionId, event)
+        enqueueOutcome(sessionId, event)
+      }
+      return
+    }
     if (event.type === 'turn/end') {
       toolCalls.delete(session)
+      if (!handledByLifecycle) {
+        connector?.bridge?.onSessionEvent(sessionId, event)
+        enqueueOutcome(sessionId, event)
+      }
       return
     }
     let toolName
@@ -858,7 +846,7 @@ export function apply(ctx, config) {
         const now = new Date().toISOString()
         if (reason?.kind === 'error') {
           settledOnFinishTool.delete(sessionId)
-          const rawMessage = reason.error?.message ?? 'DSH turn failed'
+          const rawMessage = reason.error?.message ?? reason.message ?? 'DSH turn failed'
           const cleanMessage = sanitizeSummaryText(rawMessage, extraSecrets) || 'DSH turn failed'
           await store.update(sessionId, () => ({ outcome: 'failed', lastError: cleanMessage, lastActivityAt: now }))
           journal.add({ kind: 'run.failed', level: 'error', message: `Turn failed: ${cleanMessage}`, sessionId })
@@ -868,7 +856,11 @@ export function apply(ctx, config) {
           settledOnFinishTool.delete(sessionId)
           await store.update(sessionId, () => ({ outcome: 'canceled', lastActivityAt: now }))
           settledStatus = 'canceled'
-          settledSummary = sanitizeSummaryText(reason.message || state?.lastAssistantText || '', extraSecrets) || 'DSH turn aborted'
+          const abortReason = reason.message
+            || (typeof reason.reason === 'string' ? reason.reason : reason.reason?.reason)
+            || state?.lastAssistantText
+            || ''
+          settledSummary = sanitizeSummaryText(abortReason, extraSecrets) || 'DSH turn aborted'
         } else {
           const alreadySettled = settledOnFinishTool.delete(sessionId)
           const updated = await store.update(sessionId, run => ({ outcome: run.outcome === 'finished' ? 'finished' : 'completed', lastError: null, lastActivityAt: now }))

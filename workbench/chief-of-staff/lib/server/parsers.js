@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { isAbsolute, relative, resolve as resolvePath, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { parsePrTargetInput } from '../pr-watch.js'
@@ -7,8 +8,12 @@ import { probeRemoteGitFact, resolveDaemonRegistry } from './remote-daemon.js'
 import {
   ACP_FALLBACK_POLICIES,
   AUTO_DONE_POLICIES,
+  CHAIN_ID_RE,
+  CHAIN_MAX_TASKS,
+  CHAIN_WORKSPACE_STRATEGIES,
   cleanSingleLine,
   COMBO_GRANT_POLICIES,
+  DISPATCH_GRANT_TIERS,
   eventSeqOf,
   eventTsOf,
   EXECUTION_TARGET_VALUES,
@@ -49,7 +54,7 @@ const GIT_PROBE_TIMEOUT_MS = 3000
 
 const GIT_PROBE_MAX_BUFFER = 128 * 1024
 
-async function runGitProbe(cwd, args) {
+async function runGitProbe(cwd, args, { trim = true } = {}) {
   try {
     const { stdout } = await execFileAsync('git', args, {
       cwd,
@@ -57,7 +62,8 @@ async function runGitProbe(cwd, args) {
       maxBuffer: GIT_PROBE_MAX_BUFFER,
       windowsHide: true,
     })
-    return { ok: true, stdout: typeof stdout === 'string' ? stdout.trim() : '' }
+    if (typeof stdout !== 'string') return { ok: true, stdout: '' }
+    return { ok: true, stdout: trim ? stdout.trim() : stdout.replace(/[\r\n]+$/, '') }
   } catch {
     return { ok: false, stdout: '' }
   }
@@ -91,7 +97,7 @@ export async function probeWorkerGitFact(cwd, baseHeadSha = null, executionTarge
   const [headRes, branchRes, statusRes, upstreamRes] = await Promise.all([
     runGitProbe(cleanCwd, ['rev-parse', 'HEAD']),
     runGitProbe(cleanCwd, ['rev-parse', '--abbrev-ref', 'HEAD']),
-    runGitProbe(cleanCwd, ['status', '--porcelain=v1']),
+    runGitProbe(cleanCwd, ['status', '--porcelain=v1'], { trim: false }),
     runGitProbe(cleanCwd, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']),
   ])
   if (!headRes.ok || !headRes.stdout) {
@@ -118,10 +124,50 @@ export async function probeWorkerGitFact(cwd, baseHeadSha = null, executionTarge
     containedInRemote = remoteRes.ok && Boolean(remoteRes.stdout)
   }
   let commitsSinceBase = []
+  const changedFilesSet = new Set()
+  const dirtyFileDigests = {}
+  const parsePorcelainRelPath = line => {
+    const raw = line.length >= 3 && /^[ MADRCU?!]{2}\s/.test(line)
+      ? line.slice(3).trim()
+      : (line.length >= 2 && /^[MADRCU?!]\s/.test(line) ? line.slice(2).trim() : line.trim())
+    const arrowIdx = raw.lastIndexOf(' -> ')
+    const target = arrowIdx >= 0 ? raw.slice(arrowIdx + 4).trim() : raw
+    const unquoted = target.startsWith('"') && target.endsWith('"') ? target.slice(1, -1) : target
+    return unquoted.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '')
+  }
+  const dirtyRelPaths = []
+  for (const line of statusLines) {
+    const rel = parsePorcelainRelPath(line)
+    if (!rel) continue
+    changedFilesSet.add(rel)
+    if (dirtyRelPaths.length < 64 && !dirtyRelPaths.includes(rel)) dirtyRelPaths.push(rel)
+  }
+  if (dirtyRelPaths.length > 0) {
+    await Promise.all(dirtyRelPaths.map(async rel => {
+      const full = resolvePath(cleanCwd, rel)
+      const relCheck = relative(cleanCwd, full)
+      if (!relCheck || relCheck.startsWith('..') || isAbsolute(relCheck)) return
+      try {
+        const buf = await readFile(full)
+        dirtyFileDigests[rel] = createHash('sha256').update(buf).digest('hex').slice(0, 32)
+      } catch (err) {
+        dirtyFileDigests[rel] = err?.code === 'ENOENT' ? 'deleted' : (err?.code === 'EISDIR' ? 'dir' : 'unreadable')
+      }
+    }))
+  }
   if (baseHeadSha && /^[0-9a-f]{7,40}$/i.test(baseHeadSha) && headSha !== baseHeadSha.toLowerCase()) {
-    const logRes = await runGitProbe(cleanCwd, ['log', '--oneline', '-n', '10', `${baseHeadSha}..HEAD`])
+    const [logRes, diffNamesRes] = await Promise.all([
+      runGitProbe(cleanCwd, ['log', '--oneline', '-n', '10', `${baseHeadSha}..HEAD`]),
+      runGitProbe(cleanCwd, ['diff', '--name-only', `${baseHeadSha}..HEAD`]),
+    ])
     if (logRes.ok && logRes.stdout) {
       commitsSinceBase = logRes.stdout.split(/\r?\n/).filter(Boolean).slice(0, 10)
+    }
+    if (diffNamesRes.ok && diffNamesRes.stdout) {
+      for (const f of diffNamesRes.stdout.split(/\r?\n/).filter(Boolean)) {
+        const clean = f.trim().replaceAll('\\', '/').replace(/^\.\//, '')
+        if (clean) changedFilesSet.add(clean)
+      }
     }
   }
   return normalizeGitFact({
@@ -132,6 +178,8 @@ export async function probeWorkerGitFact(cwd, baseHeadSha = null, executionTarge
     dirty,
     dirtyCount: statusLines.length,
     dirtyFiles,
+    changedFiles: [...changedFilesSet].slice(0, 128),
+    dirtyFileDigests,
     dirtyFingerprint,
     aheadCount,
     containedInRemote,
@@ -177,6 +225,8 @@ export const COS_TOOLS = new Set([
   'cos_subscribe',
   'cos_adopt_session',
   'cos_pr_watch',
+  'cos_propose_desk',
+  'cos_chain',
 ])
 
 export const MAX_BODY_BYTES = 128 * 1024
@@ -280,6 +330,9 @@ const COS_ACTION_OPS = new Set([
   'pr_approve',
   'pr_merge',
   'pr_fix_ci',
+  'start_chain',
+  'stop_chain',
+  'resume_chain',
 ])
 
 export const HIGH_RISK_PR_OPS = new Set(['pr_approve', 'pr_merge'])
@@ -698,113 +751,13 @@ export function parseCosActionDetails(raw) {
       ...(group ? { group } : {}),
     }
     if (op === 'dispatch') {
-      const taskId = cleanOptStr(item.taskId, 128)
-      const identifier = cleanOptStr(item.identifier, 64)
-      const title = cleanOptStr(item.title, 200)
-      if (!taskId && !identifier && !title) {
-        return { success: false, error: new Error('dispatch requires taskId, identifier, or title') }
-      }
-      const description = cleanOptStr(item.description, 4000)
-      const projectId = cleanOptStr(item.projectId ?? item.project, 128)
-      if (typeof item.cwd === 'string' && /[\r\n\0]/.test(item.cwd)) {
-        return { success: false, error: new Error('dispatch cwd must be a single-line path') }
-      }
-      const cwd = cleanOptStr(item.cwd, 512)
-      const brief = cleanOptStr(item.brief ?? item.prompt, 4000)
-      const priority = cleanOptStr(item.priority, 16)
-      const branchName = cleanOptStr(item.branchName, 128)
-      const baseRef = cleanOptStr(item.baseRef, 128)
-      const idempotencyKey = cleanOptStr(item.idempotencyKey, 160)
-      if (item.idempotencyKey !== undefined && (!idempotencyKey || item.idempotencyKey.trim().length > 160)) {
-        return { success: false, error: new Error('dispatch idempotencyKey must be a non-empty string of up to 160 characters') }
-      }
-      let skills
-      if (item.skills !== undefined) {
-        const parsedSkills = parseDispatchSkills(item.skills)
-        if (!parsedSkills.ok) {
-          return { success: false, error: new Error(parsedSkills.error) }
-        }
-        skills = parsedSkills.skills
-      }
-      const parsedTier = parseWorkerTier(item.workerTier)
-      if (!parsedTier.ok) {
-        return { success: false, error: new Error(parsedTier.error) }
-      }
-      const workerTier = parsedTier.workerTier
-      const engine = item.engine !== undefined && item.engine !== null && item.engine !== ''
-        ? normalizeEngineRef(item.engine)
-        : ''
-      if (item.engine !== undefined && item.engine !== null && item.engine !== '' && (!engine || String(item.engine).trim().length > MAX_ENGINE_LEN)) {
-        return { success: false, error: new Error(`dispatch engine must be a non-empty string of up to ${MAX_ENGINE_LEN} characters`) }
-      }
-      const acpModeId = item.acpModeId !== undefined && item.acpModeId !== null && item.acpModeId !== ''
-        ? normalizeAcpModeId(item.acpModeId)
-        : ''
-      if (item.acpModeId !== undefined && item.acpModeId !== null && item.acpModeId !== '' && (!acpModeId || String(item.acpModeId).trim().length > MAX_ACP_MODE_LEN)) {
-        return { success: false, error: new Error(`dispatch acpModeId must be a non-empty string of up to ${MAX_ACP_MODE_LEN} characters`) }
-      }
-      const roleId = cleanOptStr(item.roleId, 128)
-      if (item.roleId !== undefined && !roleId) {
-        return { success: false, error: new Error('dispatch roleId must be a non-empty string') }
-      }
-      let readPaths, writePaths
-      try {
-        readPaths = dispatchPaths(item.readPaths)
-        writePaths = dispatchPaths(item.writePaths)
-      } catch (error) {
-        return { success: false, error }
-      }
-      let modelSelection
-      if (item.modelSelection !== undefined && item.modelSelection !== null) {
-        const normModel = normalizeModelSelection(item.modelSelection)
-        if (!normModel) {
-          return { success: false, error: new Error('dispatch modelSelection must include a non-empty provider and model') }
-        }
-        modelSelection = normModel
-      }
-      const parsedGrant = parseDispatchGrantTier(item.grantTier)
-      if (!parsedGrant.ok) {
-        return { success: false, error: new Error(parsedGrant.error) }
-      }
-      const grantTier = parsedGrant.grantTier
-      const allowedBranch = cleanOptStr(item.allowedBranch, 128)
-      const grantReason = cleanOptStr(item.grantReason, 320)
-      const autoDonePolicy = item.autoDonePolicy !== undefined && item.autoDonePolicy !== null && item.autoDonePolicy !== ''
-        ? cleanOptStr(item.autoDonePolicy, 32)
-        : ''
-      if (autoDonePolicy && !AUTO_DONE_POLICIES.includes(autoDonePolicy)) {
-        return { success: false, error: new Error(`dispatch autoDonePolicy must be one of ${AUTO_DONE_POLICIES.join(', ')}`) }
+      const parsed = normalizeDispatchIntent(item, { source: 'action_card', requireTarget: true })
+      if (!parsed.ok) {
+        return { success: false, error: new Error(parsed.error) }
       }
       const dispatch = {
         ...base,
-        ...(taskId ? { taskId } : {}),
-        ...(identifier ? { identifier } : {}),
-        ...(title ? { title } : {}),
-        ...(description ? { description } : {}),
-        ...(projectId ? { projectId } : {}),
-        ...(cwd ? { cwd } : {}),
-        ...(brief ? { brief } : {}),
-        ...(priority ? { priority } : {}),
-        ...(typeof item.useWorktree === 'boolean' ? { useWorktree: item.useWorktree } : {}),
-        ...(item.force === true ? { force: true } : {}),
-        ...(item.allowDuplicate === true ? { allowDuplicate: true } : {}),
-        ...(branchName ? { branchName } : {}),
-        ...(baseRef ? { baseRef } : {}),
-        ...(idempotencyKey ? { idempotencyKey } : {}),
-        ...(skills !== undefined ? { skills } : {}),
-        ...(workerTier ? { workerTier } : {}),
-        ...(engine ? { engine } : {}),
-        ...(acpModeId ? { acpModeId } : {}),
-        ...(modelSelection ? { modelSelection } : {}),
-        ...(roleId ? { roleId } : {}),
-        ...(readPaths ? { readPaths } : {}),
-        ...(writePaths ? { writePaths } : {}),
-        ...(grantTier ? { grantTier } : {}),
-        ...(allowedBranch ? { allowedBranch } : {}),
-        ...(grantReason ? { grantReason } : {}),
-        ...(autoDonePolicy ? { autoDonePolicy } : {}),
-        ...(typeof item.allowCardReceipt === 'boolean' ? { allowCardReceipt: item.allowCardReceipt } : {}),
-        ...(item.allowServiceRestart === true ? { allowServiceRestart: true } : {}),
+        ...parsed.intent,
       }
       actions.push({ ...dispatch, ...recommendWorkerTier(dispatch) })
     } else if (op === 'mark_done') {
@@ -1134,6 +1087,81 @@ export function parseCosActionDetails(raw) {
           ...(brief ? { brief } : {}),
         })
       }
+    } else if (op === 'start_chain') {
+      if (!Array.isArray(item.taskIds) || item.taskIds.length < 1 || item.taskIds.length > CHAIN_MAX_TASKS) {
+        return { success: false, error: new Error(`start_chain requires taskIds array with 1..${CHAIN_MAX_TASKS} task IDs or identifiers`) }
+      }
+      const taskIds = []
+      for (const rawId of item.taskIds) {
+        const clean = cleanOptStr(rawId, 128)
+        if (!clean) return { success: false, error: new Error('start_chain taskIds must contain non-empty strings') }
+        if (!taskIds.includes(clean)) taskIds.push(clean)
+      }
+      const maxGrantTier = item.maxGrantTier !== undefined ? cleanOptStr(item.maxGrantTier, 32) : 'edit_verify'
+      if (!DISPATCH_GRANT_TIERS.includes(maxGrantTier)) {
+        return { success: false, error: new Error(`start_chain maxGrantTier must be one of ${DISPATCH_GRANT_TIERS.join(', ')}`) }
+      }
+      const workspaceStrategy = item.workspaceStrategy !== undefined ? cleanOptStr(item.workspaceStrategy, 32) : undefined
+      if (workspaceStrategy !== undefined && !CHAIN_WORKSPACE_STRATEGIES.includes(workspaceStrategy)) {
+        return { success: false, error: new Error(`start_chain workspaceStrategy must be one of ${CHAIN_WORKSPACE_STRATEGIES.join(', ')}`) }
+      }
+      let ttlMinutes
+      if (item.ttlMinutes !== undefined && item.ttlMinutes !== null) {
+        const n = Number(item.ttlMinutes)
+        if (!Number.isInteger(n) || n < 15 || n > 1440) {
+          return { success: false, error: new Error('start_chain ttlMinutes must be an integer between 15 and 1440') }
+        }
+        ttlMinutes = n
+      }
+      const grantReason = cleanOptStr(item.grantReason, 320)
+      let stepOverrides
+      if (item.stepOverrides !== undefined) {
+        if (!item.stepOverrides || typeof item.stepOverrides !== 'object' || Array.isArray(item.stepOverrides)) {
+          return { success: false, error: new Error('start_chain stepOverrides must be a plain object keyed by taskId') }
+        }
+        stepOverrides = item.stepOverrides
+      }
+      actions.push({
+        ...base,
+        taskIds,
+        maxGrantTier,
+        ...(workspaceStrategy ? { workspaceStrategy } : {}),
+        ...(ttlMinutes !== undefined ? { ttlMinutes } : {}),
+        ...(grantReason ? { grantReason } : {}),
+        ...(stepOverrides ? { stepOverrides } : {}),
+        ...(item.allowTerminalPushOrRestart === true ? { allowTerminalPushOrRestart: true } : {}),
+      })
+    } else if (op === 'stop_chain') {
+      const chainId = cleanOptStr(item.chainId, 80)
+      if (!chainId || !CHAIN_ID_RE.test(chainId)) {
+        return { success: false, error: new Error('stop_chain requires a valid chainId') }
+      }
+      const stopReason = cleanOptStr(item.reason, 180)
+      actions.push({
+        ...base,
+        chainId,
+        ...(stopReason ? { reason: stopReason } : {}),
+      })
+    } else if (op === 'resume_chain') {
+      const chainId = cleanOptStr(item.chainId, 80)
+      if (!chainId || !CHAIN_ID_RE.test(chainId)) {
+        return { success: false, error: new Error('resume_chain requires a valid chainId') }
+      }
+      const fromTaskId = cleanOptStr(item.fromTaskId, 128)
+      let ttlMinutes
+      if (item.ttlMinutes !== undefined && item.ttlMinutes !== null) {
+        const n = Number(item.ttlMinutes)
+        if (!Number.isInteger(n) || n < 15 || n > 1440) {
+          return { success: false, error: new Error('resume_chain ttlMinutes must be an integer between 15 and 1440') }
+        }
+        ttlMinutes = n
+      }
+      actions.push({
+        ...base,
+        chainId,
+        ...(fromTaskId ? { fromTaskId } : {}),
+        ...(ttlMinutes !== undefined ? { ttlMinutes } : {}),
+      })
     }
   }
   return {
@@ -1143,6 +1171,329 @@ export function parseCosActionDetails(raw) {
       actions,
     },
   }
+}
+
+export const DISPATCH_PRIORITIES = ['urgent', 'high', 'medium', 'low', 'none']
+
+export const OFFLINE_POLICIES = ['fail_fast', 'queue_until_online']
+
+export const MAX_DISPATCH_DEPENDS_ON = 16
+
+function normalizeDispatchDependsOn(raw) {
+  if (raw === undefined || raw === null) return { ok: true, dependsOn: undefined }
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: 'dispatch dependsOn must be an array of task IDs or identifiers', code: 'invalid_depends_on', status: 400 }
+  }
+  const out = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim() || item.trim().length > 128 || /[\r\n\0]/.test(item)) {
+      return { ok: false, error: 'each item in dispatch dependsOn must be a non-empty single-line task ID or identifier', code: 'invalid_depends_on', status: 400 }
+    }
+    const token = item.trim()
+    if (!out.includes(token)) out.push(token)
+    if (out.length > MAX_DISPATCH_DEPENDS_ON) {
+      return { ok: false, error: `dispatch dependsOn supports at most ${MAX_DISPATCH_DEPENDS_ON} tasks`, code: 'invalid_depends_on', status: 400 }
+    }
+  }
+  return { ok: true, dependsOn: out }
+}
+
+function normalizeDispatchMachineTags(raw) {
+  if (raw === undefined || raw === null) return { ok: true, tags: undefined }
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: 'dispatch targetMachineTags must be an array of strings', code: 'invalid_machine_tags', status: 400 }
+  }
+  const out = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim() || item.trim().length > 64 || /[\r\n\0]/.test(item)) {
+      return { ok: false, error: 'each item in dispatch targetMachineTags must be a non-empty single-line string of up to 64 characters', code: 'invalid_machine_tags', status: 400 }
+    }
+    const token = item.trim()
+    if (!out.includes(token)) out.push(token)
+    if (out.length > 16) {
+      return { ok: false, error: 'dispatch targetMachineTags supports at most 16 tags', code: 'invalid_machine_tags', status: 400 }
+    }
+  }
+  return { ok: true, tags: out }
+}
+
+function normalizeDispatchMachineSelector(raw) {
+  if (raw === undefined || raw === null) return { ok: true, machineSelector: undefined }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'dispatch machineSelector must be an object', code: 'invalid_machine_selector', status: 400 }
+  }
+  const out = {}
+  if (raw.machineId !== undefined && raw.machineId !== null && raw.machineId !== '') {
+    if (typeof raw.machineId !== 'string' || !raw.machineId.trim() || raw.machineId.trim().length > 128 || /[\r\n\0]/.test(raw.machineId)) {
+      return { ok: false, error: 'dispatch machineSelector.machineId must be a non-empty single-line string of up to 128 characters', code: 'invalid_machine_selector', status: 400 }
+    }
+    out.machineId = raw.machineId.trim()
+  }
+  if (raw.tags !== undefined && raw.tags !== null) {
+    const parsedTags = normalizeDispatchMachineTags(raw.tags)
+    if (!parsedTags.ok) return parsedTags
+    if (parsedTags.tags.length > 0) out.tags = parsedTags.tags
+  }
+  if (raw.offlinePolicy !== undefined && raw.offlinePolicy !== null && raw.offlinePolicy !== '') {
+    const pol = typeof raw.offlinePolicy === 'string' ? raw.offlinePolicy.trim() : ''
+    if (!OFFLINE_POLICIES.includes(pol)) {
+      return { ok: false, error: `dispatch machineSelector.offlinePolicy must be one of ${OFFLINE_POLICIES.join(', ')}`, code: 'invalid_offline_policy', status: 400 }
+    }
+    out.offlinePolicy = pol
+  }
+  return { ok: true, machineSelector: Object.keys(out).length > 0 ? out : undefined }
+}
+
+export function normalizeDispatchIntent(raw, {
+  source = 'dispatch',
+  requireTarget = false,
+  pathBaseCwd = null,
+  deferPaths = false,
+} = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'dispatch payload must be an object', code: 'bad_request', status: 400 }
+  }
+  const isActionCard = source === 'action_card'
+  const taskId = cleanOptStr(raw.taskId ?? raw.task, 128)
+  const identifier = cleanOptStr(raw.identifier, 64)
+  const title = cleanOptStr(raw.title, 200)
+  if (requireTarget && !taskId && !identifier && !title) {
+    return { ok: false, error: 'dispatch requires taskId, identifier, or title', code: 'missing_task', status: 400 }
+  }
+  const descMax = isActionCard ? 4000 : 65536
+  const description = typeof raw.description === 'string' ? cleanOptStr(raw.description, descMax) : ''
+  const projectId = cleanOptStr(raw.projectId, 128)
+  const project = cleanOptStr(raw.project, 128)
+  const deskId = cleanOptStr(raw.deskId, 128)
+  const runId = cleanOptStr(raw.runId, 128)
+  if (typeof raw.cwd === 'string' && /[\r\n\0]/.test(raw.cwd)) {
+    return { ok: false, error: 'dispatch cwd must be a single-line path', code: 'invalid_cwd', status: 400 }
+  }
+  const cwd = cleanOptStr(raw.cwd, 512)
+  const briefMax = isActionCard ? 4000 : 65536
+  const brief = cleanOptStr(raw.brief ?? raw.prompt, briefMax)
+  const priority = raw.priority !== undefined && raw.priority !== null && raw.priority !== ''
+    ? cleanOptStr(raw.priority, 16)
+    : ''
+  if (priority && !DISPATCH_PRIORITIES.includes(priority)) {
+    return { ok: false, error: `dispatch priority must be one of ${DISPATCH_PRIORITIES.join(', ')}`, code: 'invalid_priority', status: 400 }
+  }
+  const parsedDeps = normalizeDispatchDependsOn(raw.dependsOn)
+  if (!parsedDeps.ok) return parsedDeps
+  const rawParent = raw.parentTaskId !== undefined && raw.parentTaskId !== null && raw.parentTaskId !== ''
+    ? raw.parentTaskId
+    : raw.parent
+  let parentTaskId = ''
+  if (rawParent !== undefined && rawParent !== null && rawParent !== '') {
+    if (typeof rawParent !== 'string' || !rawParent.trim() || rawParent.trim().length > 128 || /[\r\n\0]/.test(rawParent)) {
+      return { ok: false, error: 'dispatch parentTaskId must be a non-empty single-line task ID or identifier', code: 'invalid_parent_task_id', status: 400 }
+    }
+    parentTaskId = rawParent.trim()
+  }
+  let watch = ''
+  if (raw.watch !== undefined && raw.watch !== null && raw.watch !== '') {
+    if (typeof raw.watch !== 'string' || !WATCH_VALUES.includes(raw.watch.trim())) {
+      return { ok: false, error: 'watch must be inbox or notify', code: 'invalid_watch', status: 400 }
+    }
+    watch = raw.watch.trim()
+  }
+  let executionTarget = ''
+  if (raw.executionTarget !== undefined && raw.executionTarget !== null && raw.executionTarget !== '') {
+    if (typeof raw.executionTarget !== 'string' || !EXECUTION_TARGET_VALUES.includes(raw.executionTarget.trim())) {
+      return { ok: false, error: `dispatch executionTarget must be one of ${EXECUTION_TARGET_VALUES.join(', ')}`, code: 'invalid_execution_target', status: 400 }
+    }
+    executionTarget = raw.executionTarget.trim()
+  }
+  let targetHost = ''
+  if (raw.targetHost !== undefined && raw.targetHost !== null && raw.targetHost !== '') {
+    if (typeof raw.targetHost !== 'string' || !raw.targetHost.trim() || raw.targetHost.trim().length > 120 || /[\r\n\0]/.test(raw.targetHost)) {
+      return { ok: false, error: 'dispatch targetHost must be a non-empty single-line string of up to 120 characters', code: 'invalid_target_host', status: 400 }
+    }
+    targetHost = raw.targetHost.trim()
+  }
+  const rawMachineId = raw.targetMachineId !== undefined && raw.targetMachineId !== null && raw.targetMachineId !== ''
+    ? raw.targetMachineId
+    : raw.machineId
+  let targetMachineId = ''
+  if (rawMachineId !== undefined && rawMachineId !== null && rawMachineId !== '') {
+    if (typeof rawMachineId !== 'string' || !rawMachineId.trim() || rawMachineId.trim().length > 128 || /[\r\n\0]/.test(rawMachineId)) {
+      return { ok: false, error: 'dispatch targetMachineId must be a non-empty single-line string of up to 128 characters', code: 'invalid_machine_id', status: 400 }
+    }
+    targetMachineId = rawMachineId.trim()
+  }
+  const parsedMachineTags = normalizeDispatchMachineTags(raw.targetMachineTags)
+  if (!parsedMachineTags.ok) return parsedMachineTags
+  const parsedSelector = normalizeDispatchMachineSelector(raw.machineSelector)
+  if (!parsedSelector.ok) return parsedSelector
+  let offlinePolicy = ''
+  if (raw.offlinePolicy !== undefined && raw.offlinePolicy !== null && raw.offlinePolicy !== '') {
+    if (typeof raw.offlinePolicy !== 'string' || !OFFLINE_POLICIES.includes(raw.offlinePolicy.trim())) {
+      return { ok: false, error: `dispatch offlinePolicy must be one of ${OFFLINE_POLICIES.join(', ')}`, code: 'invalid_offline_policy', status: 400 }
+    }
+    offlinePolicy = raw.offlinePolicy.trim()
+  }
+  const branchName = cleanOptStr(raw.branchName, 128)
+  const baseRef = cleanOptStr(raw.baseRef, 128)
+  let idempotencyKey = ''
+  if (raw.idempotencyKey !== undefined && raw.idempotencyKey !== null) {
+    if (typeof raw.idempotencyKey !== 'string') {
+      return { ok: false, error: 'dispatch idempotencyKey must be a non-empty string of up to 160 characters', code: 'invalid_idempotency_key', status: 400 }
+    }
+    const trimmedKey = raw.idempotencyKey.trim()
+    if ((isActionCard && !trimmedKey) || trimmedKey.length > 160) {
+      return { ok: false, error: 'dispatch idempotencyKey must be a non-empty string of up to 160 characters', code: 'invalid_idempotency_key', status: 400 }
+    }
+    idempotencyKey = trimmedKey
+  }
+  let skills
+  if (raw.skills !== undefined) {
+    const parsedSkills = parseDispatchSkills(raw.skills)
+    if (!parsedSkills.ok) {
+      return { ok: false, error: parsedSkills.error, code: 'invalid_skills', status: 400 }
+    }
+    skills = parsedSkills.skills
+  }
+  const parsedTier = parseWorkerTier(raw.workerTier)
+  if (!parsedTier.ok) {
+    return { ok: false, error: parsedTier.error, code: 'invalid_worker_tier', status: 400 }
+  }
+  const workerTier = parsedTier.workerTier
+  const engine = raw.engine !== undefined && raw.engine !== null && raw.engine !== ''
+    ? normalizeEngineRef(raw.engine)
+    : ''
+  if (raw.engine !== undefined && raw.engine !== null && raw.engine !== '' && (!engine || String(raw.engine).trim().length > MAX_ENGINE_LEN)) {
+    return { ok: false, error: `dispatch engine must be a non-empty string of up to ${MAX_ENGINE_LEN} characters`, code: 'invalid_engine', status: 400 }
+  }
+  const acpModeId = raw.acpModeId !== undefined && raw.acpModeId !== null && raw.acpModeId !== ''
+    ? normalizeAcpModeId(raw.acpModeId)
+    : ''
+  if (raw.acpModeId !== undefined && raw.acpModeId !== null && raw.acpModeId !== '' && (!acpModeId || String(raw.acpModeId).trim().length > MAX_ACP_MODE_LEN)) {
+    return { ok: false, error: `dispatch acpModeId must be a non-empty string of up to ${MAX_ACP_MODE_LEN} characters`, code: 'invalid_acp_mode', status: 400 }
+  }
+  let roleId = ''
+  if (raw.roleId !== undefined && raw.roleId !== null) {
+    if (typeof raw.roleId !== 'string' || !raw.roleId.trim() || raw.roleId.trim().length > 128) {
+      return {
+        ok: false,
+        error: isActionCard ? 'dispatch roleId must be a non-empty string' : 'Invalid worker role',
+        code: 'dispatch_precondition_failed',
+        status: 400,
+      }
+    }
+    roleId = raw.roleId.trim()
+  }
+  let readPaths
+  let writePaths
+  if (deferPaths) {
+    if (raw.readPaths !== undefined) readPaths = raw.readPaths
+    if (raw.writePaths !== undefined) writePaths = raw.writePaths
+  } else {
+    try {
+      readPaths = dispatchPaths(raw.readPaths, { baseCwd: pathBaseCwd, fieldName: 'readPaths' })
+      writePaths = dispatchPaths(raw.writePaths, { baseCwd: pathBaseCwd, fieldName: 'writePaths' })
+    } catch (error) {
+      return {
+        ok: false,
+        error: error?.message ?? String(error),
+        code: error instanceof CosHttpError ? error.code : 'invalid_dispatch_paths',
+        status: error instanceof CosHttpError ? error.status : 400,
+      }
+    }
+  }
+  let modelSelection
+  if (raw.modelSelection !== undefined && raw.modelSelection !== null) {
+    const normModel = normalizeModelSelection(raw.modelSelection)
+    if (!normModel) {
+      return { ok: false, error: 'dispatch modelSelection must include a non-empty provider and model', code: 'invalid_model', status: 400 }
+    }
+    modelSelection = normModel
+  }
+  const parsedGrant = parseDispatchGrantTier(raw.grantTier)
+  if (!parsedGrant.ok) {
+    return { ok: false, error: parsedGrant.error, code: 'invalid_grant_tier', status: 400 }
+  }
+  const grantTier = parsedGrant.grantTier
+  const allowedBranch = cleanOptStr(raw.allowedBranch, 128)
+  const grantReason = cleanOptStr(raw.grantReason, 320)
+  const autoDonePolicy = raw.autoDonePolicy !== undefined && raw.autoDonePolicy !== null && raw.autoDonePolicy !== ''
+    ? String(raw.autoDonePolicy).trim()
+    : ''
+  if (autoDonePolicy && !AUTO_DONE_POLICIES.includes(autoDonePolicy)) {
+    return {
+      ok: false,
+      error: `dispatch autoDonePolicy must be one of ${AUTO_DONE_POLICIES.join(', ')}`,
+      code: 'invalid_auto_done_policy',
+      status: 400,
+    }
+  }
+  const mode = raw.mode === 'blank' || raw.mode === 'brief' ? raw.mode : undefined
+  const lang = raw.lang === 'en' || raw.lang === 'zh' ? raw.lang : undefined
+  const nmemAgentId = cleanOptStr(raw.nmemAgentId, 128)
+  const policyExpiresAtMs = typeof raw.policyExpiresAtMs === 'number' && Number.isFinite(raw.policyExpiresAtMs)
+    ? raw.policyExpiresAtMs
+    : undefined
+  const queueId = cleanOptStr(raw.queueId, 128)
+  const intent = {
+    ...(deskId ? { deskId } : {}),
+    ...(runId ? { runId } : {}),
+    ...(taskId ? { taskId } : {}),
+    ...(identifier ? { identifier } : {}),
+    ...(title ? { title } : {}),
+    ...(description ? { description } : {}),
+    ...(isActionCard
+      ? ((projectId || project) ? { projectId: projectId || project } : {})
+      : {
+          ...(projectId ? { projectId } : {}),
+          ...(project ? { project } : {}),
+        }),
+    ...(cwd ? { cwd } : {}),
+    ...(brief ? { brief } : {}),
+    ...(mode ? { mode } : {}),
+    ...(lang ? { lang } : {}),
+    ...(priority ? { priority } : {}),
+    ...(parsedDeps.dependsOn !== undefined ? { dependsOn: parsedDeps.dependsOn } : {}),
+    ...(parentTaskId ? { parentTaskId } : {}),
+    ...(watch ? { watch } : {}),
+    ...(executionTarget ? { executionTarget } : {}),
+    ...(targetHost ? { targetHost } : {}),
+    ...(targetMachineId ? { targetMachineId } : {}),
+    ...(parsedMachineTags.tags !== undefined ? { targetMachineTags: parsedMachineTags.tags } : {}),
+    ...(parsedSelector.machineSelector ? { machineSelector: parsedSelector.machineSelector } : {}),
+    ...(offlinePolicy ? { offlinePolicy } : {}),
+    ...(typeof raw.useWorktree === 'boolean' ? { useWorktree: raw.useWorktree } : {}),
+    ...(raw.force === true ? { force: true } : {}),
+    ...(raw.allowDuplicate === true ? { allowDuplicate: true } : {}),
+    ...(branchName ? { branchName } : {}),
+    ...(baseRef ? { baseRef } : {}),
+    ...(idempotencyKey ? { idempotencyKey } : {}),
+    ...(skills !== undefined ? { skills } : {}),
+    ...(workerTier ? { workerTier } : {}),
+    ...(engine ? { engine } : {}),
+    ...(acpModeId ? { acpModeId } : {}),
+    ...(modelSelection ? { modelSelection } : {}),
+    ...(roleId ? { roleId } : {}),
+    ...(readPaths !== undefined ? { readPaths } : {}),
+    ...(writePaths !== undefined ? { writePaths } : {}),
+    ...(grantTier ? { grantTier } : {}),
+    ...(allowedBranch ? { allowedBranch } : {}),
+    ...(grantReason ? { grantReason } : {}),
+    ...(autoDonePolicy ? { autoDonePolicy } : {}),
+    ...(typeof raw.allowCardReceipt === 'boolean' ? { allowCardReceipt: raw.allowCardReceipt } : {}),
+    ...(raw.allowServiceRestart === true ? { allowServiceRestart: true } : {}),
+    ...(nmemAgentId ? { nmemAgentId } : {}),
+    ...(policyExpiresAtMs !== undefined ? { policyExpiresAtMs } : {}),
+    ...(raw.fromOfflineQueue === true ? { fromOfflineQueue: true } : {}),
+    ...(queueId ? { queueId } : {}),
+  }
+  return { ok: true, intent }
+}
+
+export function parseDispatchIntentOrThrow(raw, options = {}) {
+  const res = normalizeDispatchIntent(raw, options)
+  if (!res.ok) {
+    throw new CosHttpError(res.error, res.status ?? 400, res.code ?? 'bad_request')
+  }
+  return res.intent
 }
 
 export const cosActionDetailsSchema = { safeParse: parseCosActionDetails }

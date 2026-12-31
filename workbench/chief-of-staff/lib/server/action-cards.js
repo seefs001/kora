@@ -10,6 +10,7 @@ import {
   cosActionDetailsSchema,
   CosHttpError,
   HIGH_RISK_PR_OPS,
+  parseDispatchIntentOrThrow,
   PR_ACTION_OPS,
   PR_WRITE_ACTION_OPS,
   toJsonClean,
@@ -90,6 +91,15 @@ export function registerCosActionCards(cosRt) {
           })
         }
         outcome = 'dispatched'
+      } else if (item.op === 'start_chain') {
+        after.title = result.chainId ? `Chain ${result.chainId} started` : (after.title || 'Chain started')
+        outcome = 'started'
+      } else if (item.op === 'stop_chain') {
+        after.title = result.chainId ? `Chain ${result.chainId} stopped` : (after.title || 'Chain stopped')
+        outcome = 'stopped'
+      } else if (item.op === 'resume_chain') {
+        after.title = result.chainId ? `Chain ${result.chainId} resumed` : (after.title || 'Chain resumed')
+        outcome = 'resumed'
       } else {
         const isLoop = item.op.endsWith('_loop')
         const enabled = isLoop ? result.enabled : actual.schedule?.active ?? result.active
@@ -153,37 +163,13 @@ export function registerCosActionCards(cosRt) {
             }
           }
         }
+        const normalizedDispatch = parseDispatchIntentOrThrow(item, { source: 'action_card', requireTarget: false })
         const res = await cosRt.dispatchTask({
+          ...normalizedDispatch,
           ...(deskId ? { deskId } : {}),
           ...(runId ? { runId } : {}),
           ...(taskRef ? { taskId: taskRef } : {}),
-          ...(item.title ? { title: item.title } : {}),
-          ...(item.description ? { description: item.description } : {}),
-          ...(item.projectId ? { projectId: item.projectId } : {}),
-          ...(item.cwd ? { cwd: item.cwd } : {}),
-          ...(item.brief ? { brief: item.brief } : {}),
-          ...(item.priority ? { priority: item.priority } : {}),
-          ...(item.watch ? { watch: item.watch } : {}),
-          ...(typeof item.useWorktree === 'boolean' ? { useWorktree: item.useWorktree } : {}),
-          ...(item.force === true ? { force: true } : {}),
-          ...(item.allowDuplicate === true ? { allowDuplicate: true } : {}),
-          ...(item.branchName ? { branchName: item.branchName } : {}),
-          ...(item.baseRef ? { baseRef: item.baseRef } : {}),
-          ...(item.idempotencyKey ? { idempotencyKey: item.idempotencyKey } : {}),
-          ...(item.skills !== undefined ? { skills: item.skills } : {}),
           ...(effectiveTier ? { workerTier: effectiveTier } : {}),
-          ...(item.engine ? { engine: item.engine } : {}),
-          ...(item.acpModeId ? { acpModeId: item.acpModeId } : {}),
-          ...(item.roleId ? { roleId: item.roleId } : {}),
-          ...(item.readPaths ? { readPaths: item.readPaths } : {}),
-          ...(item.writePaths ? { writePaths: item.writePaths } : {}),
-          ...(item.grantTier ? { grantTier: item.grantTier } : {}),
-          ...(item.allowedBranch ? { allowedBranch: item.allowedBranch } : {}),
-          ...(item.grantReason ? { grantReason: item.grantReason } : {}),
-          ...(item.autoDonePolicy ? { autoDonePolicy: item.autoDonePolicy } : {}),
-          ...(typeof item.allowCardReceipt === 'boolean' ? { allowCardReceipt: item.allowCardReceipt } : {}),
-          ...(item.allowServiceRestart === true ? { allowServiceRestart: true } : {}),
-          ...(item.modelSelection ? { modelSelection: item.modelSelection } : {}),
         }, callerSessionId, { ownerInitiated: true, expected: expectedTarget })
         return finish(res, {
           ok: true,
@@ -191,6 +177,11 @@ export function registerCosActionCards(cosRt) {
           sessionId: res.sessionId || null,
           taskId: res.taskId || null,
           identifier: res.identifier || null,
+          ...(res.queued === true ? { queued: true, status: res.status || 'queued_machine_offline' } : {}),
+          ...(res.queueId ? { queueId: res.queueId } : {}),
+          ...(res.executionTarget ? { executionTarget: res.executionTarget } : {}),
+          ...(res.targetHost ? { targetHost: res.targetHost } : {}),
+          ...(res.watch ? { watch: res.watch } : {}),
           ...(res.cwd ? { cwd: res.cwd } : {}),
           workerTier: res.workerTier || 'default',
           ...(res.grantTier ? { grantTier: res.grantTier } : {}),
@@ -407,6 +398,61 @@ export function registerCosActionCards(cosRt) {
           loopId: res.loopId,
           playbookPreserved: res.playbookPreserved === true,
           deletedScheduleId: res.deletedScheduleId || null,
+        })
+      }
+      if (item.op === 'start_chain') {
+        const res = await cosRt.startChainGrant({
+          deskId: deskId || undefined,
+          taskIds: item.taskIds,
+          maxGrantTier: item.maxGrantTier ?? 'edit_verify',
+          workspaceStrategy: item.workspaceStrategy ?? null,
+          ttlMinutes: item.ttlMinutes ?? null,
+          stepOverrides: item.stepOverrides ?? null,
+          grantReason: item.grantReason || item.reason || item.label || 'Owner approved chain via Action Card',
+          authorizedBy: 'owner_action_card',
+          allowTerminalPushOrRestart: item.allowTerminalPushOrRestart === true,
+          callerSessionId,
+        })
+        return finish(res, {
+          ok: res.ok === true,
+          op: item.op,
+          chainId: res.chainId,
+          status: res.chain?.status ?? null,
+          workspaceStrategy: res.chain?.workspaceStrategy ?? null,
+          sharedWorktree: res.chain?.sharedWorktree?.path ?? null,
+          launchedCount: Array.isArray(res.launched) ? res.launched.filter(x => x.ok).length : 0,
+          summary: `Started chain ${res.chainId} (${res.chain?.allowedTaskIds?.length ?? 0} steps, ${res.chain?.workspaceStrategy ?? 'shared_worktree'})`,
+        })
+      }
+      if (item.op === 'stop_chain') {
+        const res = await cosRt.stopChainGrant({
+          deskId: deskId || undefined,
+          chainId: item.chainId,
+          reason: item.reason || 'owner_action_card_stop',
+        })
+        return finish(res, {
+          ok: true,
+          op: item.op,
+          chainId: res.chainId,
+          status: res.chain?.status ?? 'stopped_cancelled',
+          summary: `Stopped chain ${res.chainId}`,
+        })
+      }
+      if (item.op === 'resume_chain') {
+        const res = await cosRt.resumeChainGrant({
+          deskId: deskId || undefined,
+          chainId: item.chainId,
+          fromTaskId: item.fromTaskId ?? null,
+          ttlMinutes: item.ttlMinutes ?? null,
+          callerSessionId,
+        })
+        return finish(res, {
+          ok: res.ok === true,
+          op: item.op,
+          chainId: res.chainId,
+          resumedTaskId: res.resumedTaskId ?? null,
+          status: res.chain?.status ?? null,
+          summary: `Resumed chain ${res.chainId} from ${res.resumedTaskId ?? 'next task'}`,
         })
       }
       if (PR_ACTION_OPS.has(item.op)) {
@@ -851,6 +897,8 @@ export function registerCosActionCards(cosRt) {
 
           const cardKey = `${callerSid || 'unknown'}:${proposal.cardId}`
           inFlightActionCards.add(cardKey)
+          // Owner explicitly interacted with this desk via Action Card approval: reset consecutive auto-wake counters
+          cosRt.resetAutoWakeCounters?.(targetDeskId)
           const recordProgress = (nextRunningItemId, remainingIds, batchDone) => {
             if (cosRt.closed) return
             const prog = summarizeActionCard(details.actions, results)

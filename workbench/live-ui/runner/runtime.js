@@ -464,8 +464,96 @@
       return tree
     }
 
+    const MAX_STATE_ENTRIES = 128
+    const MAX_STATE_DEPTH = 12
+    const MAX_STATE_BYTES = 65536
+
+    function serializeStateValue(value, depth, seen, budget) {
+      if (value === null || typeof value === 'boolean') {
+        budget.bytes += 6
+        return { ok: true, value }
+      }
+      if (typeof value === 'number') {
+        budget.bytes += 12
+        return Number.isFinite(value) ? { ok: true, value } : { ok: true, value: null }
+      }
+      if (typeof value === 'string') {
+        const s = value.length > 8192 ? value.slice(0, 8192) : value
+        budget.bytes += s.length + 2
+        return budget.bytes <= MAX_STATE_BYTES ? { ok: true, value: s } : { ok: false }
+      }
+      if (typeof value !== 'object' || depth >= MAX_STATE_DEPTH) {
+        return { ok: false }
+      }
+      if (seen.has(value)) return { ok: false }
+      seen.add(value)
+      try {
+        if (Array.isArray(value)) {
+          const out = []
+          const limit = Math.min(value.length, 256)
+          for (let i = 0; i < limit; i += 1) {
+            const item = serializeStateValue(value[i], depth + 1, seen, budget)
+            if (!item.ok) return { ok: false }
+            out.push(item.value)
+          }
+          return { ok: true, value: out }
+        }
+        const proto = Object.getPrototypeOf(value)
+        if (proto !== null && proto !== Object.prototype) return { ok: false }
+        const out = {}
+        const keys = Object.keys(value)
+        const limit = Math.min(keys.length, 128)
+        for (let i = 0; i < limit; i += 1) {
+          const k = keys[i]
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+          const v = value[k]
+          if (v === undefined) continue
+          budget.bytes += k.length + 4
+          if (budget.bytes > MAX_STATE_BYTES) return { ok: false }
+          const item = serializeStateValue(v, depth + 1, seen, budget)
+          if (!item.ok) return { ok: false }
+          out[k] = item.value
+        }
+        return { ok: true, value: out }
+      } finally {
+        seen.delete(value)
+      }
+    }
+
+    function snapshotStateMap() {
+      const entries = []
+      const budget = { bytes: 0 }
+      let count = 0
+      for (const [k, v] of stateMap.entries()) {
+        if (count >= MAX_STATE_ENTRIES || budget.bytes > MAX_STATE_BYTES) break
+        if (typeof k !== 'string' || k.length === 0 || k.length > 256) continue
+        budget.bytes += k.length + 8
+        const serialized = serializeStateValue(v, 0, new WeakSet(), budget)
+        if (!serialized.ok) continue
+        entries.push([k, serialized.value])
+        count += 1
+      }
+      return entries
+    }
+
+    function hydrateStateMap(restoredState, restoredDirty) {
+      if (!Array.isArray(restoredState) || stateMap.size > 0) return false
+      let hydrated = false
+      const limit = Math.min(restoredState.length, MAX_STATE_ENTRIES)
+      for (let i = 0; i < limit; i += 1) {
+        const pair = restoredState[i]
+        if (!Array.isArray(pair) || pair.length !== 2) continue
+        const key = pair[0]
+        if (typeof key !== 'string' || key.length === 0 || key.length > 256) continue
+        stateMap.set(key, pair[1])
+        hydrated = true
+      }
+      if (hydrated && restoredDirty === true) dirty = true
+      return hydrated
+    }
+
     return {
-      update(fn, repaired) {
+      update(fn, repaired, restoredState, restoredDirty) {
         if (typeof fn !== 'function') {
           throw new Error('Compiled code did not produce a function')
         }
@@ -475,10 +563,12 @@
         inEventHandler = false
         currentFn = fn
         lastRepaired = Boolean(repaired)
+        hydrateStateMap(restoredState, restoredDirty)
         const tree = render(lastRepaired)
         return {
           tree,
           stateCount: stateMap.size,
+          state: snapshotStateMap(),
           dirty,
           warnings,
           intents: [],
@@ -505,6 +595,7 @@
         return {
           tree,
           stateCount: stateMap.size,
+          state: snapshotStateMap(),
           dirty,
           warnings,
           intents: pendingIntents,
@@ -524,6 +615,7 @@
         return {
           tree,
           stateCount: stateMap.size,
+          state: snapshotStateMap(),
           dirty,
           warnings,
           intents: [],

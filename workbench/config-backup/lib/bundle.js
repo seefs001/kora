@@ -1,15 +1,16 @@
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, readlink, rename, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import {
-  CREDENTIAL_FILES,
-  HOME_FILES,
   classifyDomain,
   discoverOpenDomains,
+  domainCompatibleVersions,
   domainHasGlobal,
   domainTableNames,
   domainVersion,
+  getCredentialFiles,
+  getHomeFiles,
   selectDomainTables,
 } from './catalog.js'
 import { BUNDLE_FORMAT, BUNDLE_VERSION, BackupError, decryptBundle, encryptBundle, isEncryptedEnvelope } from './crypto.js'
@@ -90,7 +91,42 @@ async function readOptionalUtf8(filePath) {
   }
 }
 
+function formatSymlinkManagedReason(relPath, target) {
+  return target
+    ? `Externally managed symbolic link (${relPath} -> ${target}); skipped by default to preserve symlink`
+    : `Externally managed symbolic link (${relPath}); skipped by default to preserve symlink`
+}
+
+async function inspectHomeFilePath(filePath) {
+  try {
+    const info = await lstat(filePath)
+    if (info.isSymbolicLink()) {
+      let symlinkTarget = null
+      try { symlinkTarget = await readlink(filePath) } catch {}
+      return { exists: true, isSymlink: true, symlinkTarget, isDirectory: false }
+    }
+    return { exists: true, isSymlink: false, symlinkTarget: null, isDirectory: info.isDirectory() }
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return { exists: false, isSymlink: false, symlinkTarget: null, isDirectory: false }
+    }
+    throw error
+  }
+}
+
+async function assertNotSymlink(filePath) {
+  try {
+    const info = await lstat(filePath)
+    if (info.isSymbolicLink()) {
+      throw new BackupError('SYMLINK_PROTECTED', `Refusing to overwrite symbolic link: ${basename(filePath)}`, 409)
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+}
+
 async function writeAtomic(filePath, content, mode) {
+  await assertNotSymlink(filePath)
   await mkdir(dirname(filePath), { recursive: true })
   const tmp = join(dirname(filePath), `.${basename(filePath)}.tmp.${randomUUID().slice(0, 8)}`)
   try {
@@ -101,6 +137,7 @@ async function writeAtomic(filePath, content, mode) {
     } finally {
       await handle.close()
     }
+    await assertNotSymlink(filePath)
     await rename(tmp, filePath)
   } catch (error) {
     await rm(tmp, { force: true }).catch(() => {})
@@ -325,8 +362,11 @@ export async function inspectInventory(ctx) {
   domains.sort((a, b) => (categoryRank[a.category] ?? 9) - (categoryRank[b.category] ?? 9) || a.name.localeCompare(b.name))
 
   const homeFiles = []
-  for (const spec of HOME_FILES) {
-    const content = await readOptionalUtf8(join(home, spec.relPath))
+  for (const spec of getHomeFiles()) {
+    const filePath = join(home, spec.relPath)
+    const pathInfo = await inspectHomeFilePath(filePath)
+    if (!pathInfo.exists || pathInfo.isDirectory) continue
+    const content = await readOptionalUtf8(filePath)
     if (content === null) continue
     if (spec.id === 'home-patch' && isEmptyHomePatch(content)) continue
     homeFiles.push({
@@ -334,12 +374,20 @@ export async function inspectInventory(ctx) {
       relPath: spec.relPath,
       bytes: byteLength(content),
       lines: content.split('\n').length,
-      defaultSelected: spec.defaultSelected,
+      isSymlink: pathInfo.isSymlink,
+      ...(pathInfo.isSymlink
+        ? {
+            externallyManaged: true,
+            ...(pathInfo.symlinkTarget ? { symlinkTarget: pathInfo.symlinkTarget } : {}),
+            reason: formatSymlinkManagedReason(spec.relPath, pathInfo.symlinkTarget),
+          }
+        : {}),
+      defaultSelected: pathInfo.isSymlink ? false : spec.defaultSelected,
     })
   }
 
   const credentials = []
-  for (const spec of CREDENTIAL_FILES) {
+  for (const spec of getCredentialFiles()) {
     const content = await readOptionalUtf8(join(home, spec.relPath))
     if (content === null || content.trim() === '') continue
     credentials.push({
@@ -502,21 +550,26 @@ export async function buildExportBundle(ctx, request = {}, safety = null) {
   domains.sort((a, b) => a.name.localeCompare(b.name))
 
   const homeFiles = []
-  for (const spec of HOME_FILES) {
+  for (const spec of getHomeFiles()) {
     if (selectedHomeFiles && !selectedHomeFiles.has(spec.id)) continue
-    const content = await readOptionalUtf8(join(home, spec.relPath))
+    const filePath = join(home, spec.relPath)
+    const pathInfo = await inspectHomeFilePath(filePath)
+    if (!pathInfo.exists || pathInfo.isDirectory) continue
+    if (!selectedHomeFiles && pathInfo.isSymlink) continue
+    const content = await readOptionalUtf8(filePath)
     if (content === null) continue
     if (!safety && spec.id === 'home-patch' && isEmptyHomePatch(content)) continue
     homeFiles.push({
       id: spec.id,
       relPath: spec.relPath,
       content,
+      ...(pathInfo.isSymlink ? { isSymlink: true, externallyManaged: true } : {}),
     })
   }
 
   const credentials = []
   if (includeCredentials) {
-    for (const spec of CREDENTIAL_FILES) {
+    for (const spec of getCredentialFiles()) {
       if (selectedCredentials && !selectedCredentials.has(spec.id)) continue
       const content = await readOptionalUtf8(join(home, spec.relPath))
       if (content === null || content.trim() === '') continue
@@ -690,7 +743,7 @@ export async function previewImport(ctx, request = {}) {
       continue
     }
     const liveVersion = domainVersion(live)
-    const compatibleVersions = live.unit?.descriptor?.compatibleVersions ?? []
+    const compatibleVersions = domainCompatibleVersions(live)
     const itemVersion = Number.isInteger(item.version) ? item.version : 1
     if (itemVersion !== liveVersion && !compatibleVersions.includes(itemVersion)) {
       domains.push({
@@ -756,13 +809,48 @@ export async function previewImport(ctx, request = {}) {
     })
   }
 
-  const allowedHomeMap = new Map(HOME_FILES.map(spec => [spec.id, spec]))
+  const allowedHomeMap = new Map(getHomeFiles().map(spec => [spec.id, spec]))
   const homeFiles = []
   for (const item of Array.isArray(payload.homeFiles) ? payload.homeFiles : []) {
     if (!item || typeof item.id !== 'string' || typeof item.content !== 'string') continue
     const spec = allowedHomeMap.get(item.id)
     if (!spec) continue
-    const current = await readOptionalUtf8(join(home, spec.relPath))
+    const filePath = join(home, spec.relPath)
+    const pathInfo = await inspectHomeFilePath(filePath)
+    if (pathInfo.isSymlink) {
+      homeFiles.push({
+        id: spec.id,
+        relPath: spec.relPath,
+        status: 'incompatible',
+        isSymlink: true,
+        externallyManaged: true,
+        ...(pathInfo.symlinkTarget ? { symlinkTarget: pathInfo.symlinkTarget } : {}),
+        reason: formatSymlinkManagedReason(spec.relPath, pathInfo.symlinkTarget),
+        baseSha256: null,
+        added: 0,
+        removed: 0,
+        lines: [],
+        truncated: 0,
+        defaultSelected: false,
+      })
+      continue
+    }
+    if (pathInfo.isDirectory) {
+      homeFiles.push({
+        id: spec.id,
+        relPath: spec.relPath,
+        status: 'incompatible',
+        reason: `Target path is a directory: ${spec.relPath}`,
+        baseSha256: null,
+        added: 0,
+        removed: 0,
+        lines: [],
+        truncated: 0,
+        defaultSelected: false,
+      })
+      continue
+    }
+    const current = await readOptionalUtf8(filePath)
     const unchanged = current === item.content
     const diff = unchanged ? { added: 0, removed: 0, lines: [], truncated: 0 } : diffText(current ?? '', item.content)
     homeFiles.push({
@@ -778,7 +866,7 @@ export async function previewImport(ctx, request = {}) {
     })
   }
 
-  const allowedCredMap = new Map(CREDENTIAL_FILES.map(spec => [spec.id, spec]))
+  const allowedCredMap = new Map(getCredentialFiles().map(spec => [spec.id, spec]))
   const credentials = []
   for (const item of Array.isArray(payload.credentials) ? payload.credentials : []) {
     if (!item || typeof item.id !== 'string' || typeof item.content !== 'string') continue
@@ -942,6 +1030,88 @@ export async function prepareReplacement(ctx, request) {
   return { ...snapshot, ...checkCoverage(request, source, snapshot, configs) }
 }
 
+async function writeRollbackSnapshot(home, snapshot) {
+  const dir = join(home, 'state')
+  const fileName = `config-backup-rollback-${formatStamp(new Date())}-${randomUUID().slice(0, 8)}.json`
+  const filePath = join(dir, fileName)
+  await writeAtomic(filePath, `${JSON.stringify(snapshot, null, 2)}\n`, 0o600)
+  return filePath
+}
+
+async function restoreFileFromUndo(filePath, existed, previousContent, mode) {
+  if (existed && typeof previousContent === 'string') {
+    await writeAtomic(filePath, previousContent, mode)
+    return
+  }
+  await rm(filePath, { force: true })
+}
+
+async function executeRollback(ctx, undoStack) {
+  const rollbackErrors = []
+  const dshFsBus = globalThis[BUS_KEY]
+  for (let i = undoStack.length - 1; i >= 0; i -= 1) {
+    const step = undoStack[i]
+    try {
+      if (step.kind === 'homeFile' || step.kind === 'credential') {
+        await restoreFileFromUndo(step.targetPath, step.existed, step.previousContent, step.mode)
+      } else if (step.kind === 'config') {
+        await ctx.configEditor.edit(step.entry, () => structuredClone(step.previousCurrent))
+      } else if (step.kind === 'domain') {
+        if (step.hadGlobal) {
+          await step.live.global.set(structuredClone(step.previousGlobal))
+        }
+        for (const [tableName, prevRecords] of Object.entries(step.previousTables)) {
+          const table = step.live.table(tableName)
+          const currentKeys = [...table.entries()].map(([k]) => k)
+          const toDelete = currentKeys.filter(k => !Object.hasOwn(prevRecords, k))
+          if (toDelete.length > 0) await table.deleteMany(toDelete)
+          for (const [key, value] of Object.entries(prevRecords)) {
+            await table.put(key, structuredClone(value))
+          }
+        }
+      } else if (step.kind === 'dshFs') {
+        let restoredViaBus = false
+        const area = areaById(step.areaId)
+        if (
+          step.existed
+          && typeof step.previousContent === 'string'
+          && dshFsBus
+          && typeof dshFsBus.restoreMount === 'function'
+          && Array.isArray(area?.mountIds)
+        ) {
+          for (const mountId of area.mountIds) {
+            try {
+              const outcome = await dshFsBus.restoreMount(mountId, [{
+                relPath: step.relPath,
+                targetPath: step.targetPath,
+                content: step.previousContent,
+              }])
+              if (outcome?.supported) {
+                restoredViaBus = true
+                break
+              }
+            } catch {}
+          }
+        }
+        if (!restoredViaBus) {
+          if (step.existed && typeof step.previousContent === 'string') {
+            await writeDshFsAtomic(step.fsRoot, step.relPath, step.previousContent)
+          } else {
+            await rm(step.targetPath, { force: true })
+          }
+        }
+      }
+    } catch (error) {
+      rollbackErrors.push({
+        kind: step.kind,
+        id: step.id,
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+  return rollbackErrors
+}
+
 export async function applyImport(ctx, request = {}) {
   const { payload } = await unwrapBundle(request.bundle, request.passphrase)
   const tableMode = request.tableMode === 'replace' ? 'replace' : 'merge'
@@ -960,26 +1130,150 @@ export async function applyImport(ctx, request = {}) {
 
   const results = []
   const restartItems = []
+  const reloadActions = []
+  const undoStack = []
+  const rollbackSnapshotEntries = {
+    createdAt: new Date().toISOString(),
+    profile: ctx.profileContext?.name ?? 'unknown',
+    homeFiles: {},
+    configs: {},
+    domains: {},
+    credentials: {},
+    dshFs: {},
+  }
+  let rollbackSnapshotPath = null
+  let shouldRollback = false
 
-  const allowedHomeMap = new Map(HOME_FILES.map(spec => [spec.id, spec]))
+  const allowedHomeMap = new Map(getHomeFiles().map(spec => [spec.id, spec]))
+  const allowedCredMap = new Map(getCredentialFiles().map(spec => [spec.id, spec]))
+
+  // Capture a pre-restore local snapshot of targeted items before mutating anything.
+  try {
+    for (const item of Array.isArray(payload.homeFiles) ? payload.homeFiles : []) {
+      if (!item || !selectedHomeFiles.has(item.id)) continue
+      const spec = allowedHomeMap.get(item.id)
+      if (!spec) continue
+      const targetPath = join(home, spec.relPath)
+      const pathInfo = await inspectHomeFilePath(targetPath)
+      if (!pathInfo.isSymlink && !pathInfo.isDirectory) {
+        rollbackSnapshotEntries.homeFiles[spec.id] = {
+          relPath: spec.relPath,
+          existed: pathInfo.exists,
+          content: await readOptionalUtf8(targetPath),
+        }
+      }
+    }
+    for (const item of Array.isArray(payload.configs) ? payload.configs : []) {
+      if (!item || !selectedConfigs.has(item.id) || item.id === SELF_ENTRY_ID) continue
+      const entry = ctx.configEditor.entries().find(row => row.options.id === item.id)
+      if (entry) {
+        rollbackSnapshotEntries.configs[item.id] = structuredClone(entry.options.config ?? {})
+      }
+    }
+    const preStorageDomain = ctx.get('storageDomain')
+    for (const item of Array.isArray(payload.domains) ? payload.domains : []) {
+      if (!item || !selectedDomains.has(item.name)) continue
+      const live = preStorageDomain?.get?.(item.name)
+      if (live) {
+        const state = domainState(live, item)
+        rollbackSnapshotEntries.domains[item.name] = {
+          version: state.version,
+          hasGlobal: state.hasGlobal,
+          ...(state.hasGlobal ? { global: structuredClone(state.global) } : {}),
+          tables: structuredClone(state.tables),
+        }
+      }
+    }
+    for (const item of Array.isArray(payload.credentials) ? payload.credentials : []) {
+      if (!item || !selectedCredentials.has(item.id)) continue
+      const spec = allowedCredMap.get(item.id)
+      if (!spec) continue
+      const filePath = join(home, spec.relPath)
+      const current = await readOptionalUtf8(filePath)
+      rollbackSnapshotEntries.credentials[spec.id] = {
+        relPath: spec.relPath,
+        existed: current !== null,
+        content: current,
+      }
+    }
+    if (selectedDshFs.size > 0 && Array.isArray(payload.dshFs)) {
+      const fsRoot = join(home, 'fs')
+      for (const item of payload.dshFs) {
+        if (!item || typeof item.relPath !== 'string' || !selectedDshFs.has(item.relPath)) continue
+        const spec = matchDshFsAllowlist(item.relPath)
+        if (!spec) continue
+        try {
+          const targetPath = await resolveSafeDshFsTarget(fsRoot, spec.relPath)
+          const current = await readOptionalUtf8(targetPath)
+          rollbackSnapshotEntries.dshFs[spec.relPath] = {
+            existed: current !== null,
+            content: current,
+          }
+        } catch {}
+      }
+    }
+    rollbackSnapshotPath = await writeRollbackSnapshot(home, rollbackSnapshotEntries)
+  } catch {
+    rollbackSnapshotPath = null
+  }
+
   for (const item of Array.isArray(payload.homeFiles) ? payload.homeFiles : []) {
+    if (shouldRollback) break
     if (!item || !selectedHomeFiles.has(item.id) || typeof item.content !== 'string') continue
     const spec = allowedHomeMap.get(item.id)
     if (!spec) continue
+    const targetPath = join(home, spec.relPath)
     try {
-      if (sha256Hex(await readOptionalUtf8(join(home, spec.relPath))) !== hashes.get(`homeFile:${spec.id}`)) {
-        results.push({ kind: 'homeFile', id: spec.id, status: 'stale', message: STALE_MESSAGE })
+      const pathInfo = await inspectHomeFilePath(targetPath)
+      if (pathInfo.isSymlink) {
+        results.push({
+          kind: 'homeFile',
+          id: spec.id,
+          status: 'skipped',
+          message: formatSymlinkManagedReason(spec.relPath, pathInfo.symlinkTarget),
+        })
         continue
       }
-      await writeAtomic(join(home, spec.relPath), item.content, 0o644)
+      if (pathInfo.isDirectory) {
+        results.push({
+          kind: 'homeFile',
+          id: spec.id,
+          status: 'skipped',
+          message: `Target path is a directory: ${spec.relPath}`,
+        })
+        continue
+      }
+      const previousContent = await readOptionalUtf8(targetPath)
+      if (sha256Hex(previousContent) !== hashes.get(`homeFile:${spec.id}`)) {
+        results.push({ kind: 'homeFile', id: spec.id, status: 'stale', message: STALE_MESSAGE })
+        if (undoStack.length > 0) shouldRollback = true
+        continue
+      }
+      if (previousContent !== item.content) {
+        await writeAtomic(targetPath, item.content, 0o644)
+        undoStack.push({
+          kind: 'homeFile',
+          id: spec.id,
+          targetPath,
+          existed: pathInfo.exists,
+          previousContent,
+          mode: 0o644,
+        })
+      }
       results.push({ kind: 'homeFile', id: spec.id, status: 'applied' })
-      if (spec.id === 'home-patch') restartItems.push(spec.relPath)
-    } catch {
+      if (spec.id === 'home-patch' || spec.restartRecommended) restartItems.push(spec.relPath)
+    } catch (error) {
+      if (error?.code === 'SYMLINK_PROTECTED') {
+        results.push({ kind: 'homeFile', id: spec.id, status: 'skipped', message: error.message })
+        continue
+      }
       results.push({ kind: 'homeFile', id: spec.id, status: 'failed' })
+      shouldRollback = true
     }
   }
 
   for (const item of Array.isArray(payload.configs) ? payload.configs : []) {
+    if (shouldRollback) break
     if (!item || !selectedConfigs.has(item.id) || item.id === SELF_ENTRY_ID) continue
     const entry = ctx.configEditor.entries().find(row => row.options.id === item.id)
     if (!entry) {
@@ -987,21 +1281,32 @@ export async function applyImport(ctx, request = {}) {
       continue
     }
     try {
+      let previousCurrent = null
+      let mutated = false
       await ctx.configEditor.edit(entry, (current, inherited) => {
         if (configHash(entry, current ?? {}, inherited) !== hashes.get(`config:${item.id}`)) {
           throw new BackupError('STALE_CONFIG', STALE_MESSAGE)
         }
+        previousCurrent = structuredClone(current ?? {})
         const { desired } = resolveDesiredConfig(item, current, inherited, expand)
+        if (!deepEqual(previousCurrent, desired)) mutated = true
         return desired
       })
+      if (mutated) {
+        undoStack.push({ kind: 'config', id: item.id, entry, previousCurrent })
+        reloadActions.push(`config:${item.id}`)
+      }
       results.push({ kind: 'config', id: item.id, status: 'applied' })
     } catch (error) {
-      results.push({ kind: 'config', id: item.id, status: error?.code === 'STALE_CONFIG' ? 'stale' : 'failed' })
+      const status = error?.code === 'STALE_CONFIG' ? 'stale' : 'failed'
+      results.push({ kind: 'config', id: item.id, status })
+      if (status === 'failed' || undoStack.length > 0) shouldRollback = true
     }
   }
 
   const storageDomain = ctx.get('storageDomain')
   for (const item of Array.isArray(payload.domains) ? payload.domains : []) {
+    if (shouldRollback) break
     if (!item || !selectedDomains.has(item.name)) continue
     const live = storageDomain?.get?.(item.name)
     if (!live) {
@@ -1009,18 +1314,23 @@ export async function applyImport(ctx, request = {}) {
       continue
     }
     const liveVersion = domainVersion(live)
-    const compatibleVersions = live.unit?.descriptor?.compatibleVersions ?? []
+    const compatibleVersions = domainCompatibleVersions(live)
     const itemVersion = Number.isInteger(item.version) ? item.version : 1
     if (itemVersion !== liveVersion && !compatibleVersions.includes(itemVersion)) {
       results.push({ kind: 'domain', id: item.name, status: 'skipped', message: `Version mismatch (backup v${itemVersion}, host v${liveVersion})` })
       continue
     }
+    let state = null
+    let domainMutated = false
     try {
-      const state = domainState(live, item)
+      state = domainState(live, item)
       if (domainHash(state) !== hashes.get(`domain:${item.name}`)) {
         results.push({ kind: 'domain', id: item.name, status: 'stale', message: STALE_MESSAGE })
+        if (undoStack.length > 0) shouldRollback = true
         continue
       }
+      const previousGlobal = state.hasGlobal ? structuredClone(state.global) : undefined
+      const previousTables = structuredClone(state.tables)
       if (state.hasGlobal && item.global !== undefined) {
         const currentGlobal = state.global
         const partialKeys = Array.isArray(item.partialGlobalKeys) && item.partialGlobalKeys.length > 0 ? item.partialGlobalKeys : null
@@ -1030,6 +1340,7 @@ export async function applyImport(ctx, request = {}) {
           : expandedGlobal
         if (!deepEqual(currentGlobal, nextGlobal)) {
           await live.global.set(nextGlobal)
+          domainMutated = true
         }
       }
       for (const [tableName, before] of Object.entries(state.tables)) {
@@ -1040,7 +1351,10 @@ export async function applyImport(ctx, request = {}) {
         const nextRecords = expand(structuredClone(item.tables[tableName]))
         if (tableMode === 'replace') {
           const toDelete = Object.keys(before).filter(key => !Object.hasOwn(nextRecords, key))
-          if (toDelete.length > 0) await table.deleteMany(toDelete)
+          if (toDelete.length > 0) {
+            await table.deleteMany(toDelete)
+            domainMutated = true
+          }
         }
         for (const [key, value] of Object.entries(nextRecords)) {
           if (!deepEqual(table.get(key), Object.hasOwn(before, key) ? before[key] : undefined)) {
@@ -1048,19 +1362,42 @@ export async function applyImport(ctx, request = {}) {
           }
           if (!deepEqual(table.get(key), value)) {
             await table.put(key, value)
+            domainMutated = true
           }
         }
+      }
+      if (domainMutated) {
+        undoStack.push({
+          kind: 'domain',
+          id: item.name,
+          live,
+          hadGlobal: state.hasGlobal,
+          previousGlobal,
+          previousTables,
+        })
       }
       results.push({ kind: 'domain', id: item.name, status: 'applied' })
       const rule = classifyDomain(item.name)
       if (rule?.restartRecommended) restartItems.push(item.name)
     } catch (error) {
-      results.push({ kind: 'domain', id: item.name, status: error?.code === 'STALE_DOMAIN' ? 'stale' : 'failed' })
+      if (domainMutated && state) {
+        undoStack.push({
+          kind: 'domain',
+          id: item.name,
+          live,
+          hadGlobal: state.hasGlobal,
+          previousGlobal: state.hasGlobal ? structuredClone(state.global) : undefined,
+          previousTables: structuredClone(state.tables),
+        })
+      }
+      const status = error?.code === 'STALE_DOMAIN' ? 'stale' : 'failed'
+      results.push({ kind: 'domain', id: item.name, status })
+      if (status === 'failed' || undoStack.length > 0) shouldRollback = true
     }
   }
 
-  const allowedCredMap = new Map(CREDENTIAL_FILES.map(spec => [spec.id, spec]))
   for (const item of Array.isArray(payload.credentials) ? payload.credentials : []) {
+    if (shouldRollback) break
     if (!item || !selectedCredentials.has(item.id) || typeof item.content !== 'string') continue
     const spec = allowedCredMap.get(item.id)
     if (!spec) continue
@@ -1069,23 +1406,36 @@ export async function applyImport(ctx, request = {}) {
       const current = await readOptionalUtf8(filePath)
       if (sha256Hex(current) !== hashes.get(`credential:${spec.id}`)) {
         results.push({ kind: 'credential', id: spec.id, status: 'stale', message: STALE_MESSAGE })
+        if (undoStack.length > 0) shouldRollback = true
         continue
       }
       const target = resolveCredentialTarget(spec, current, item.content, credentialMode)
-      if (target.content !== current) await writeAtomic(filePath, target.content, 0o600)
+      if (target.content !== current) {
+        await writeAtomic(filePath, target.content, 0o600)
+        undoStack.push({
+          kind: 'credential',
+          id: spec.id,
+          targetPath: filePath,
+          existed: current !== null,
+          previousContent: current,
+          mode: 0o600,
+        })
+      }
       results.push({ kind: 'credential', id: spec.id, status: 'applied' })
       restartItems.push(spec.relPath)
     } catch {
       results.push({ kind: 'credential', id: spec.id, status: 'failed' })
+      shouldRollback = true
     }
   }
 
-  if (selectedDshFs.size > 0 && Array.isArray(payload.dshFs)) {
+  if (!shouldRollback && selectedDshFs.size > 0 && Array.isArray(payload.dshFs)) {
     const installedDshFsPlugins = await detectInstalledDshFsPlugins(ctx, home)
     const fsRoot = join(home, 'fs')
     const seenDshFs = new Set()
     const pendingByArea = new Map()
     for (const item of payload.dshFs) {
+      if (shouldRollback) break
       if (!item || typeof item.relPath !== 'string' || !selectedDshFs.has(item.relPath) || typeof item.content !== 'string') continue
       if (seenDshFs.has(item.relPath)) continue
       seenDshFs.add(item.relPath)
@@ -1103,6 +1453,7 @@ export async function applyImport(ctx, request = {}) {
         const current = await readOptionalUtf8(targetPath)
         if (sha256Hex(current) !== hashes.get(`dshFs:${spec.relPath}`)) {
           results.push({ kind: 'dshFs', id: spec.relPath, status: 'stale', message: STALE_MESSAGE })
+          if (undoStack.length > 0) shouldRollback = true
           continue
         }
         const nextContent = shouldExpand ? expandHomePathsInText(item.content, osHome) : item.content
@@ -1115,14 +1466,16 @@ export async function applyImport(ctx, request = {}) {
           bucket = []
           pendingByArea.set(spec.area, bucket)
         }
-        bucket.push({ relPath: spec.relPath, targetPath, content: nextContent })
+        bucket.push({ relPath: spec.relPath, targetPath, content: nextContent, existed: current !== null, previousContent: current })
       } catch {
         results.push({ kind: 'dshFs', id: spec.relPath, status: 'failed' })
+        shouldRollback = true
       }
     }
 
     const dshFsBus = globalThis[BUS_KEY]
     for (const [areaId, files] of pendingByArea) {
+      if (shouldRollback) break
       const area = areaById(areaId)
       let restoredViaBus = false
       if (dshFsBus && typeof dshFsBus.restoreMount === 'function' && Array.isArray(area?.mountIds)) {
@@ -1131,13 +1484,25 @@ export async function applyImport(ctx, request = {}) {
             const outcome = await dshFsBus.restoreMount(mountId, files)
             if (outcome?.supported) {
               restoredViaBus = true
+              reloadActions.push(`dsh-fs:${areaId}`)
               for (const file of files) {
+                undoStack.push({
+                  kind: 'dshFs',
+                  id: file.relPath,
+                  areaId,
+                  fsRoot,
+                  relPath: file.relPath,
+                  targetPath: file.targetPath,
+                  existed: file.existed,
+                  previousContent: file.previousContent,
+                })
                 results.push({ kind: 'dshFs', id: file.relPath, status: 'applied' })
               }
               break
             }
           } catch {
             restoredViaBus = true
+            shouldRollback = true
             for (const file of files) {
               results.push({ kind: 'dshFs', id: file.relPath, status: 'failed' })
             }
@@ -1148,15 +1513,40 @@ export async function applyImport(ctx, request = {}) {
       if (!restoredViaBus) {
         let wroteAny = false
         for (const file of files) {
+          if (shouldRollback) break
           try {
             await writeDshFsAtomic(fsRoot, file.relPath, file.content)
             wroteAny = true
+            undoStack.push({
+              kind: 'dshFs',
+              id: file.relPath,
+              areaId,
+              fsRoot,
+              relPath: file.relPath,
+              targetPath: file.targetPath,
+              existed: file.existed,
+              previousContent: file.previousContent,
+            })
             results.push({ kind: 'dshFs', id: file.relPath, status: 'applied' })
           } catch {
             results.push({ kind: 'dshFs', id: file.relPath, status: 'failed' })
+            shouldRollback = true
           }
         }
         if (wroteAny) restartItems.push(`dsh-fs:${areaId}`)
+      }
+    }
+  }
+
+  let rolledBack = false
+  let rollbackErrors = []
+  if (shouldRollback && undoStack.length > 0) {
+    rollbackErrors = await executeRollback(ctx, undoStack)
+    rolledBack = true
+    for (const row of results) {
+      if (row.status === 'applied') {
+        row.status = 'rolled_back'
+        row.message = 'Rolled back automatically after a later restore failure'
       }
     }
   }
@@ -1165,13 +1555,24 @@ export async function applyImport(ctx, request = {}) {
   for (const { kind, id } of request.selection) {
     if (!reported.has(`${kind}:${id}`)) results.push({ kind, id, status: 'skipped' })
   }
+  const uniqueRestartItems = rolledBack ? [] : [...new Set(restartItems)]
+  const restartRecommended = uniqueRestartItems.length > 0
   return {
     applied: results.filter(r => r.status === 'applied').length,
     skipped: results.filter(r => r.status === 'skipped').length,
     failed: results.filter(r => r.status === 'failed').length,
     stale: results.filter(r => r.status === 'stale').length,
-    restartRecommended: restartItems.length > 0,
-    restartItems: [...new Set(restartItems)],
+    rolledBack,
+    rollbackSnapshotPath,
+    ...(rollbackErrors.length > 0 ? { rollbackErrors } : {}),
+    reloadActions: rolledBack ? [] : [...new Set(reloadActions)],
+    restartRecommended,
+    restartItems: uniqueRestartItems,
+    ...(restartRecommended
+      ? {
+          restartHint: `Reload or restart the DSH host process to activate restored items: ${uniqueRestartItems.join(', ')}.`,
+        }
+      : {}),
     results,
   }
 }

@@ -152,6 +152,7 @@ export async function enrichContext(ctx, scope, lists) {
       taskBoard: Boolean(tb),
       taskBoardProject: matchedProject ? { id: matchedProject.id, name: matchedProject.name } : null,
       eventRouter: Boolean(ctx.get('eventRouter')),
+      githubPanel: Boolean(globalThis[Symbol.for('dsh-plugins.github-panel.v1')]?.getSessionOverview),
     },
   }
 }
@@ -183,6 +184,19 @@ export async function links(ctx, origin) {
     } },
   })
   let tail = Promise.resolve()
+  const listeners = new Set()
+
+  function notifyChange(event) {
+    for (const listener of [...listeners]) {
+      try { listener(event) } catch {}
+    }
+  }
+
+  function subscribe(listener) {
+    if (typeof listener !== 'function') return () => {}
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  }
 
   const MAX_LIST_ROWS = 120
 
@@ -267,6 +281,7 @@ export async function links(ctx, origin) {
       }
       const keep = rows.filter(row => !match(row) || row.item.turn !== item.turn)
       await global.set([{ sessionId, cwd, origin, item }, ...keep].slice(0, 2000))
+      notifyChange({ kind: 'presented', artifactId: item.id, sessionId, item })
       return item
     })
     tail = write.catch(() => {})
@@ -274,30 +289,44 @@ export async function links(ctx, origin) {
   }
 
   function markSubmitted({ artifactId, title, rev, sessionId }) {
-    if (!artifactId) return Promise.resolve()
+    if (!artifactId) return Promise.resolve(false)
     const write = tail.then(async () => {
       const { global } = domain
       const rows = global.get()
+      const nextRev = Number.isSafeInteger(rev) && rev >= 0 ? rev : undefined
       let changed = false
+      const affectedSessions = new Set()
       const next = rows.map(row => {
         if (row.origin !== origin || row.item.id !== artifactId) return row
         if (sessionId && row.sessionId !== sessionId) return row
-        if (row.item.reviewStatus === 'in-review' && (!rev || row.item.rev === rev)) return row
+        if (row.item.reviewStatus === 'in-review' && (nextRev === undefined || row.item.rev === nextRev)) return row
         changed = true
+        if (row.sessionId) affectedSessions.add(row.sessionId)
         return {
           ...row,
           item: {
             ...row.item,
             ...(title && row.item.title === row.item.id ? { title } : {}),
+            ...(nextRev !== undefined ? { rev: nextRev } : {}),
             reviewStatus: 'in-review',
           },
         }
       })
-      if (changed) await global.set(next)
+      if (changed) {
+        await global.set(next)
+        notifyChange({
+          kind: 'submitted',
+          artifactId,
+          ...(sessionId ? { sessionId } : {}),
+          sessionIds: [...affectedSessions],
+          ...(nextRev !== undefined ? { rev: nextRev } : {}),
+        })
+      }
+      return changed
     })
     tail = write.catch(() => {})
     return write
   }
 
-  return { list, listRows, listRowsBundle, save, markSubmitted }
+  return { list, listRows, listRowsBundle, save, markSubmitted, subscribe }
 }

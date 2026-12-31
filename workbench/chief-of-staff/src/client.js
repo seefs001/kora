@@ -305,50 +305,6 @@ window.__ModuleLoader__.load({
       return { blocked, unread: unreadList.length, urgentInbox, hasWarning: blocked > 0 }
     }
 
-    function getPanelNavBus() {
-      const root = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : null)
-      if (!root) return null
-      const key = Symbol.for('dsh-plugins.panel-nav.v1')
-      if (!root[key]) {
-        let seq = 0
-        const latest = new Map()
-        const listeners = new Map()
-        root[key] = {
-          version: 1,
-          navigate(panelId, target = null) {
-            if (typeof panelId !== 'string' || !panelId) return { seq: 0, handled: false }
-            seq += 1
-            const entry = { panelId, target: target && typeof target === 'object' ? { ...target } : null, seq, ts: Date.now() }
-            latest.set(panelId, entry)
-            let handled = false
-            const set = listeners.get(panelId)
-            if (set) {
-              for (const fn of Array.from(set)) {
-                try {
-                  if (fn(entry) === true) handled = true
-                } catch {}
-              }
-            }
-            return { seq, handled }
-          },
-          peek(panelId) {
-            return latest.get(panelId) ?? null
-          },
-          subscribe(panelId, fn) {
-            if (typeof panelId !== 'string' || !panelId || typeof fn !== 'function') return () => {}
-            let set = listeners.get(panelId)
-            if (!set) { set = new Set(); listeners.set(panelId, set) }
-            set.add(fn)
-            return () => {
-              set.delete(fn)
-              if (set.size === 0) listeners.delete(panelId)
-            }
-          },
-        }
-      }
-      return root[key]
-    }
-
     const shallowEq = (a, b) => {
       if (Object.is(a, b)) return true
       if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
@@ -724,14 +680,26 @@ window.__ModuleLoader__.load({
 
         const openArtifact = (artifactId, sessionId) => {
           if (typeof artifactId !== 'string' || !/^[\w-]{1,160}$/.test(artifactId)) return
-          const result = getPanelNavBus()?.navigate('artifacts', { artifactId, sessionId })
-          if (!result?.handled) toastErr(t('artifactUnavailable'))
+          const layout = ctx.get('layout')
+          if (typeof layout?.navigatePanel !== 'function') {
+            toastErr(t('artifactUnavailable'))
+            return
+          }
+          void Promise.resolve(layout.navigatePanel('artifacts', { params: { artifactId, sessionId } })).then(res => {
+            if (!res?.handled) toastErr(t('artifactUnavailable'))
+          }).catch(() => toastErr(t('artifactUnavailable')))
         }
 
         const navigatePanel = (panelId, target = null) => {
-          const res = getPanelNavBus()?.navigate(panelId, target)
-          if (!res?.handled) ctx.get('layout')?.selectPanel?.(panelId)
-          return Boolean(res?.handled)
+          const layout = ctx.get('layout')
+          if (typeof layout?.navigatePanel === 'function') {
+            void Promise.resolve(layout.navigatePanel(panelId, target && typeof target === 'object' ? { params: target } : undefined))
+              .then(res => { if (!res?.handled) layout.selectPanel?.(panelId) })
+              .catch(() => layout.selectPanel?.(panelId))
+            return true
+          }
+          layout?.selectPanel?.(panelId)
+          return false
         }
 
         const openBoard = (target = null) => navigatePanel('task-board', target && typeof target === 'object' ? target : (target ? { taskId: target } : null))
@@ -774,21 +742,50 @@ window.__ModuleLoader__.load({
           else openDeskPanel(deskId)
         }
 
-        const navBus = getPanelNavBus()
-        const applyNav = (entry, switchPanel) => {
-          const tg = entry?.target ?? {}
+        const applyNav = (params, switchPanel) => {
+          const tg = params ?? {}
           const str = v => (isStr(v) && v ? v : null)
           const deskId = str(tg.deskId) || (str(tg.projectId) ? resolveDeskIdForProject(snap, tg.projectId) : null)
           const wikiPage = str(tg.wikiPage)
           if (tg.filters || snap.pendingReturn) setSnap({ pendingReturn: tg.filters ? tg : null })
           openDeskPanel(deskId, str(tg.modal), str(tg.tab) || (wikiPage ? 'wiki' : null), wikiPage, switchPanel)
-          return true
+          return { handled: true }
         }
-        const offNav = navBus ? navBus.subscribe(PANEL_ID, entry => applyNav(entry, true)) : null
-        if (navBus) {
-          const pendingNav = navBus.peek(PANEL_ID)
-          if (pendingNav && Date.now() - pendingNav.ts < 15000) applyNav(pendingNav, false)
-        }
+        let offNav = null
+        ctx.inject?.(['layout'], scope => {
+          if (typeof scope.layout?.registerPanelNavigator !== 'function') return
+          offNav?.()
+          offNav = scope.layout.registerPanelNavigator(PANEL_ID, target => applyNav(target?.params ?? null, true))
+        })
+        ctx.inject?.(['toolLens'], scope => {
+          if (typeof scope.toolLens?.registerPathResolver !== 'function') return
+          const cleanSeg = seg => (!seg || seg.startsWith('_') || seg.endsWith('.conflict') || seg.endsWith('.conflict.md') || seg.endsWith('.error.json') ? '' : seg)
+          scope.effect(() => scope.toolLens.registerPathResolver({
+            id: PANEL_ID,
+            kind: 'cos',
+            order: 10,
+            panelId: PANEL_ID,
+            icon: IconCompass,
+            highlightIcon: 'edit',
+            matchPath({ dshFsRel, locale }) {
+              if (!/^fs\/board\/chief-of-staff(?:\/|$)/.test(dshFsRel)) return null
+              const cm = /^fs\/board\/chief-of-staff\/desks\/([^/]+)(?:\/wiki\/(.+\.md))?/.exec(dshFsRel)
+              const deskId = cleanSeg(cm?.[1] ?? '')
+              const wikiPage = cm?.[2] ?? ''
+              const zh = locale === 'zh'
+              return {
+                label: zh ? '在参谋长打开' : 'Open in Chief of Staff',
+                title: zh ? '在参谋长面板中打开' : 'Open in Chief of Staff panel',
+                highlightLabel: zh ? '参谋长笔记' : 'Chief of Staff',
+                ...(deskId ? { entityId: deskId } : {}),
+                params: {
+                  ...(deskId ? { deskId } : {}),
+                  ...(wikiPage ? { tab: 'wiki', wikiPage } : {}),
+                },
+              }
+            },
+          }), 'chief-of-staff: tool-lens path resolver')
+        })
 
         const runBusy = async fn => {
           setSnap({ busy: true })
@@ -1907,7 +1904,7 @@ window.__ModuleLoader__.load({
           IconPlayOutlineRegular, IconRightUpOutlineRegular,
           useLocaleRev, useSlice, useRowContextMenu: useLazyRowContextMenu, findViewById, deskBoardTarget,
           setSnap, refresh, fetchJson, loadModelCatalog, enterActivePanel, toastOk, toastErr,
-          openSession, openArtifact, openBoard, openBoardTask, openBoardRoutine, openItemTarget,
+          openSession, openArtifact, navigatePanel, openBoard, openBoardTask, openBoardRoutine, openItemTarget,
           openDeskChat, triggerShift, syncInbox, triggerRetro, togglePauseDesk,
           registerPageLocale(ns, copy) {
             offPageLocale?.()

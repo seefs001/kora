@@ -143,6 +143,41 @@ export async function apply(ctx) {
   let closed = false
   let tail = Promise.resolve()
   let sessionRev = 0
+  let policyControl = null
+
+  const invalidateSkillPolicy = () => {
+    try { policyControl?.invalidate?.() } catch {}
+  }
+
+  const policyChanged = (prev, next) => (
+    prev.sticky !== next.sticky
+    || prev.muted !== next.muted
+    || prev.sessionSticky !== next.sessionSticky
+  )
+
+  ctx.inject(['skills'], skillScope => {
+    if (typeof skillScope.skills?.registerPolicy !== 'function') return
+    skillScope.skills.registerPolicy(control => {
+      policyControl = control
+      return {
+        name: 'cheat-sheet',
+        resolve(options) {
+          if (closed) return { muted: [], sticky: [] }
+          const state = domain.global.get()
+          const scope = options?.scope
+          const sessionId = (typeof options?.sessionId === 'string' && options.sessionId)
+            || (typeof scope?.session?.id === 'string' && scope.session.id)
+            || (typeof scope?.id === 'string' && scope.id)
+            || null
+          const muted = Array.isArray(state.muted) ? state.muted : []
+          const sticky = sessionId
+            ? effectiveStickyForSession(state, sessionId)
+            : (Array.isArray(state.sticky) ? state.sticky : [])
+          return { muted, sticky }
+        },
+      }
+    })
+  })
 
   const enqueue = fn => {
     const result = tail.then(fn)
@@ -166,6 +201,7 @@ export async function apply(ctx) {
           muted: nextPrefs.muted,
           recipes: nextPrefs.recipes,
         })
+        invalidateSkillPolicy()
       }
       bus.emitChange({ mount: MOUNT_ID, rev: meta.rev, ...(meta.path ? { path: meta.path } : {}) })
     },
@@ -179,6 +215,9 @@ export async function apply(ctx) {
     if (next !== current) {
       await domain.global.set(next)
       if (!closed) {
+        if (policyChanged(current, next)) {
+          invalidateSkillPolicy()
+        }
         if (!prefsEqual(current, next)) {
           try {
             await fsStore.syncPrefsToDisk(next)
@@ -337,6 +376,7 @@ export async function apply(ctx) {
         ...(cwd ? { cwd } : {}),
         ...(environment ? { environment } : {}),
         ...(scope !== undefined ? { scope } : {}),
+        ...(sid ? { sessionId: sid } : {}),
         signal: AbortSignal.timeout(10_000),
       })
     } finally {
@@ -391,6 +431,7 @@ export async function apply(ctx) {
         const queryOpts = {
           ...(remoteCtx.cwd ? { cwd: remoteCtx.cwd } : {}),
           ...(scope !== undefined ? { scope } : {}),
+          ...(sid ? { sessionId: sid } : {}),
           signal: AbortSignal.timeout(10_000),
         }
         const rawHub = typeof registry.list === 'function'
@@ -414,7 +455,7 @@ export async function apply(ctx) {
     }
     const remoteResult = remoteCtx.machineId
       ? await remoteSkills.listRemoteSkills({ machineId: remoteCtx.machineId, cwd: remoteCtx.cwd, force: refresh })
-      : { skills: [], machineId: null, machineLabel: null, offline: false, cached: false }
+      : { skills: [], machineId: null, machineLabel: null, offline: false, cached: false, remoteError: null }
     const skills = mergeHubAndRemoteSkills(hubSkills, remoteResult.skills)
     return {
       skills,
@@ -424,6 +465,7 @@ export async function apply(ctx) {
       machineLabel: remoteResult.machineLabel,
       remoteOffline: remoteResult.offline,
       remoteCached: remoteResult.cached,
+      remoteError: remoteResult.remoteError ?? null,
     }
   }
 
@@ -458,6 +500,7 @@ export async function apply(ctx) {
         muted: syncedPrefs.muted,
         recipes: syncedPrefs.recipes,
       })
+      invalidateSkillPolicy()
     }
   } catch (error) {
     ctx.logger?.warn?.(`cheat-sheet: DSH-FS init failed: ${error?.message ?? error}`)

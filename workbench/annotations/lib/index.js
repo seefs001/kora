@@ -15,6 +15,8 @@ import {
   OpError,
   applyReceipt,
   applyOp,
+  compactMessageText,
+  digestMessageText,
   formatAnnotationsContext,
   formatAnnotationsPointer,
   getSessionItems,
@@ -41,20 +43,198 @@ function withPreview(result) {
   return { ...result, included }
 }
 
-async function annotateOutdatedItems(items, cwd, signal) {
-  if (!cwd || !Array.isArray(items) || items.length === 0) return items
-  let realRoot
-  try {
-    realRoot = await realpath(resolvePath(cwd))
-  } catch {
-    return items
+const SURFACE_EVENT_TYPES = new Set([
+  'system/message',
+  'developer/message',
+  'user/message',
+  'assistant/message',
+  'tool/result',
+])
+
+function blocksText(content) {
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n\n')
+}
+
+function stripMarkdownForCompare(text) {
+  return String(text ?? '')
+    .replace(/```[^\n]*\n([\s\S]*?)```/gu, '$1')
+    .replace(/`([^`]+)`/gu, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/gu, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
+    .replace(/^\s{0,3}#{1,6}\s+/gmu, '')
+    .replace(/^\s{0,3}>\s?/gmu, '')
+    .replace(/^\s{0,3}(?:[-*+]|\d+\.)\s+/gmu, '')
+    .replace(/(\*\*|__|~~|\*|_)/gu, '')
+}
+
+function buildMessageSurfaceIndex(events, liveSurfaceNodes) {
+  if (!Array.isArray(events) || events.length === 0) return null
+  const surface = []
+  const byMessageId = new Map()
+  const bySeq = new Map()
+
+  for (const event of events) {
+    if (!event || !SURFACE_EVENT_TYPES.has(event.type)) continue
+    const op = event.surfaceOp
+    if (op === 'append') {
+      surface.push(event.seq)
+      if (event.type === 'user/message' && event.data?.source?.kind === 'user' && typeof event.data.id === 'string') {
+        const text = blocksText(event.data.content)
+        const entry = {
+          messageId: event.data.id,
+          speaker: 'user',
+          originalSeq: event.seq,
+          currentSeq: event.seq,
+          compactText: compactMessageText(text),
+          plainCompactText: compactMessageText(text),
+          textDigest: digestMessageText(text),
+          inSurface: true,
+        }
+        byMessageId.set(entry.messageId, entry)
+        bySeq.set(event.seq, entry)
+      } else if (event.type === 'assistant/message' && typeof event.data?.message?.id === 'string') {
+        const text = blocksText(event.data.message.content)
+        const plain = stripMarkdownForCompare(text)
+        const entry = {
+          messageId: event.data.message.id,
+          speaker: 'assistant',
+          originalSeq: event.seq,
+          currentSeq: event.seq,
+          compactText: compactMessageText(text),
+          plainCompactText: compactMessageText(plain),
+          textDigest: digestMessageText(text),
+          inSurface: true,
+        }
+        byMessageId.set(entry.messageId, entry)
+        bySeq.set(event.seq, entry)
+      }
+    } else if (op && typeof op === 'object' && op.op === 'replace') {
+      const startIdx = surface.indexOf(op.startSeq)
+      const endIdx = surface.indexOf(op.endSeq)
+      const shadowed = startIdx >= 0 && endIdx >= startIdx
+        ? surface.slice(startIdx, endIdx + 1)
+        : (Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : [])
+      if (startIdx >= 0 && endIdx >= startIdx) {
+        surface.splice(startIdx, endIdx - startIdx + 1, event.seq)
+      }
+      const isUserRevision = event.type === 'user/message'
+        && event.data?.source?.kind === 'user'
+        && typeof event.data.id === 'string'
+      for (const seq of shadowed) {
+        const existing = bySeq.get(seq)
+        if (!existing) continue
+        if (isUserRevision && seq === op.startSeq && existing.messageId === event.data.id) {
+          const nextText = blocksText(event.data.content)
+          const updated = {
+            ...existing,
+            currentSeq: event.seq,
+            compactText: compactMessageText(nextText),
+            plainCompactText: compactMessageText(nextText),
+            textDigest: digestMessageText(nextText),
+            inSurface: true,
+          }
+          byMessageId.set(updated.messageId, updated)
+          bySeq.set(event.seq, updated)
+        } else {
+          existing.inSurface = false
+        }
+      }
+    }
   }
+
+  const activeSet = Array.isArray(liveSurfaceNodes) ? new Set(liveSurfaceNodes) : new Set(surface)
+  for (const entry of byMessageId.values()) {
+    entry.inSurface = activeSet.has(entry.currentSeq)
+  }
+  return { byMessageId, bySeq, activeMessages: [...byMessageId.values()].filter(e => e.inSurface) }
+}
+
+function isMessageAnchorOutdated(anchor, messageIndex) {
+  if (!messageIndex) return false
+  const compactQuote = compactMessageText(anchor.quote)
+  const hasIdentity = Boolean(anchor.messageId) || anchor.sourceSeq !== undefined
+
+  if (hasIdentity) {
+    let entry = anchor.messageId ? messageIndex.byMessageId.get(anchor.messageId) : undefined
+    if (!entry && anchor.sourceSeq !== undefined) {
+      entry = messageIndex.bySeq.get(anchor.sourceSeq)
+    }
+    if (!entry || !entry.inSurface) return true
+    if (anchor.speaker && entry.speaker !== anchor.speaker) return true
+    if (anchor.sourceSeq !== undefined && entry.currentSeq !== anchor.sourceSeq) return true
+    if (compactQuote && !entry.compactText.includes(compactQuote) && !entry.plainCompactText.includes(compactQuote)) {
+      return true
+    }
+    if (anchor.textDigest && entry.speaker === 'user' && entry.textDigest && anchor.textDigest !== entry.textDigest) {
+      return true
+    }
+    return false
+  }
+
+  // Legacy anchor without messageId/sourceSeq: verify at least one active message of that speaker still contains the quote.
+  if (!compactQuote) return false
+  return !messageIndex.activeMessages.some(entry =>
+    entry.speaker === anchor.speaker
+    && (entry.compactText.includes(compactQuote) || entry.plainCompactText.includes(compactQuote)))
+}
+
+async function resolveSessionMessageIndex(sessionContext, ctx, signal) {
+  if (!sessionContext || signal?.aborted) return null
+  const session = sessionContext.session
+  const liveSurfaceNodes = Array.isArray(session?.surface?.nodes) ? session.surface.nodes : null
+  let events = Array.isArray(sessionContext.events) ? sessionContext.events : null
+  if (!events && typeof session?.readEvents === 'function') {
+    try { events = await session.readEvents() } catch {}
+  }
+  if (!events && typeof session?.snapshotEvents === 'function') {
+    try { events = session.snapshotEvents() } catch {}
+  }
+  if (!events && sessionContext.sessionId && typeof ctx?.get === 'function') {
+    const query = ctx.get('sessionQuery')
+    if (typeof query?.readSession === 'function') {
+      try {
+        const res = await query.readSession(sessionContext.sessionId)
+        if (Array.isArray(res?.events)) events = res.events
+      } catch {}
+    }
+  }
+  if (signal?.aborted || !Array.isArray(events) || events.length === 0) return null
+  return buildMessageSurfaceIndex(events, liveSurfaceNodes)
+}
+
+async function annotateOutdatedItems(items, cwd, signal, sessionContext = null, ctx = null) {
+  if (!Array.isArray(items) || items.length === 0) return items
+  let realRoot = null
+  if (cwd) {
+    try {
+      realRoot = await realpath(resolvePath(cwd))
+    } catch {
+      realRoot = null
+    }
+  }
+  const hasMessageText = items.some(item => item?.anchor?.kind === 'message-text')
+  const messageIndex = hasMessageText
+    ? await resolveSessionMessageIndex(sessionContext, ctx, signal)
+    : null
+  if (!realRoot && !messageIndex) return items
   const cache = new Map()
   const out = []
   for (const item of items) {
     if (signal?.aborted) return out.concat(items.slice(out.length))
     const anchor = item?.anchor
-    if (anchor?.kind !== 'git-diff' || anchor.source !== 'local' || anchor.side !== 'R' || !anchor.path || !anchor.snippet) {
+    if (anchor?.kind === 'message-text') {
+      if (messageIndex && isMessageAnchorOutdated(anchor, messageIndex)) {
+        out.push({ ...item, status: 'outdated' })
+      } else {
+        out.push(item)
+      }
+      continue
+    }
+    if (!realRoot || anchor?.kind !== 'git-diff' || anchor.source !== 'local' || anchor.side !== 'R' || !anchor.path || !anchor.snippet) {
       out.push(item)
       continue
     }
@@ -316,7 +496,7 @@ export function apply(ctx) {
     if (pending.length === 0) return decision
 
     const cwd = ctx.get?.('workingDirectory')?.get?.(agent?.session) ?? agent?.session?.header?.cwd ?? ''
-    const checked = await annotateOutdatedItems(pending, cwd, signal)
+    const checked = await annotateOutdatedItems(pending, cwd, signal, { session: agent?.session, sessionId }, ctx)
     if (closed || signal?.aborted) return decision
 
     const formatted = formatAnnotationsContext(checked, turn)
@@ -365,10 +545,16 @@ export function apply(ctx) {
         await tail
         const domain = await ready
         const state = domain.global.get()
-        const bucket = state.sessions[sessionId.trim()]
+        const sid = sessionId.trim()
+        const bucket = state.sessions[sid]
+        const rawItems = getSessionItems(state, sessionId)
+        const liveSession = ctx.get?.('sessions')?.get?.(sid) ?? null
+        const items = rawItems.some(item => item.status === 'draft' && item.anchor?.kind === 'message-text')
+          ? await annotateOutdatedItems(rawItems, '', undefined, { session: liveSession, sessionId: sid }, ctx)
+          : rawItems
         sendJson(res, 200, withPreview({
-          sessionId: sessionId.trim(),
-          items: getSessionItems(state, sessionId),
+          sessionId: sid,
+          items,
           updatedAt: bucket?.updatedAt ?? 0,
         }))
       } catch (error) {

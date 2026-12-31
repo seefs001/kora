@@ -6,7 +6,11 @@ import { setBoundedMap } from '../session-lifecycle.js'
 import {
   AUTO_WAKE_DEBOUNCE_MS,
   AUTO_WAKE_MAX_CONSECUTIVE,
+  AUTO_WAKE_SELF_LOOP_THRESHOLD,
+  AUTO_WAKE_SELF_LOOP_WINDOW_MS,
+  AUTO_WAKE_SOURCE_LIMITS,
   BOT_QUIET_MARKER,
+  buildAutoRelayToolHintText,
   buildWorkerFinalReply,
   capabilitiesForGrantTier,
   cleanSingleLine,
@@ -49,6 +53,139 @@ export function registerCosRelayEvents(cosRt) {
     activeAcpInteractionsBySession,
   } = cosRt
 
+  const autoWakeWindowByDeskSource = new Map()
+  const autoWakeSelfLoopByDesk = new Map()
+  const chainTailById = new Map()
+
+  const withChainLock = (chainId, fn) => {
+    const key = typeof chainId === 'string' && chainId.trim() ? chainId.trim() : '__default__'
+    const prev = chainTailById.get(key) ?? Promise.resolve()
+    const next = prev.catch(() => {}).then(fn)
+    chainTailById.set(key, next)
+    next.finally(() => {
+      if (chainTailById.get(key) === next) chainTailById.delete(key)
+    })
+    return next
+  }
+
+  const resolveWakeSourceKind = entry => {
+    if (!entry || typeof entry !== 'object') return 'default'
+    if (entry.kind === 'chain_event' || entry.chainId || (typeof entry.dedupeKey === 'string' && entry.dedupeKey.startsWith('chain:'))) {
+      return 'chain_stop'
+    }
+    if (String(entry.kind ?? '').startsWith('pr_') || String(entry.dedupeKey ?? '').startsWith('pr-watch:')) {
+      return 'pr_watch'
+    }
+    if (entry.kind === 'task_unblocked') return 'task_unblocked'
+    if (entry.kind === 'needs_attention') return 'needs_attention'
+    if (entry.kind === 'turn_ready') return 'turn_ready'
+    if (entry.kind === 'desk_mail') return 'desk_mail'
+    return 'default'
+  }
+
+  const checkAutoWakeAllowance = (deskId, { sourceKind = 'default', entityKey = null, bypassRateLimit = false } = {}) => {
+    const now = Date.now()
+    if (entityKey) {
+      const loopKey = `${deskId}:${sourceKind}:${entityKey}`
+      const recentLoop = (autoWakeSelfLoopByDesk.get(loopKey) ?? []).filter(ts => now - ts < AUTO_WAKE_SELF_LOOP_WINDOW_MS)
+      if (recentLoop.length > 0) autoWakeSelfLoopByDesk.set(loopKey, recentLoop)
+      else autoWakeSelfLoopByDesk.delete(loopKey)
+      if (recentLoop.length >= AUTO_WAKE_SELF_LOOP_THRESHOLD) {
+        return { allowed: false, reason: 'self_trigger_loop' }
+      }
+    }
+    if (!bypassRateLimit) {
+      const lim = AUTO_WAKE_SOURCE_LIMITS[sourceKind] ?? AUTO_WAKE_SOURCE_LIMITS.default
+      const winKey = `${deskId}:${sourceKind}`
+      const recentWin = (autoWakeWindowByDeskSource.get(winKey) ?? []).filter(ts => now - ts < lim.windowMs)
+      if (recentWin.length > 0) autoWakeWindowByDeskSource.set(winKey, recentWin)
+      else autoWakeWindowByDeskSource.delete(winKey)
+      if (recentWin.length >= lim.maxWakes) {
+        return { allowed: false, reason: 'source_rate_limited' }
+      }
+    }
+    return { allowed: true, reason: null }
+  }
+
+  const recordAutoWake = (deskId, { sourceKind = 'default', entityKey = null } = {}) => {
+    const now = Date.now()
+    const lim = AUTO_WAKE_SOURCE_LIMITS[sourceKind] ?? AUTO_WAKE_SOURCE_LIMITS.default
+    const winKey = `${deskId}:${sourceKind}`
+    const recentWin = (autoWakeWindowByDeskSource.get(winKey) ?? []).filter(ts => now - ts < lim.windowMs)
+    recentWin.push(now)
+    autoWakeWindowByDeskSource.set(winKey, recentWin)
+    if (entityKey) {
+      const loopKey = `${deskId}:${sourceKind}:${entityKey}`
+      const recentLoop = (autoWakeSelfLoopByDesk.get(loopKey) ?? []).filter(ts => now - ts < AUTO_WAKE_SELF_LOOP_WINDOW_MS)
+      recentLoop.push(now)
+      autoWakeSelfLoopByDesk.set(loopKey, recentLoop)
+    }
+  }
+
+  const resetAutoWakeCounters = deskId => {
+    if (!deskId) return
+    const prev = consecutiveAutoRelaysByDesk.get(deskId) ?? 0
+    consecutiveAutoRelaysByDesk.set(deskId, 0)
+    const prefix = `${deskId}:`
+    let cleared = prev !== 0
+    for (const k of [...autoWakeWindowByDeskSource.keys()]) {
+      if (k.startsWith(prefix)) {
+        autoWakeWindowByDeskSource.delete(k)
+        cleared = true
+      }
+    }
+    for (const k of [...autoWakeSelfLoopByDesk.keys()]) {
+      if (k.startsWith(prefix)) {
+        autoWakeSelfLoopByDesk.delete(k)
+        cleared = true
+      }
+    }
+    if (cleared) cosRt.bumpRuntimeMetaRev()
+  }
+
+  const notifyChainHalt = async ({
+    desk,
+    chain,
+    taskId = null,
+    identifier = null,
+    stopReason = 'chain_stopped',
+    stopDetail = '',
+    status = null,
+  } = {}) => {
+    const targetDesk = desk && typeof desk === 'object' ? desk : cosRt.registry.desks.find(d => d.id === chain?.deskId)
+    if (!targetDesk || !chain) return null
+    const effStatus = status || chain.status || 'stopped_failed'
+    const label = identifier || taskId || chain.chainId
+    const detailSuffix = stopDetail ? `: ${cleanSingleLine(stopDetail, 180)}` : ''
+    const receiptLine = cleanSingleLine(
+      `Chain ${chain.chainId} [${effStatus}] at ${label} (${stopReason}${detailSuffix})`,
+      280,
+    )
+    const { entry, deduplicated } = await store.appendInboxChecked(targetDesk.id, {
+      dedupeKey: `chain:${chain.chainId}:${effStatus}:${taskId || 'all'}:${stopReason}`,
+      kind: 'needs_attention',
+      deskId: targetDesk.id,
+      audience: 'owner',
+      taskId: taskId ?? null,
+      identifier: identifier ?? null,
+      title: `Chain ${chain.chainId} ${effStatus}`,
+      projectId: null,
+      sessionId: null,
+      summary: receiptLine,
+      terminalReceipt: receiptLine,
+      watch: 'notify',
+      attentionReason: stopReason,
+      relayOutcome: 'queued',
+      ts: Date.now(),
+    })
+    if (deduplicated) return entry
+    cosRt.cachedFullState = null
+    if (!targetDesk.paused && targetDesk.activeSessionId && targetDesk.autoWakePolicy !== 'passive_only') {
+      scheduleAutoRelay(targetDesk, entry.id, true, { sourceKind: 'chain_stop', entityKey: `${chain.chainId}:${stopReason}`, force: true })
+    }
+    return entry
+  }
+
   const enqueueNoticeMessage = async (sessionId, text, source, { requestId = randomUUID() } = {}) => {
     let agent = ctx.get?.('agents')?.get?.(sessionId) ?? null
     if (!agent && typeof ctx.sessionController?.resolveAgent === 'function') {
@@ -84,46 +221,93 @@ export function registerCosRelayEvents(cosRt) {
     if (!sid || desk.autoWakePolicy === 'passive_only') return
     const [inbox, records] = await Promise.all([store.getInbox(desk.id), store.getDispatches(desk.id)])
     const ids = new Set(reasons)
-    const curCount = consecutiveAutoRelaysByDesk.get(desk.id) ?? 0
+    const activeMode = cosRt.getActiveTurnMode?.(sid)
+    if (activeMode?.mode === 'auto-relay' && activeMode.dispatchGrant) {
+      // Never merge plain auto-relay messages into an active L2 dispatchGrant turn; defer briefly
+      const list = autoRelayReasonsByDesk.get(desk.id) ?? []
+      for (const rid of ids) {
+        if (!list.includes(rid)) list.push(rid)
+      }
+      autoRelayReasonsByDesk.set(desk.id, list)
+      if (!autoRelayTimersByDesk.has(desk.id)) {
+        const timer = setTimeout(() => {
+          autoRelayTimersByDesk.delete(desk.id)
+          const pending = (autoRelayReasonsByDesk.get(desk.id) ?? []).splice(0)
+          autoRelayReasonsByDesk.delete(desk.id)
+          if (pending.length > 0) {
+            runAutoRelay(desk.id, pending).catch(err => {
+              ctx.logger?.warn?.(`chief-of-staff: deferred auto-relay failed (${desk.id}): ${err?.message ?? err}`)
+            })
+          }
+        }, AUTO_WAKE_DEBOUNCE_MS)
+        timer.unref?.()
+        autoRelayTimersByDesk.set(desk.id, timer)
+      }
+      return
+    }
     const candidates = cosRt.visibleWorkerInbox(desk.id, inbox, records)
       .filter(e => ids.has(e.id) && !e.dismissedAt && !e.consumedAt)
-    let batch = candidates
-    if (curCount >= AUTO_WAKE_MAX_CONSECUTIVE) {
-      const priorWorkers = new Set(inbox.filter(e => e.kind === 'turn_ready'
-        && e.relayOutcome !== 'not_requested' && e.relayOutcome !== 'queued').map(e => e.sessionId))
-      const watched = candidates.filter(e => e.relayOutcome === 'queued')
-      batch = watched.filter(e => !priorWorkers.has(e.sessionId))
-      const blocked = watched.filter(e => priorWorkers.has(e.sessionId))
-      if (blocked.length) await store.markWorkerRelay(desk.id, blocked.map(e => e.id), { relayOutcome: 'denied' })
+    const batch = []
+    const blocked = []
+    for (const entry of candidates) {
+      const sourceKind = resolveWakeSourceKind(entry)
+      const entityKey = entry.taskId || entry.sessionId || entry.identifier || entry.id
+      const isUrgentTerminal = Boolean(
+        (typeof entry.terminalReceipt === 'string' && entry.terminalReceipt.trim())
+        || sourceKind === 'chain_stop',
+      )
+      const check = checkAutoWakeAllowance(desk.id, {
+        sourceKind,
+        entityKey,
+        bypassRateLimit: isUrgentTerminal,
+      })
+      if (check.allowed) {
+        batch.push({ entry, sourceKind, entityKey })
+      } else {
+        blocked.push(entry)
+      }
     }
-    if (!batch.length || cosRt.closed || !cosRt.registry.desks.some(d => d.id === desk.id && d.activeSessionId === sid && !d.paused && d.autoWakePolicy !== 'passive_only')) return
-    const deliveredInboxIds = batch.map(e => e.id)
+    if (blocked.length) {
+      await store.markWorkerRelay(desk.id, blocked.map(e => e.id), { relayOutcome: 'denied' })
+    }
+    const batchEntries = batch.map(item => item.entry)
+    if (!batchEntries.length || cosRt.closed || !cosRt.registry.desks.some(d => d.id === desk.id && d.activeSessionId === sid && !d.paused && d.autoWakePolicy !== 'passive_only')) return
+    const deliveredInboxIds = batchEntries.map(e => e.id)
     const blockLines = []
     let usedChars = 0
     const MAX_RELAY_UPDATES_CHARS = 3200
-    for (const e of batch.slice(-6)) {
+    for (const e of batchEntries.slice(-6)) {
       const formatted = formatRelayWorkerUpdateBlock(e) || `- ${e.summary}`
       if (usedChars > 0 && usedChars + formatted.length > MAX_RELAY_UPDATES_CHARS) break
       blockLines.push(formatted)
       usedChars += formatted.length + 1
     }
-    if (batch.length > 6) blockLines.unshift(`${batch.length - 6} more updates in cos_overview.`)
-    const hasTerminalReceipts = batch.some(e => typeof e.terminalReceipt === 'string' && e.terminalReceipt.trim())
+    if (batchEntries.length > 6) blockLines.unshift(`${batchEntries.length - 6} more updates in cos_overview.`)
+    const hasTerminalReceipts = batchEntries.some(e => typeof e.terminalReceipt === 'string' && e.terminalReceipt.trim())
     const promptText = [
       `[Chief of Staff Background Relay: ${desk.name} (${desk.id})]`,
       'Recent worker updates arrived for this desk (structured receipts, host git facts, and auto-stage transitions are host-verified when shown):',
       fenceQuotedText(blockLines.join('\n'), 'worker-updates'),
       hasTerminalReceipts
-        ? `Consume the structured receipts and host facts directly without redundant cos_worker_inspect calls. An owner-approved push or restart action completed: do NOT reply with \`${BOT_QUIET_MARKER}\`; emit a concise 1-line terminal receipt containing the commit SHA (plus any exception or owner choice).`
+        ? `Consume the structured receipts and host facts directly without redundant cos_worker_inspect calls. A terminal chain/push/restart event requires an owner receipt: do NOT reply with \`${BOT_QUIET_MARKER}\`; emit a concise 1-line terminal receipt containing the commit SHA or diff/halt details (plus any exception or owner choice).`
         : `Consume the structured receipts and host facts directly without redundant cos_worker_inspect calls. Reply in 1-2 sentences with only the outcome and any decision-relevant exception or owner choice (omit routine check/file lists and do not repeat action-card items in prose). If nothing needs the user right now, reply with exact \`${BOT_QUIET_MARKER}\`.`,
-      'Read-only relay. Do not control workers or write files. Only if a receipt is missing/conflicted or an anomaly is flagged, you may run at most 1-2 bounded read-only checks (cos_worker_inspect with includeGitFact: true, board_read, cos_wiki index/read/notes, or scoped read/grep within this batch worker cwd). Stop on any denial: report the card summary or request human review, never chase logs or change workspace. A missing receipt or a failed relay is not a worker failure.',
+      `Read-only relay. Do not control workers or write files. Only if a receipt is missing/conflicted or an anomaly is flagged, you may run bounded read-only checks (${buildAutoRelayToolHintText()}). On a tool denial, do not retry that denied tool; summarize verified facts or request human review. A missing receipt or a failed relay is not a worker failure.`,
     ].join('\n')
     const requestId = randomUUID()
     cosRt.registerPendingTurnMode(requestId, sid, 'auto-relay', desk.id, {
       deliveredInboxIds,
       requireTerminalReceipt: hasTerminalReceipts,
     })
-    if (curCount < AUTO_WAKE_MAX_CONSECUTIVE) consecutiveAutoRelaysByDesk.set(desk.id, curCount + 1)
+    const recordedSources = new Set()
+    for (const item of batch) {
+      const k = `${item.sourceKind}:${item.entityKey}`
+      if (!recordedSources.has(k)) {
+        recordedSources.add(k)
+        recordAutoWake(desk.id, { sourceKind: item.sourceKind, entityKey: item.entityKey })
+      }
+    }
+    const curCount = consecutiveAutoRelaysByDesk.get(desk.id) ?? 0
+    consecutiveAutoRelaysByDesk.set(desk.id, curCount + 1)
     lastAutoRelayAtByDesk.set(desk.id, Date.now())
     cosRt.bumpRuntimeMetaRev()
     try {
@@ -142,10 +326,16 @@ export function registerCosRelayEvents(cosRt) {
     }
   }
 
-  function scheduleAutoRelay(desk, entryId, watched = false) {
+  function scheduleAutoRelay(desk, entryId, watched = false, meta = null) {
     if (cosRt.closed || !desk || desk.paused) return
     if (!desk.activeSessionId || desk.autoWakePolicy === 'passive_only') return
-    if (!watched && (consecutiveAutoRelaysByDesk.get(desk.id) ?? 0) >= AUTO_WAKE_MAX_CONSECUTIVE) return
+    const sourceKind = meta?.sourceKind || (watched ? 'turn_ready' : 'default')
+    const check = checkAutoWakeAllowance(desk.id, {
+      sourceKind,
+      entityKey: meta?.entityKey ?? null,
+      bypassRateLimit: Boolean(watched || meta?.force),
+    })
+    if (!check.allowed) return
     const list = autoRelayReasonsByDesk.get(desk.id) ?? []
     list.push(entryId)
     autoRelayReasonsByDesk.set(desk.id, list)
@@ -378,6 +568,31 @@ export function registerCosRelayEvents(cosRt) {
     let silentArchiveByJudge = false
     let terminalReceiptLine = null
     let requiresTerminalReceipt = false
+    let chainHandledId = null
+
+    // Handle active ChainGrant worker stall / needs_attention (Section 3.6 Fail-Closed halt)
+    if (nextState === 'needs_attention' && deskDispatched?.chainId) {
+      const activeChain = await store.getChain(targetDesk.id, deskDispatched.chainId).catch(() => null)
+      if (activeChain && activeChain.status === 'active') {
+        chainHandledId = activeChain.chainId
+        const stopCode = attentionReason || 'worker_stalled'
+        const stopDetail = payload.detail ? cleanSingleLine(payload.detail, 200) : `Worker entered needs_attention (${stopCode})`
+        await withChainLock(activeChain.chainId, async () => {
+          await store.completeChainStep(targetDesk.id, activeChain.chainId, payload.taskId ?? deskDispatched.taskId, {
+            nextStatus: 'stopped_failed',
+            stopReason: stopCode,
+            stopDetail,
+          }).catch(() => {})
+        })
+        requiresTerminalReceipt = true
+        const identTag = payload.identifier ?? deskDispatched.identifier ?? payload.taskId ?? 'task'
+        terminalReceiptLine = cleanSingleLine(
+          `Chain ${activeChain.chainId} [stopped_failed] at ${identTag} (${stopCode}: ${stopDetail}). Inspect and use resume_chain after fixing.`,
+          280,
+        )
+      }
+    }
+
     if (nextState === 'ready' && deskDispatched && sid) {
       const issuedBy = deskDispatched.grantMeta?.issuedBy ?? null
       const isOwnerApprovedGrant = !issuedBy || ['owner_action_card', 'owner_turn', 'owner_turn_judged'].includes(issuedBy)
@@ -430,90 +645,242 @@ export function registerCosRelayEvents(cosRt) {
         ),
       )
       if (tb && boardState && task && isPrimaryOrSole) {
-        const stages = Array.isArray(boardState.stages) ? boardState.stages : []
-        const stageById = new Map(stages.map(s => [s.id, s]))
-        const openSubtasksCount = (boardState.tasks ?? []).filter(t => {
-          if ((t.parentTaskId || t.parentId) !== task.id) return false
-          const cat = stageById.get(t.statusId)?.category
-          return cat !== 'completed' && cat !== 'cancelled'
-        }).length
-        const project = (boardState.projects ?? []).find(p => p.id === task.projectId) ?? null
-        let decision = evaluateAutoDoneEligibility({
-          dispatch: deskDispatched,
-          task,
-          project,
-          stages,
-          openSubtasksCount,
-          workerOutcome: 'ready',
-          lastTurnEndReason: completionSnap?.lastTurnEndReason ?? null,
-          finalReplyChars: completionSnap?.finalReply?.returnedChars ?? 0,
-          parsedReceipt: completionSnap?.parsedReceipt ?? null,
-          gitFact: completionSnap?.gitFact ?? null,
-          mutatingToolCallsCount: completionSnap?.mutatingToolCallsCount ?? 0,
-          autoDonePolicy: effectiveAutoDonePolicy,
-        })
-        if (completionJudge?.ok && completionJudge.vetoAutoDone && decision.action === 'move_done') {
-          const projectStages = stages.filter(s => !s.projectId || s.projectId === task.projectId)
-          const reviewStage = projectStages.find(s => s.id === 'stg_review' || /\breview\b/i.test(s.name ?? '')) ?? null
-          decision = {
-            action: reviewStage && task.statusId !== reviewStage.id ? 'move_review' : 'none',
-            targetStage: reviewStage,
-            reason: 'decision_model_veto',
-            anomaly: null,
+        const activeChain = deskDispatched.chainId
+          ? await store.getChain(targetDesk.id, deskDispatched.chainId).catch(() => null)
+          : null
+        const runChainAwareEvaluation = async () => {
+          const freshChain = activeChain
+            ? await store.getChain(targetDesk.id, activeChain.chainId).catch(() => activeChain)
+            : null
+          const isActiveChainStep = Boolean(
+            freshChain
+            && freshChain.status === 'active'
+            && Array.isArray(freshChain.allowedTaskIds)
+            && freshChain.allowedTaskIds.includes(task.id),
+          )
+          if (isActiveChainStep) chainHandledId = freshChain.chainId
+          const stages = Array.isArray(boardState.stages) ? boardState.stages : []
+          const stageById = new Map(stages.map(s => [s.id, s]))
+          const openSubtasksCount = (boardState.tasks ?? []).filter(t => {
+            if ((t.parentTaskId || t.parentId) !== task.id) return false
+            const cat = stageById.get(t.statusId)?.category
+            return cat !== 'completed' && cat !== 'cancelled'
+          }).length
+          const project = (boardState.projects ?? []).find(p => p.id === task.projectId) ?? null
+          const chainRouterMode = isActiveChainStep ? await cosRt.getEventRouterMode().catch(() => 'normal') : 'normal'
+          let decision = evaluateAutoDoneEligibility({
+            dispatch: deskDispatched,
+            task,
+            project,
+            stages,
+            openSubtasksCount,
+            workerOutcome: 'ready',
+            lastTurnEndReason: completionSnap?.lastTurnEndReason ?? null,
+            finalReplyChars: completionSnap?.finalReply?.returnedChars ?? 0,
+            parsedReceipt: completionSnap?.parsedReceipt ?? null,
+            gitFact: completionSnap?.gitFact ?? null,
+            mutatingToolCallsCount: completionSnap?.mutatingToolCallsCount ?? 0,
+            autoDonePolicy: effectiveAutoDonePolicy,
+            ...(isActiveChainStep
+              ? {
+                  chainContext: {
+                    chain: freshChain,
+                    stepSpec: freshChain.stepSpecs?.[task.id] ?? null,
+                    sessionId: sid,
+                    receiptSource,
+                    deskPaused: targetDesk.paused === true,
+                    routerMode: chainRouterMode,
+                    decisionModelConfigured: Boolean(targetDesk.decisionModelSelection),
+                    completionJudge,
+                    baseDirtyFileDigests: deskDispatched.baseDirtyFileDigests
+                      ?? freshChain.dispatchedTaskIds?.[task.id]?.baseDirtyFileDigests
+                      ?? null,
+                    now: Date.now(),
+                  },
+                }
+              : {}),
+          })
+          if (!isActiveChainStep && completionJudge?.ok && completionJudge.vetoAutoDone && decision.action === 'move_done') {
+            const projectStages = stages.filter(s => !s.projectId || s.projectId === task.projectId)
+            const reviewStage = projectStages.find(s => s.id === 'stg_review' || /\breview\b/i.test(s.name ?? '')) ?? null
+            decision = {
+              action: reviewStage && task.statusId !== reviewStage.id ? 'move_review' : 'none',
+              targetStage: reviewStage,
+              reason: 'decision_model_veto',
+              anomaly: null,
+            }
+          }
+          anomaly = decision.anomaly ?? null
+
+          const buildChainAcceptance = () => {
+            const rec = completionSnap?.parsedReceipt
+            const checks = Array.isArray(rec?.checks) ? rec.checks : []
+            const passed = checks.filter(c => c?.status === 'pass').length
+            const changedFiles = Array.isArray(rec?.changedFiles) && rec.changedFiles.length > 0
+              ? rec.changedFiles
+              : (Array.isArray(completionSnap?.gitFact?.changedFiles) ? completionSnap.gitFact.changedFiles : [])
+            return {
+              sessionId: sid,
+              identifier: payload.identifier ?? deskDispatched.identifier ?? task.id,
+              summary: rec?.summary || completionSnap?.replySnippet || task.title,
+              changedFiles,
+              checksPassed: passed,
+              checksTotal: checks.length,
+              branch: completionSnap?.gitFact?.branch || freshChain?.sharedWorktree?.branch || deskDispatched.branchName || null,
+              headSha: completionSnap?.gitFact?.headSha || null,
+              dirtyFingerprint: completionSnap?.gitFact?.dirtyFingerprint || null,
+              mode: rec?.mode || null,
+            }
+          }
+
+          let stageChangedExternally = false
+          if (decision.targetStage && decision.action !== 'none' && task.statusId !== decision.targetStage.id) {
+            const fromStageId = task.statusId
+            try {
+              let appliedStageUpdate = false
+              try {
+                await tb.runOp({
+                  action: 'update_task',
+                  taskId: task.id,
+                  expectedVersion: task.version,
+                  statusId: decision.targetStage.id,
+                }, { actor: 'chief-of-staff-auto-done' })
+                appliedStageUpdate = true
+              } catch (firstErr) {
+                const isVersionConflict = firstErr?.code === 'version_conflict'
+                  || firstErr?.status === 409
+                  || /version.?conflict/i.test(String(firstErr?.message ?? ''))
+                if (!isVersionConflict) throw firstErr
+                const freshBoard = await tb.getState().catch(() => null)
+                const freshTask = freshBoard?.tasks?.find(t => t.id === task.id) ?? null
+                if (!freshTask || freshTask.statusId !== fromStageId) {
+                  stageChangedExternally = true
+                  ctx.logger?.info?.(`chief-of-staff: auto-stage skipped (${task.id}): stage already changed externally`)
+                } else {
+                  await tb.runOp({
+                    action: 'update_task',
+                    taskId: freshTask.id,
+                    expectedVersion: freshTask.version,
+                    statusId: decision.targetStage.id,
+                  }, { actor: 'chief-of-staff-auto-done' })
+                  appliedStageUpdate = true
+                }
+              }
+              if (appliedStageUpdate) {
+                autoStageTransition = {
+                  from: fromStageId,
+                  to: decision.targetStage.id,
+                  toName: decision.targetStage.name,
+                  reason: decision.reason,
+                  ...(completionSnap?.gitFact?.headSha ? { headSha: completionSnap.gitFact.headSha } : {}),
+                  ...(completionSnap?.gitFact?.upstream ? { upstream: completionSnap.gitFact.upstream } : {}),
+                  at: Date.now(),
+                }
+                stageCategory = decision.targetStage.category ?? stageCategory
+                if (decision.action === 'move_done') {
+                  const summaryLine = completionSnap?.parsedReceipt?.summary || completionSnap?.replySnippet || task.title
+                  const shaTag = completionSnap?.gitFact?.available && completionSnap.gitFact.headSha
+                    ? `${completionSnap.gitFact.upstream ? `${completionSnap.gitFact.upstream}@` : ''}${completionSnap.gitFact.headSha.slice(0, 7)}`
+                    : ''
+                  const dirtyTag = completionSnap?.gitFact?.dirtyFingerprint ? ` dirty=${completionSnap.gitFact.dirtyFingerprint}` : ''
+                  const gitSuffix = shaTag || dirtyTag ? ` (${[shaTag, dirtyTag.trim()].filter(Boolean).join(' ')})` : ''
+                  await tb.runOp({
+                    action: 'add_note',
+                    taskId: task.id,
+                    author: 'agent',
+                    body: `[${decision.reason}]${gitSuffix} ${cleanSingleLine(summaryLine, 260)}`,
+                  }, { actor: 'chief-of-staff-auto-done' }).catch(() => {})
+                  tb.acknowledgeSession?.(sid)
+                  await store.markDispatchSettled(targetDesk.id, sid, turnKey).catch(() => {})
+                  if (!isActiveChainStep || freshChain.workspaceStrategy !== 'shared_worktree') {
+                    await gcDoneRemoteWorktree(ctx, deskDispatched, { prune: true, logger: ctx.logger }).catch(() => {})
+                  }
+                }
+              }
+            } catch (err) {
+              ctx.logger?.warn?.(`chief-of-staff: auto-stage skipped (${task.id}): ${err?.message ?? err}`)
+            }
+          }
+
+          if (isActiveChainStep) {
+            const receiptIdent = payload.identifier ?? deskDispatched.identifier ?? task.id
+            const verdict = stageChangedExternally ? 'skip_manual_stage' : decision.chainVerdict
+            if (verdict === 'advance_intermediate') {
+              // Gate 10: atomically persist acceptedTaskIds and release activeStepTaskId inside chain lock
+              await store.completeChainStep(targetDesk.id, freshChain.chainId, task.id, {
+                acceptance: buildChainAcceptance(),
+              })
+              // Zero-LLM happy path: intermediate wave advances silently via task-unblocked
+              silentArchiveByJudge = true
+              requiresTerminalReceipt = false
+            } else if (verdict === 'complete_awaiting_review') {
+              await store.completeChainStep(targetDesk.id, freshChain.chainId, task.id, {
+                acceptance: buildChainAcceptance(),
+                nextStatus: 'completed_awaiting_review',
+              })
+              requiresTerminalReceipt = true
+              const wtLoc = freshChain.sharedWorktree?.path
+                ? `${freshChain.sharedWorktree.path}${freshChain.sharedWorktree.branch ? ` (${freshChain.sharedWorktree.branch})` : ''}`
+                : (deskDispatched.cwd || 'workspace')
+              terminalReceiptLine = cleanSingleLine(
+                `Chain ${freshChain.chainId} [completed_awaiting_review] finished terminal wave ${receiptIdent} -> Review. Diff at ${wtLoc}; inspect and propose commit/push Action Card.`,
+                280,
+              )
+            } else if (verdict === 'complete_done') {
+              await store.completeChainStep(targetDesk.id, freshChain.chainId, task.id, {
+                acceptance: buildChainAcceptance(),
+                nextStatus: 'completed',
+              })
+              requiresTerminalReceipt = true
+              const shaShort = completionSnap?.gitFact?.headSha ? completionSnap.gitFact.headSha.slice(0, 7) : 'clean'
+              terminalReceiptLine = cleanSingleLine(
+                `Chain ${freshChain.chainId} [completed] finished terminal wave ${receiptIdent} (${shaShort}).`,
+                280,
+              )
+            } else {
+              const nextStatus = verdict === 'stop_vetoed'
+                ? 'stopped_vetoed'
+                : (verdict === 'stop_cancelled'
+                    ? 'stopped_cancelled'
+                    : (verdict === 'stop_expired' ? 'expired' : 'stopped_failed'))
+              const stopCode = stageChangedExternally
+                ? 'manual_stage_override'
+                : (decision.stopCode || decision.reason || 'chain_gate_failed')
+              const stopDetail = decision.vetoReason
+                || (Array.isArray(decision.outOfBoundsFiles) && decision.outOfBoundsFiles.length > 0
+                    ? `out-of-bounds writePaths: ${decision.outOfBoundsFiles.join(', ')}`
+                    : (completionSnap?.parsedReceipt?.summary || decision.reason || ''))
+              await store.completeChainStep(targetDesk.id, freshChain.chainId, task.id, {
+                nextStatus,
+                stopReason: stopCode,
+                stopDetail,
+              })
+              requiresTerminalReceipt = true
+              terminalReceiptLine = cleanSingleLine(
+                `Chain ${freshChain.chainId} [${nextStatus}] halted at ${receiptIdent} (${stopCode}${stopDetail ? `: ${stopDetail}` : ''}). Zero auto-retry; inspect or use resume_chain after fixing.`,
+                280,
+              )
+            }
+          } else if (
+            completionJudge?.ok
+            && completionJudge.relayDecision === 'silent_archive'
+            && !completionJudge.vetoAutoDone
+            && !anomaly
+            && stageCategory === 'completed'
+            && targetDesk.autoWakePolicy !== 'active_relay'
+            && !requiresTerminalReceipt
+          ) {
+            silentArchiveByJudge = true
           }
         }
-        anomaly = decision.anomaly ?? null
-        if (decision.targetStage && decision.action !== 'none' && task.statusId !== decision.targetStage.id) {
-          const fromStageId = task.statusId
-          try {
-            await tb.runOp({
-              action: 'update_task',
-              taskId: task.id,
-              expectedVersion: task.version,
-              statusId: decision.targetStage.id,
-            }, { actor: 'chief-of-staff-auto-done' })
-            autoStageTransition = {
-              from: fromStageId,
-              to: decision.targetStage.id,
-              toName: decision.targetStage.name,
-              reason: decision.reason,
-              ...(completionSnap?.gitFact?.headSha ? { headSha: completionSnap.gitFact.headSha } : {}),
-              ...(completionSnap?.gitFact?.upstream ? { upstream: completionSnap.gitFact.upstream } : {}),
-              at: Date.now(),
-            }
-            stageCategory = decision.targetStage.category ?? stageCategory
-            if (decision.action === 'move_done') {
-              const summaryLine = completionSnap?.parsedReceipt?.summary || completionSnap?.replySnippet || task.title
-              const gitSuffix = completionSnap?.gitFact?.available && completionSnap.gitFact.headSha
-                ? ` (${completionSnap.gitFact.upstream ? `${completionSnap.gitFact.upstream}@` : ''}${completionSnap.gitFact.headSha.slice(0, 7)})`
-                : ''
-              await tb.runOp({
-                action: 'add_note',
-                taskId: task.id,
-                author: 'agent',
-                body: `[${decision.reason}]${gitSuffix} ${cleanSingleLine(summaryLine, 260)}`,
-              }, { actor: 'chief-of-staff-auto-done' }).catch(() => {})
-              tb.acknowledgeSession?.(sid)
-              await store.markDispatchSettled(targetDesk.id, sid, turnKey).catch(() => {})
-              await gcDoneRemoteWorktree(ctx, deskDispatched, { prune: true, logger: ctx.logger }).catch(() => {})
-            }
-          } catch (err) {
-            ctx.logger?.warn?.(`chief-of-staff: auto-stage skipped (${task.id}): ${err?.message ?? err}`)
-          }
-        }
-        if (
-          completionJudge?.ok
-          && completionJudge.relayDecision === 'silent_archive'
-          && !completionJudge.vetoAutoDone
-          && !anomaly
-          && stageCategory === 'completed'
-          && targetDesk.autoWakePolicy !== 'active_relay'
-          && !requiresTerminalReceipt
-        ) {
-          silentArchiveByJudge = true
+
+        if (activeChain?.chainId) {
+          await withChainLock(activeChain.chainId, runChainAwareEvaluation)
+        } else {
+          await runChainAwareEvaluation()
         }
       }
-      if (requiresTerminalReceipt) {
+      if (requiresTerminalReceipt && !terminalReceiptLine) {
         const receiptIdent = payload.identifier ?? deskDispatched.identifier ?? payload.taskId ?? 'task'
         const commitSha = completionSnap?.gitFact?.available && completionSnap.gitFact.headSha
           ? completionSnap.gitFact.headSha.slice(0, 7)
@@ -629,7 +996,13 @@ export function registerCosRelayEvents(cosRt) {
       if (deduplicated) return
       cosRt.cachedFullState = null
 
-      if (shouldWake) scheduleAutoRelay(targetDesk, entry.id, watched)
+      if (shouldWake) {
+        scheduleAutoRelay(targetDesk, entry.id, watched, {
+          sourceKind: chainHandledId ? 'chain_stop' : (nextState === 'needs_attention' ? 'needs_attention' : 'turn_ready'),
+          entityKey: payload.taskId || sid || entry.id,
+          force: Boolean(requiresTerminalReceipt),
+        })
+      }
     } finally {
       inFlightBoardStateKeys.delete(syncKey)
       if (resolvedKey) inFlightBoardStateKeys.delete(resolvedKey)
@@ -657,7 +1030,9 @@ export function registerCosRelayEvents(cosRt) {
     }
     const turnKey = cosRt.workerTurnKey(targetDesk.id, dispatch, payload)
     if (!cosRt.trackSeenEvent(`done:${turnKey}`)) return
-    if (!await store.markDispatchSettled(targetDesk.id, sid, turnKey)) return
+    const dispatchSid = sid || dispatch.sessionId || ''
+    await store.markDispatchSettled(targetDesk.id, dispatchSid, turnKey).catch(() => {})
+    if (!await store.markDispatchRetroProcessed(targetDesk.id, dispatchSid, turnKey)) return
 
     const evidence = workerEvidence(payload)
     const completion = {
@@ -752,6 +1127,46 @@ export function registerCosRelayEvents(cosRt) {
     })
     if (!targetDesk) return
 
+    // Host-deterministic ChainGrant next-hop dispatch (zero-LLM happy path)
+    const activeChain = await store.findActiveChainForTask(targetDesk.id, payload.taskId).catch(() => null)
+    if (activeChain) {
+      let chainDispatchedOrHalted = false
+      await withChainLock(activeChain.chainId, async () => {
+        const freshChain = await store.getChain(targetDesk.id, activeChain.chainId).catch(() => null)
+        if (!freshChain || freshChain.status !== 'active') return
+        if (Date.now() >= freshChain.expiresAt) {
+          const expiredChain = await store.completeChainStep(targetDesk.id, freshChain.chainId, null, {
+            nextStatus: 'expired',
+            stopReason: 'chain_expired',
+          }).catch(() => freshChain)
+          await notifyChainHalt({
+            desk: targetDesk,
+            chain: expiredChain ?? freshChain,
+            taskId: payload.taskId,
+            identifier: payload.identifier,
+            stopReason: 'chain_expired',
+            status: 'expired',
+          })
+          chainDispatchedOrHalted = true
+          return
+        }
+        if (targetDesk.paused) return
+        const routerMode = await cosRt.getEventRouterMode().catch(() => 'normal')
+        if (routerMode === 'freeze') return
+        if (Object.prototype.hasOwnProperty.call(freshChain.dispatchedTaskIds ?? {}, payload.taskId)) {
+          chainDispatchedOrHalted = true
+          return
+        }
+        await cosRt.dispatchChainStep({
+          desk: targetDesk,
+          chain: freshChain,
+          taskId: payload.taskId,
+        })
+        chainDispatchedOrHalted = true
+      })
+      if (chainDispatchedOrHalted) return
+    }
+
     const existingInbox = await store.getInbox(targetDesk.id)
     if (existingInbox.some(e => e.kind === 'task_unblocked' && e.dedupeKey === dedupeKey)) return
 
@@ -785,7 +1200,12 @@ export function registerCosRelayEvents(cosRt) {
         targetDesk.autoWakePolicy === 'active_relay'
         || targetDesk.autoWakePolicy === 'passive_plus_urgent'
       )
-      if (shouldWake) scheduleAutoRelay(targetDesk, unblocked.id)
+      if (shouldWake) {
+        scheduleAutoRelay(targetDesk, unblocked.id, false, {
+          sourceKind: 'task_unblocked',
+          entityKey: payload.taskId,
+        })
+      }
     }
   }
 
@@ -1004,8 +1424,11 @@ export function registerCosRelayEvents(cosRt) {
     isSessionScratchTarget,
     isWorkerNotesTarget,
     logAsyncError,
+    notifyChainHalt,
     readWorkerEventsSnapshot,
     reconcileAcpPendingInteractions,
+    resetAutoWakeCounters,
     scheduleAutoRelay,
+    withChainLock,
   })
 }

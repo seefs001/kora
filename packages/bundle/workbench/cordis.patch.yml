@@ -142,7 +142,7 @@
       config:
         enabled: true
         serverUrl: https://api.day.app
-        method: get
+        method: post
         notifyQuestions: true
         notifyApprovals: true
         delayMs: 0
@@ -218,13 +218,7 @@
             name: '@deepseek-ai/dsh-skill-filesystem'
             config:
               customSkillDirs:
-                - !!js |
-                    (() => {
-                      const path = process.getBuiltinModule('node:path')
-                      const anchor = process.env.DSH_INSTALL_DIR ? path.join(process.env.DSH_INSTALL_DIR, 'package.json') : process.argv[1]
-                      const require = process.getBuiltinModule('node:module').createRequire(process.getBuiltinModule('node:fs').realpathSync(anchor))
-                      return path.join(path.dirname(require.resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
-                    })()
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
           - id: pi-tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
             config:
@@ -246,8 +240,6 @@
               searchTimeoutMs: 60000
           - id: pi-present
             name: '@deepseek-ai/dsh-tool-present'
-          - id: pi-document
-            name: '@deepseek-ai/dsh-tool-document'
           - id: pi-plugin-manager
             name: '@deepseek-ai/dsh-plugin-manager/tools'
             disabled: !!js "!ctx.get('profileContext')"
@@ -369,9 +361,6 @@
                 - update_goal
                 - openai_image
                 - grok_image
-                - subagent_antigravity
-                - subagent_cursor
-                - subagent_acp_claude_code
                 - timeline_tree
                 - timeline_tasks
                 - timeline_pull
@@ -405,7 +394,7 @@
             isolate:
               compaction: true
             config:
-              - id: pi-compaction-basic
+              - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
                 config:
                   thresholdRatio: 0.85
@@ -415,7 +404,7 @@
                   retainTail: false
                   summarizationProvider: !!js "process.env.DSH_PI_SUMMARY_PROVIDER ?? ''"
                   summarizationModel: !!js "process.env.DSH_PI_SUMMARY_MODEL ?? ''"
-              - id: pi-command-compact
+              - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
 
     # --- workbench/acp-workbench ---
@@ -443,6 +432,6 @@
     - id: chief-of-staff
       name: dsh-chief-of-staff
 
-    # --- workbench/open-in-default ---
-    - id: open-in-default
-      name: dsh-open-in-default
+- id: ui-open-in-app
+  config:
+    sessionHeader: true

@@ -8,7 +8,6 @@ import {
   getDshFsBus,
   getDshHomeDir,
   hasNulByte,
-  isProtectedReadOnlyPath,
   isWithinDir,
   safePathSegment,
   writeFileAtomic,
@@ -215,8 +214,20 @@ export function resolveDshFsTarget(rawPath, resolvedPath = '', options = {}) {
   if (typeof resolvedPath === 'string' && resolvedPath && !candidates.includes(resolvedPath)) {
     candidates.push(resolvedPath)
   }
+  if (!remoteHome && typeof resolvedPath === 'string' && isAbsolute(resolvedPath) && !isDshFsUriLike(resolvedPath) && !hasNulByte(resolvedPath)) {
+    try {
+      const canonicalResolved = canonicalizeNearestSync(resolvedPath)
+      if (canonicalResolved && !candidates.includes(canonicalResolved)) candidates.push(canonicalResolved)
+    } catch {}
+  }
 
   const roots = [dshHome]
+  if (typeof dshHome === 'string' && dshHome && !hasNulByte(dshHome)) {
+    try {
+      const canonicalHome = canonicalizeNearestSync(dshHome)
+      if (canonicalHome && !roots.includes(canonicalHome)) roots.push(canonicalHome)
+    } catch {}
+  }
   if (remoteHome) {
     roots.push(posix.join(remoteHome.replaceAll('\\', '/'), '.dsh'))
   }
@@ -239,76 +250,42 @@ export function checkReadOnlyDshFsViolation(rawPath, resolvedPath = '', options 
   const remoteHome = typeof options.remoteHome === 'string' && options.remoteHome ? options.remoteHome : ''
   const target = resolveDshFsTarget(rawPath, resolvedPath, { dshHome, remoteHome, allowAreaRoot: true })
 
-  if (target.isDshFs) {
-    if (!target.parsed.ok) {
-      return {
-        code: target.parsed.code,
-        path: rawPath || resolvedPath,
-        hint: target.parsed.message,
-      }
-    }
-    if (target.parsed.area === 'ro') {
-      return {
-        code: 'DSH_FS_READ_ONLY',
-        path: target.parsed.normalizedUri,
-        hint: 'Read-only DSH-FS area dshfs://ro/ cannot be modified or deleted.',
-      }
-    }
-    if (!target.parsed.writable) {
-      return {
-        code: 'DSH_FS_READ_ONLY',
-        path: target.parsed.normalizedUri,
-        hint: 'Session read-only view under dshfs://run/ cannot be modified or deleted.',
-      }
-    }
-    if (isProtectedDshFsBasename(target.parsed.relativePath)) {
-      return {
-        code: 'DSH_FS_READ_ONLY',
-        path: target.parsed.normalizedUri,
-        hint: 'Protected DSH-FS schema, error, or conflict file cannot be modified or deleted.',
-      }
-    }
-    const rel = target.parsed.relativePath
-    if (target.parsed.area === 'fs' && (rel.startsWith('memorials/') && rel.includes('/revisions/'))) {
-      return {
-        code: 'DSH_FS_READ_ONLY',
-        path: target.parsed.normalizedUri,
-        hint: 'Memorial revision snapshots under dshfs://fs/memorials/ are read-only.',
-      }
-    }
-    return null
-  }
+  if (!target.isDshFs) return null
 
-  for (const candidate of [rawPath, resolvedPath]) {
-    if (typeof candidate !== 'string' || !candidate) continue
-    const unified = candidate.replaceAll('\\', '/')
-    if (/(?:^|\/)view\/?$/u.test(unified) || /\/\.dsh\/run\/[^/]+\/view(?:\/|$)/u.test(unified)) {
-      return {
-        code: 'DSH_FS_READ_ONLY',
-        path: candidate,
-        hint: 'Session read-only view directory cannot be modified or deleted.',
-      }
+  if (!target.parsed.ok) {
+    return {
+      code: target.parsed.code,
+      path: rawPath || resolvedPath,
+      hint: target.parsed.message,
     }
-    if (/(?:^|\/)\.dsh\/ro(?:\/|$)/u.test(unified)) {
-      return {
-        code: 'DSH_FS_READ_ONLY',
-        path: candidate,
-        hint: 'Read-only host projection root (~/.dsh/ro) cannot be modified or deleted.',
-      }
+  }
+  if (target.parsed.area === 'ro') {
+    return {
+      code: 'DSH_FS_READ_ONLY',
+      path: target.parsed.normalizedUri,
+      hint: 'Read-only DSH-FS area dshfs://ro/ cannot be modified or deleted.',
     }
-    if (isProtectedDshFsBasename(unified)) {
-      return {
-        code: 'DSH_FS_READ_ONLY',
-        path: candidate,
-        hint: 'Protected host schema, error, or conflict file cannot be modified or deleted.',
-      }
+  }
+  if (!target.parsed.writable) {
+    return {
+      code: 'DSH_FS_READ_ONLY',
+      path: target.parsed.normalizedUri,
+      hint: 'Session read-only view under dshfs://run/ cannot be modified or deleted.',
     }
-    if (!hasNulByte(candidate) && isProtectedReadOnlyPath(candidate, dshHome)) {
-      return {
-        code: 'DSH_FS_READ_ONLY',
-        path: candidate,
-        hint: 'Host-authoritative read-only projection or schema path cannot be modified or deleted.',
-      }
+  }
+  if (isProtectedDshFsBasename(target.parsed.relativePath)) {
+    return {
+      code: 'DSH_FS_READ_ONLY',
+      path: target.parsed.normalizedUri,
+      hint: 'Protected DSH-FS schema, error, or conflict file cannot be modified or deleted.',
+    }
+  }
+  const rel = target.parsed.relativePath
+  if (target.parsed.area === 'fs' && (rel.startsWith('memorials/') && rel.includes('/revisions/'))) {
+    return {
+      code: 'DSH_FS_READ_ONLY',
+      path: target.parsed.normalizedUri,
+      hint: 'Memorial revision snapshots under dshfs://fs/memorials/ are read-only.',
     }
   }
   return null
@@ -976,7 +953,22 @@ export async function executeDshFsListTool(ctx, input, { exec, remoteInfo, parse
 
 const BASH_WRITE_OP_RE = /(?:^|[;&|(\n]\s*|\s)(?:rm|rmdir|unlink|mv|cp|tee|truncate|touch|mkdir|chmod|chown|install|dd)\b|(?<![=->])(?:[0-9]+|&)?(?:>>|>(?!>)\|?)(?!&)(?!\s*\/dev\/null(?:[\s;&|)]|$))|\bsed\s+(?:-[A-Za-z]*i|--in-place)\b|\bperl\s+-[A-Za-z]*i\b/u
 const BASH_SUBSHELL_C_RE = /(?:^|[;&|(\n\s])(?:\/[^\s"'=]*\/)?(?:sh|bash|zsh|dash|ksh)\s+(?:-[A-Za-z]*c|--command)\s+/gu
-const BASH_RO_TARGET_RE = /dshfs:\/\/ro(?:\/|\b)|\/__dsh_hub__\/ro(?:\/|\b)|(?:^|[\s"'=])(?:~|\/[^\s"'=]*)\/\.dsh\/ro(?:\/|[\s"';&|]|$)|(?:^|[\s"'=])(?:~|\/[^\s"'=]*)\/\.dsh\/run\/[^/\s"'=]+\/view(?:\/|[\s"';&|]|$)|(?:^|[\s"'=/])(?:_SCHEMA\.md|[^\s"'=/]+\.error\.json|[^\s"'=/]+\.conflict\.md)(?:[\s"';&|]|$)/u
+const SHELL_ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/u
+const SHELL_WRAPPER_COMMANDS = new Set(['command', 'nohup', 'time', 'builtin', 'env', 'sudo'])
+const SHELL_ALL_MUTATE_COMMANDS = new Set(['rm', 'rmdir', 'unlink', 'touch', 'mkdir', 'truncate', 'tee', 'chmod', 'chown', 'mv'])
+const SHELL_OPTION_WITH_ARG = {
+  cp: new Set(['-t', '-S', '--target-directory', '--suffix']),
+  install: new Set(['-t', '-m', '-o', '-g', '-S', '--target-directory', '--mode', '--owner', '--group', '--suffix']),
+  ln: new Set(['-t', '-S', '--target-directory', '--suffix']),
+  mv: new Set(['-t', '-S', '--target-directory', '--suffix']),
+  mkdir: new Set(['-m', '--mode']),
+  truncate: new Set(['-s', '-r', '--size', '--reference']),
+  touch: new Set(['-t', '-d', '-r', '--date', '--reference']),
+  sed: new Set(['-e', '-f', '--expression', '--file']),
+  perl: new Set(['-e', '-E', '-I', '-M', '-m']),
+  sudo: new Set(['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-U']),
+  env: new Set(['-u', '-C', '-S', '--unset', '--chdir']),
+}
 
 function stripShellQuotedAndHeredocs(command) {
   let out = ''
@@ -1139,18 +1131,340 @@ function hasBashWriteOperation(command, depth = 0) {
   return false
 }
 
-export function checkBashDshFsAndPolicy(command, ctx, exec, cwd = '') {
-  if (typeof command !== 'string' || !command.trim()) return null
-  const hasWrite = hasBashWriteOperation(command)
-  if (BASH_RO_TARGET_RE.test(command) && hasWrite) {
-    return {
-      code: 'DSH_FS_READ_ONLY',
-      path: 'dshfs://ro',
-      hint: 'Bash commands cannot modify or delete read-only DSH-FS projections, views, schemas, error, or conflict files.',
+function parseShellSegments(command) {
+  const segments = []
+  let words = []
+  let writeTargets = []
+  let expectWriteTarget = false
+  let expectReadTarget = false
+  const pendingHeredocs = []
+  const n = command.length
+  let i = 0
+
+  const flushSegment = () => {
+    if (words.length > 0 || writeTargets.length > 0) {
+      segments.push({ words, writeTargets })
+      words = []
+      writeTargets = []
+    }
+    expectWriteTarget = false
+    expectReadTarget = false
+  }
+
+  const readWord = () => {
+    let text = ''
+    let sawQuote = false
+    while (i < n) {
+      const ch = command[i]
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === ';' || ch === '|' || ch === '&' || ch === '<' || ch === '>' || ch === '(' || ch === ')') {
+        break
+      }
+      if (ch === "'") {
+        sawQuote = true
+        i += 1
+        while (i < n && command[i] !== "'") {
+          text += command[i]
+          i += 1
+        }
+        if (i < n && command[i] === "'") i += 1
+        continue
+      }
+      if (ch === '"') {
+        sawQuote = true
+        i += 1
+        while (i < n && command[i] !== '"') {
+          if (command[i] === '\\' && i + 1 < n && (command[i + 1] === '"' || command[i + 1] === '\\' || command[i + 1] === '$' || command[i + 1] === '`' || command[i + 1] === '\n')) {
+            if (command[i + 1] !== '\n') text += command[i + 1]
+            i += 2
+            continue
+          }
+          text += command[i]
+          i += 1
+        }
+        if (i < n && command[i] === '"') i += 1
+        continue
+      }
+      if (ch === '\\' && i + 1 < n) {
+        if (command[i + 1] !== '\n') text += command[i + 1]
+        i += 2
+        continue
+      }
+      text += ch
+      i += 1
+    }
+    return { text, sawQuote }
+  }
+
+  const consumeHeredocs = () => {
+    while (pendingHeredocs.length > 0 && i < n) {
+      const delim = pendingHeredocs.shift()
+      while (i < n) {
+        const lineEnd = command.indexOf('\n', i)
+        const nextIdx = lineEnd === -1 ? n : lineEnd + 1
+        const line = command.slice(i, lineEnd === -1 ? n : lineEnd).replace(/^\t+/u, '').replace(/\r$/u, '')
+        i = nextIdx
+        if (line === delim) break
+      }
     }
   }
+
+  while (i < n) {
+    const ch = command[i]
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i += 1
+      continue
+    }
+    if (ch === '\n') {
+      flushSegment()
+      i += 1
+      consumeHeredocs()
+      continue
+    }
+    if (ch === '#') {
+      while (i < n && command[i] !== '\n') i += 1
+      continue
+    }
+    if (ch === ';' || ch === '(' || ch === ')') {
+      flushSegment()
+      i += 1
+      continue
+    }
+    if (ch === '|') {
+      flushSegment()
+      i += (command[i + 1] === '|' || command[i + 1] === '&') ? 2 : 1
+      continue
+    }
+    if (ch === '&') {
+      if (command[i + 1] === '>') {
+        i += command[i + 2] === '>' ? 3 : 2
+        expectWriteTarget = true
+        continue
+      }
+      flushSegment()
+      i += command[i + 1] === '&' ? 2 : 1
+      continue
+    }
+    if (ch === '<') {
+      if (command[i + 1] === '<' && command[i + 2] !== '<') {
+        i += command[i + 2] === '-' ? 3 : 2
+        while (i < n && (command[i] === ' ' || command[i] === '\t')) i += 1
+        const delim = readWord().text
+        if (delim) pendingHeredocs.push(delim)
+        continue
+      }
+      if (command[i + 1] === '>') {
+        i += 2
+        expectWriteTarget = true
+        continue
+      }
+      if (command[i + 1] === '<' && command[i + 2] === '<') {
+        i += 3
+        expectReadTarget = true
+        continue
+      }
+      if (command[i + 1] === '&') {
+        i += 2
+        expectReadTarget = true
+        continue
+      }
+      i += 1
+      expectReadTarget = true
+      continue
+    }
+    if (ch === '>') {
+      if (command[i + 1] === '&') {
+        i += 2
+        expectReadTarget = true
+        continue
+      }
+      i += (command[i + 1] === '>' || command[i + 1] === '|') ? 2 : 1
+      expectWriteTarget = true
+      continue
+    }
+    // Check numeric fd redirection prefix like 1> or 2>> or 2>&1
+    if (ch >= '0' && ch <= '9') {
+      let j = i
+      while (j < n && command[j] >= '0' && command[j] <= '9') j += 1
+      if (j < n && (command[j] === '>' || command[j] === '<')) {
+        i = j
+        continue
+      }
+    }
+
+    const { text } = readWord()
+    if (expectWriteTarget) {
+      if (text) writeTargets.push(text)
+      expectWriteTarget = false
+    } else if (expectReadTarget) {
+      expectReadTarget = false
+    } else {
+      words.push(text)
+    }
+  }
+  flushSegment()
+  return segments
+}
+
+function collectCommandWriteTargets(words) {
+  let idx = 0
+  while (idx < words.length && SHELL_ENV_ASSIGN_RE.test(words[idx])) idx += 1
+  while (idx < words.length) {
+    const base = posix.basename(words[idx].replaceAll('\\', '/'))
+    if (!SHELL_WRAPPER_COMMANDS.has(base)) break
+    idx += 1
+    const optsWithArg = SHELL_OPTION_WITH_ARG[base]
+    while (idx < words.length) {
+      const arg = words[idx]
+      if (arg === '--') {
+        idx += 1
+        break
+      }
+      if (base === 'env' && SHELL_ENV_ASSIGN_RE.test(arg)) {
+        idx += 1
+        continue
+      }
+      if (arg.startsWith('-') && arg.length > 1) {
+        idx += 1
+        if (optsWithArg?.has(arg) && idx < words.length) idx += 1
+        continue
+      }
+      break
+    }
+    while (idx < words.length && SHELL_ENV_ASSIGN_RE.test(words[idx])) idx += 1
+  }
+  if (idx >= words.length) return { cmd: '', targets: [], cdTarget: null }
+  const cmd = posix.basename(words[idx].replaceAll('\\', '/'))
+  const args = words.slice(idx + 1)
+
+  if (cmd === 'cd') {
+    let target = null
+    let endOfOpts = false
+    for (const arg of args) {
+      if (!endOfOpts && arg === '--') {
+        endOfOpts = true
+        continue
+      }
+      if (!endOfOpts && arg.startsWith('-') && arg.length > 1) continue
+      target = arg
+      break
+    }
+    return { cmd, targets: [], cdTarget: target }
+  }
+
+  if (cmd === 'dd') {
+    const targets = []
+    for (const arg of args) {
+      if (arg.startsWith('of=') && arg.length > 3) targets.push(arg.slice(3))
+    }
+    return { cmd, targets, cdTarget: null }
+  }
+
+  const optsWithArg = SHELL_OPTION_WITH_ARG[cmd]
+  const positional = []
+  const explicitTargetDirs = []
+  let hasInPlace = false
+  let hasInstallDirFlag = false
+  let endOfOpts = false
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]
+    if (!endOfOpts && arg === '--') {
+      endOfOpts = true
+      continue
+    }
+    if (!endOfOpts && arg.startsWith('-') && arg.length > 1) {
+      if ((cmd === 'cp' || cmd === 'mv' || cmd === 'install' || cmd === 'ln') && (arg === '-t' || arg === '--target-directory')) {
+        if (i + 1 < args.length) {
+          explicitTargetDirs.push(args[i + 1])
+          i += 1
+        }
+        continue
+      }
+      if ((cmd === 'cp' || cmd === 'mv' || cmd === 'install' || cmd === 'ln') && arg.startsWith('--target-directory=')) {
+        const val = arg.slice('--target-directory='.length)
+        if (val) explicitTargetDirs.push(val)
+        continue
+      }
+      if (cmd === 'install' && (arg === '-d' || arg === '--directory')) {
+        hasInstallDirFlag = true
+        continue
+      }
+      if (cmd === 'sed' && (arg === '--in-place' || arg.startsWith('--in-place=') || /^-[A-Za-z]*i/u.test(arg))) {
+        hasInPlace = true
+        continue
+      }
+      if (cmd === 'perl' && /^-[A-Za-z]*i/u.test(arg)) {
+        hasInPlace = true
+        continue
+      }
+      if (optsWithArg?.has(arg) && i + 1 < args.length) {
+        i += 1
+      }
+      continue
+    }
+    positional.push(arg)
+  }
+
+  if (cmd === 'cp' || cmd === 'ln') {
+    if (explicitTargetDirs.length > 0) return { cmd, targets: explicitTargetDirs, cdTarget: null }
+    return { cmd, targets: positional.length >= 2 ? [positional[positional.length - 1]] : [], cdTarget: null }
+  }
+  if (cmd === 'install') {
+    if (explicitTargetDirs.length > 0) return { cmd, targets: explicitTargetDirs, cdTarget: null }
+    if (hasInstallDirFlag) return { cmd, targets: positional, cdTarget: null }
+    return { cmd, targets: positional.length >= 2 ? [positional[positional.length - 1]] : [], cdTarget: null }
+  }
+  if (cmd === 'mv') {
+    return { cmd, targets: [...explicitTargetDirs, ...positional], cdTarget: null }
+  }
+  if (SHELL_ALL_MUTATE_COMMANDS.has(cmd)) {
+    return { cmd, targets: positional, cdTarget: null }
+  }
+  if ((cmd === 'sed' || cmd === 'perl') && hasInPlace) {
+    return { cmd, targets: positional, cdTarget: null }
+  }
+  return { cmd, targets: [], cdTarget: null }
+}
+
+function resolveShellPathAgainstCwd(rawTarget, cwd) {
+  if (!rawTarget || isDshFsUriLike(rawTarget)) return rawTarget
+  const expanded = expandTildePath(rawTarget)
+  if (isAbsolute(expanded)) return expanded
+  if (!cwd) return expanded
+  return posix.resolve(cwd.replaceAll('\\', '/'), expanded.replaceAll('\\', '/'))
+}
+
+function checkBashReadOnlyTargets(command, cwd, options, depth = 0) {
+  let effectiveCwd = cwd || ''
+  for (const segment of parseShellSegments(command)) {
+    const { targets: cmdTargets, cdTarget } = collectCommandWriteTargets(segment.words)
+    const allTargets = [...segment.writeTargets, ...cmdTargets]
+    for (const rawTarget of allTargets) {
+      if (!rawTarget || rawTarget === '/dev/null') continue
+      const resolvedTarget = resolveShellPathAgainstCwd(rawTarget, effectiveCwd)
+      const violation = checkReadOnlyDshFsViolation(rawTarget, resolvedTarget, options)
+      if (violation) return violation
+    }
+    if (cdTarget && !cdTarget.includes('$') && !cdTarget.includes('`') && cdTarget !== '-') {
+      effectiveCwd = resolveShellPathAgainstCwd(cdTarget, effectiveCwd)
+    }
+  }
+  if (depth >= 2) return null
+  for (const inner of extractSubshellCommandStrings(command)) {
+    const violation = checkBashReadOnlyTargets(inner, effectiveCwd, options, depth + 1)
+    if (violation) return violation
+  }
+  return null
+}
+
+export function checkBashDshFsAndPolicy(command, ctx, exec, cwd = '') {
+  if (typeof command !== 'string' || !command.trim()) return null
+  const dshHome = getDshHomeDir()
+  const remoteHome = typeof exec?.host?.home === 'string' ? exec.host.home : ''
+  const roViolation = checkBashReadOnlyTargets(command, cwd, { dshHome, remoteHome })
+  if (roViolation) return roViolation
   const policy = resolveExecutionPolicy(ctx, exec, cwd)
-  if (policy?.grantTier === 'read_only' && hasWrite) {
+  if (policy?.grantTier === 'read_only' && hasBashWriteOperation(command)) {
     return {
       code: 'POLICY_DENIED',
       reason: 'read_only_grant',
@@ -1239,6 +1553,7 @@ export function evaluateRemoteDshFsMiddleware(ctx, context) {
   const rawPaths = extractToolTargetPaths(toolName, args)
   if (rawPaths.length === 0) return null
   const dshHome = getDshHomeDir()
+  const remoteHome = typeof exec?.host?.home === 'string' ? exec.host.home : ''
   const policy = resolveExecutionPolicy(ctx, exec, cwd)
   const isRemote = Boolean(exec?.host || context?.machineId)
   for (const rawPath of rawPaths) {
@@ -1246,7 +1561,7 @@ export function evaluateRemoteDshFsMiddleware(ctx, context) {
     const resolvedPath = isUri
       ? rawPath
       : (isAbsolute(rawPath) ? rawPath : (cwd ? posix.resolve(cwd.replaceAll('\\', '/'), rawPath.replaceAll('\\', '/')) : rawPath))
-    const roError = checkReadOnlyDshFsViolation(rawPath, resolvedPath, { dshHome })
+    const roError = checkReadOnlyDshFsViolation(rawPath, resolvedPath, { dshHome, remoteHome })
     if (roError) return roError
     if (!isRemote && !isUri && !policy) continue
     if (policy) {

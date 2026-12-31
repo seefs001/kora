@@ -344,39 +344,107 @@ function sendJson(res, status, value) {
 
 const CONTEXT_ROUTE_OWNER = Symbol.for('dsh-plugins.pi-tools.context-route-owner')
 
-export function registerContextRoute(ctx) {
-  if (globalThis[CONTEXT_ROUTE_OWNER]) return
-  const token = Symbol('pi-tools-context-route')
-  globalThis[CONTEXT_ROUTE_OWNER] = token
-  ctx.effect(() => () => {
-    if (globalThis[CONTEXT_ROUTE_OWNER] === token) globalThis[CONTEXT_ROUTE_OWNER] = null
-  }, 'pi-tools: context route owner')
+function getContextRouteState() {
+  const existing = globalThis[CONTEXT_ROUTE_OWNER]
+  if (existing && typeof existing === 'object' && Array.isArray(existing.stack)) {
+    return existing
+  }
+  const state = { active: null, stack: [] }
+  globalThis[CONTEXT_ROUTE_OWNER] = state
+  return state
+}
 
-  ctx.inject(['webServer', 'sessionQuery'], scope => {
-    scope.effect(() => scope.webServer.register({
-      kind: 'exact',
-      path: CONTEXT_PATH,
-      handler: async (req, res, peer) => {
-        if (peer?.principal?.kind !== 'owner') {
-          res.writeHead(peer === undefined ? 401 : 403)
-          res.end()
-          return
+function promoteContextRouteOwner(state) {
+  if (state.active && !state.active.disposed) return
+  state.active = null
+  while (state.stack.length > 0) {
+    const next = state.stack[0]
+    if (!next || next.disposed) {
+      state.stack.shift()
+      continue
+    }
+    state.active = next
+    next.activate()
+    return
+  }
+}
+
+export function registerContextRoute(ctx) {
+  const state = getContextRouteState()
+  const entry = {
+    token: Symbol('pi-tools-context-route'),
+    disposed: false,
+    release: null,
+    activate() {
+      if (this.disposed || this.release) return
+      const disposers = []
+      const cancelInject = ctx.inject(['webServer', 'sessionQuery'], scope => {
+        if (this.disposed || state.active !== this) return
+        const unregister = scope.webServer.register({
+          kind: 'exact',
+          path: CONTEXT_PATH,
+          handler: async (req, res, peer) => {
+            if (peer?.principal?.kind !== 'owner') {
+              res.writeHead(peer === undefined ? 401 : 403)
+              res.end()
+              return
+            }
+            if (req.method !== 'GET') return sendJson(res, 405, { message: 'GET only' })
+            try {
+              const sessionId = new URL(req.url, 'http://local').searchParams.get('sessionId')
+              if (typeof sessionId !== 'string' || !sessionId) {
+                return sendJson(res, 400, { message: 'sessionId is required' })
+              }
+              const sessionData = await scope.sessionQuery.readSession(sessionId)
+              const events = Array.isArray(sessionData?.events) ? sessionData.events : []
+              return sendJson(res, 200, buildContextReport(sessionId, events))
+            } catch (error) {
+              if (!res.headersSent) {
+                sendJson(res, 500, { message: error instanceof Error ? error.message : String(error) })
+              }
+            }
+          },
+        })
+        if (typeof unregister === 'function') disposers.push(unregister)
+        scope.effect(() => () => {
+          const idx = disposers.indexOf(unregister)
+          if (idx !== -1) disposers.splice(idx, 1)
+          try { unregister?.() } catch {}
+        }, `pi-tools: ${CONTEXT_PATH}`)
+      })
+      if (typeof cancelInject === 'function') disposers.push(cancelInject)
+      this.release = () => {
+        const list = disposers.splice(0)
+        for (const fn of list) {
+          try {
+            if (typeof fn === 'function') fn()
+            else if (fn && typeof fn.dispose === 'function') fn.dispose()
+          } catch {}
         }
-        if (req.method !== 'GET') return sendJson(res, 405, { message: 'GET only' })
-        try {
-          const sessionId = new URL(req.url, 'http://local').searchParams.get('sessionId')
-          if (typeof sessionId !== 'string' || !sessionId) {
-            return sendJson(res, 400, { message: 'sessionId is required' })
-          }
-          const sessionData = await scope.sessionQuery.readSession(sessionId)
-          const events = Array.isArray(sessionData?.events) ? sessionData.events : []
-          return sendJson(res, 200, buildContextReport(sessionId, events))
-        } catch (error) {
-          if (!res.headersSent) {
-            sendJson(res, 500, { message: error instanceof Error ? error.message : String(error) })
-          }
-        }
-      },
-    }), `pi-tools: ${CONTEXT_PATH}`)
-  })
+      }
+    },
+    deactivate() {
+      const fn = this.release
+      this.release = null
+      if (typeof fn === 'function') {
+        try { fn() } catch {}
+      }
+    },
+  }
+
+  state.stack.push(entry)
+  promoteContextRouteOwner(state)
+
+  ctx.effect(() => () => {
+    entry.disposed = true
+    const idx = state.stack.indexOf(entry)
+    if (idx !== -1) state.stack.splice(idx, 1)
+    if (state.active === entry) {
+      entry.deactivate()
+      state.active = null
+      promoteContextRouteOwner(state)
+    } else {
+      entry.deactivate()
+    }
+  }, 'pi-tools: context route owner')
 }

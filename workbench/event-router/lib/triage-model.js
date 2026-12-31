@@ -152,7 +152,8 @@ export async function triageRouterEnvelope(ctx, {
   const effectiveTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
     ? timeoutMs
     : TRIAGE_MODEL_TIMEOUT_MS
-  const signal = AbortSignal.timeout(effectiveTimeout)
+  const controller = new AbortController()
+  const { signal } = controller
   const candidates = normRoute.reasoningEffort
     ? [normRoute]
     : [{ ...normRoute, reasoningEffort: 'off' }, normRoute]
@@ -165,110 +166,147 @@ export async function triageRouterEnvelope(ctx, {
     payloadPreview: envelope?.payload ? singleLine(JSON.stringify(envelope.payload)).slice(0, 800) : null,
   }
 
-  let stream = null
-  for (const candidate of candidates) {
-    try {
-      if (typeof llm.prepareCall === 'function') {
-        const prepared = await llm.prepareCall({ ...candidate, temperature: 0, maxTokens: TRIAGE_MODEL_MAX_TOKENS }, signal)
-        stream = prepared.stream({
-          ...prepared.config,
-          system: ROUTER_TRIAGE_SYSTEM,
-          messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(payload) }] }],
-          purpose: TRIAGE_MODEL_PURPOSE,
-          signal,
-        })
-      } else {
-        const resolved = await llm.resolveCallConfig(candidate, signal)
-        stream = llm.stream({
-          ...resolved,
-          temperature: 0,
-          maxTokens: TRIAGE_MODEL_MAX_TOKENS,
-          system: ROUTER_TRIAGE_SYSTEM,
-          messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(payload) }] }],
-          purpose: TRIAGE_MODEL_PURPOSE,
-          signal,
-        })
-      }
-      break
-    } catch {
+  let activeStream = null
+  const runTriage = async () => {
+    let stream = null
+    for (const candidate of candidates) {
       if (signal.aborted) break
+      try {
+        if (typeof llm.prepareCall === 'function') {
+          const prepared = await llm.prepareCall({ ...candidate, temperature: 0, maxTokens: TRIAGE_MODEL_MAX_TOKENS }, signal)
+          if (signal.aborted) break
+          stream = prepared.stream({
+            ...prepared.config,
+            system: ROUTER_TRIAGE_SYSTEM,
+            messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(payload) }] }],
+            purpose: TRIAGE_MODEL_PURPOSE,
+            signal,
+          })
+        } else {
+          const resolved = await llm.resolveCallConfig(candidate, signal)
+          if (signal.aborted) break
+          stream = llm.stream({
+            ...resolved,
+            temperature: 0,
+            maxTokens: TRIAGE_MODEL_MAX_TOKENS,
+            system: ROUTER_TRIAGE_SYSTEM,
+            messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(payload) }] }],
+            purpose: TRIAGE_MODEL_PURPOSE,
+            signal,
+          })
+        }
+        break
+      } catch {
+        if (signal.aborted) break
+      }
     }
-  }
 
-  if (!stream) {
+    if (!stream) {
+      return {
+        ok: false,
+        code: signal.aborted ? 'timeout' : 'prepare_failed',
+        classification: 'urgent_action',
+        confidence: 'low',
+        summary: null,
+        latencyMs: Date.now() - startedAt,
+      }
+    }
+
+    activeStream = stream
+    const blocks = new Map()
+    let finishKind = null
+    try {
+      for await (const chunk of stream) {
+        signal.throwIfAborted?.()
+        if (!chunk || typeof chunk !== 'object') continue
+        if (chunk.type === 'text-delta') {
+          blocks.set(chunk.index ?? 0, (blocks.get(chunk.index ?? 0) ?? '') + (chunk.text ?? ''))
+        } else if (chunk.type === 'block-end' && chunk.block?.type === 'text') {
+          blocks.set(chunk.index ?? 0, chunk.block.text ?? '')
+        } else if (chunk.type === 'finish') {
+          finishKind = chunk.reason?.kind ?? null
+        }
+      }
+    } catch {
+      return {
+        ok: false,
+        code: signal.aborted ? 'timeout' : 'stream_failed',
+        classification: 'urgent_action',
+        confidence: 'low',
+        summary: null,
+        latencyMs: Date.now() - startedAt,
+      }
+    }
+
+    if (finishKind && finishKind !== 'stop') {
+      return {
+        ok: false,
+        code: `finish_${finishKind}`,
+        classification: 'urgent_action',
+        confidence: 'low',
+        summary: null,
+        latencyMs: Date.now() - startedAt,
+      }
+    }
+
+    const rawText = [...blocks.entries()].toSorted((a, b) => a[0] - b[0]).map(([, v]) => v).join('\n').trim()
+    const parsed = extractFirstJsonObject(rawText)
+    if (!parsed) {
+      return {
+        ok: false,
+        code: 'invalid_json',
+        classification: 'urgent_action',
+        confidence: 'low',
+        summary: null,
+        latencyMs: Date.now() - startedAt,
+      }
+    }
+
+    const rawClass = cleanStr(parsed.classification).toLowerCase()
+    const classification = ['urgent_action', 'routine_info', 'noise'].includes(rawClass)
+      ? rawClass
+      : 'urgent_action'
+    const rawConf = cleanStr(parsed.confidence).toLowerCase()
+    const confidence = ['high', 'medium', 'low'].includes(rawConf) ? rawConf : 'low'
+    const summary = singleLine(parsed.summary || '').slice(0, 120) || null
+
     return {
-      ok: false,
-      code: signal.aborted ? 'timeout' : 'prepare_failed',
-      classification: 'urgent_action',
-      confidence: 'low',
-      summary: null,
+      ok: true,
+      classification,
+      confidence,
+      summary,
+      model: `${normRoute.provider}/${normRoute.model}`,
       latencyMs: Date.now() - startedAt,
     }
   }
 
-  const blocks = new Map()
-  let finishKind = null
+  let timer = null
+  const timeoutPromise = new Promise(resolve => {
+    timer = setTimeout(() => {
+      controller.abort()
+      try { void activeStream?.return?.()?.catch?.(() => {}) } catch {}
+      resolve({
+        ok: false,
+        code: 'timeout',
+        classification: 'urgent_action',
+        confidence: 'low',
+        summary: null,
+        latencyMs: Date.now() - startedAt,
+      })
+    }, effectiveTimeout)
+  })
+
   try {
-    for await (const chunk of stream) {
-      signal.throwIfAborted?.()
-      if (!chunk || typeof chunk !== 'object') continue
-      if (chunk.type === 'text-delta') {
-        blocks.set(chunk.index ?? 0, (blocks.get(chunk.index ?? 0) ?? '') + (chunk.text ?? ''))
-      } else if (chunk.type === 'block-end' && chunk.block?.type === 'text') {
-        blocks.set(chunk.index ?? 0, chunk.block.text ?? '')
-      } else if (chunk.type === 'finish') {
-        finishKind = chunk.reason?.kind ?? null
-      }
-    }
-  } catch {
-    return {
+    const workPromise = runTriage().catch(() => ({
       ok: false,
       code: signal.aborted ? 'timeout' : 'stream_failed',
       classification: 'urgent_action',
       confidence: 'low',
       summary: null,
       latencyMs: Date.now() - startedAt,
-    }
-  }
-
-  if (finishKind && finishKind !== 'stop') {
-    return {
-      ok: false,
-      code: `finish_${finishKind}`,
-      classification: 'urgent_action',
-      confidence: 'low',
-      summary: null,
-      latencyMs: Date.now() - startedAt,
-    }
-  }
-
-  const rawText = [...blocks.entries()].toSorted((a, b) => a[0] - b[0]).map(([, v]) => v).join('\n').trim()
-  const parsed = extractFirstJsonObject(rawText)
-  if (!parsed) {
-    return {
-      ok: false,
-      code: 'invalid_json',
-      classification: 'urgent_action',
-      confidence: 'low',
-      summary: null,
-      latencyMs: Date.now() - startedAt,
-    }
-  }
-
-  const rawClass = cleanStr(parsed.classification).toLowerCase()
-  const classification = ['urgent_action', 'routine_info', 'noise'].includes(rawClass)
-    ? rawClass
-    : 'urgent_action'
-  const rawConf = cleanStr(parsed.confidence).toLowerCase()
-  const confidence = ['high', 'medium', 'low'].includes(rawConf) ? rawConf : 'low'
-  const summary = singleLine(parsed.summary || '').slice(0, 120) || null
-
-  return {
-    ok: true,
-    classification,
-    confidence,
-    summary,
-    model: `${normRoute.provider}/${normRoute.model}`,
-    latencyMs: Date.now() - startedAt,
+    }))
+    return await Promise.race([workPromise, timeoutPromise])
+  } finally {
+    clearTimeout(timer)
   }
 }

@@ -48,6 +48,25 @@ const clampRaw = (value, max) => {
 }
 
 const positiveInt = value => (Number.isInteger(value) && value > 0 ? value : undefined)
+const nonNegativeInt = value => (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined)
+
+export function compactMessageText(value) {
+  if (typeof value !== 'string') return ''
+  return value.replace(/\s+/gu, '')
+}
+
+export function digestMessageText(value) {
+  const compact = compactMessageText(value)
+  if (!compact) return ''
+  let hash = 0x6c62272e07bb014262b821756295c58dn
+  const prime = 0x0000000001000000000000000000013bn
+  const mask = (1n << 128n) - 1n
+  for (let i = 0; i < compact.length; i++) {
+    hash ^= BigInt(compact.charCodeAt(i))
+    hash = (hash * prime) & mask
+  }
+  return hash.toString(16).padStart(32, '0')
+}
 
 export function validSessionId(value) {
   return typeof value === 'string' && value.trim().length > 0 && value.trim().length <= MAX_SESSION_ID_CHARS
@@ -86,6 +105,9 @@ export function normalizeAnchor(raw) {
     if (!quote) return null
     const prefix = clampRaw(raw.prefix, MAX_AFFIX_CHARS)
     const suffix = clampRaw(raw.suffix, MAX_AFFIX_CHARS)
+    const messageId = clampText(raw.messageId, 160)
+    const sourceSeq = nonNegativeInt(raw.sourceSeq)
+    const textDigest = clampText(raw.textDigest, MAX_DIGEST_CHARS)
     const messageKey = clampText(raw.messageKey, 160)
     const turnSeq = positiveInt(raw.turnSeq)
     return {
@@ -94,6 +116,9 @@ export function normalizeAnchor(raw) {
       quote,
       ...(prefix ? { prefix } : {}),
       ...(suffix ? { suffix } : {}),
+      ...(messageId ? { messageId } : {}),
+      ...(sourceSeq !== undefined ? { sourceSeq } : {}),
+      ...(textDigest ? { textDigest } : {}),
       ...(messageKey ? { messageKey } : {}),
       ...(turnSeq !== undefined ? { turnSeq } : {}),
     }
@@ -457,6 +482,8 @@ export function formatAnnotationsContext(items, turn) {
       if (anchor.digest) attrs.push(`digest="${escapeAttr(anchor.digest)}"`)
     } else {
       attrs.push(`source="${anchor.speaker === 'user' ? 'user-message' : 'assistant-message'}"`)
+      if (anchor.messageId) attrs.push(`message-id="${escapeAttr(anchor.messageId)}"`)
+      if (anchor.sourceSeq !== undefined) attrs.push(`source-seq="${anchor.sourceSeq}"`)
       if (anchor.turnSeq !== undefined) attrs.push(`turn="${anchor.turnSeq}"`)
     }
     if (item.intent && item.intent !== 'note') attrs.push(`intent="${escapeAttr(item.intent)}"`)
@@ -471,8 +498,10 @@ export function formatAnnotationsContext(items, turn) {
       return parts.join('\n')
     }
 
-    const staleReserve = item.status !== 'outdated' && anchor.kind === 'git-diff' && anchor.source === 'local'
-      && anchor.side === 'R' && anchor.snippet ? ' status="outdated"'.length : 0
+    const canBecomeOutdated = (anchor.kind === 'git-diff' && anchor.source === 'local'
+      && anchor.side === 'R' && Boolean(anchor.snippet))
+      || anchor.kind === 'message-text'
+    const staleReserve = item.status !== 'outdated' && canBecomeOutdated ? ' status="outdated"'.length : 0
     let block = buildBlock(excerptRaw)
     let blockBytes = Buffer.byteLength(`${block}\n`, 'utf8') + staleReserve
     if (usedBytes + blockBytes > MAX_INJECT_BYTES && excerptRaw.length > 240) {

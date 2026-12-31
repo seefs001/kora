@@ -38,9 +38,26 @@ const sameMessage = (event, messageId) => event.type === 'user/message'
   && event.data.source?.kind === 'user' && event.data.id === messageId
 const isEmptyRetryMessage = message => message?.source?.kind === 'retry' && (message.content?.length ?? 0) === 0
 const replayId = rpcId => `message-edit:replay:${rpcId}`
-const isEditReplay = message => message?.source?.kind === 'user' && message.id === replayId(message.source.rpcId)
 const isEmptyRetryEvent = event => event.type === 'user/message' && isEmptyRetryMessage(event.data)
+const isRevisionRetryEvent = event => isEmptyRetryEvent(event)
+  && (typeof event.data.source?.revisionSeq === 'number'
+    || (typeof event.data.source?.targetMessageId === 'string' && event.data.source.targetMessageId.length > 0))
 const isSeqInRanges = (seq, ranges) => typeof seq === 'number' && ranges.some(([after, before]) => seq > after && seq < before)
+
+function createRetryTrigger({ id, rpcId, targetMessageId, revisionSeq, clientTimeZone }) {
+  return deepFreeze({
+    role: 'user',
+    id,
+    content: [],
+    source: {
+      kind: 'retry',
+      ...(rpcId ? { rpcId } : {}),
+      ...(targetMessageId ? { targetMessageId } : {}),
+      ...(typeof revisionSeq === 'number' ? { revisionSeq } : {}),
+      ...(clientTimeZone ? { clientTimeZone } : {}),
+    },
+  })
+}
 
 function scanSession(events) {
   const edited = Object.create(null)
@@ -78,7 +95,7 @@ function scanSession(events) {
       continue
     }
     if (e.type === 'agent/inbox/spliced') {
-      if (pendingTailEdit && (e.data.inserted ?? []).some(m => isEmptyRetryMessage(m) || isEditReplay(m))) {
+      if (pendingTailEdit && (e.data.inserted ?? []).some(isEmptyRetryMessage)) {
         hiddenRanges.push([pendingTailEdit.originalSeq, pendingTailEdit.replaceSeq])
         pendingTailEdit = null
         awaitingEditRetry = true
@@ -96,7 +113,7 @@ function scanSession(events) {
         pendingTailEdit = null
       } else if (isEmptyRetryEvent(e)) {
         currentTurnHasUserOrRetry = true
-        if (awaitingEditRetry || pendingTailEdit) {
+        if (isRevisionRetryEvent(e) || awaitingEditRetry || pendingTailEdit) {
           if (pendingTailEdit) {
             hiddenRanges.push([pendingTailEdit.originalSeq, pendingTailEdit.replaceSeq])
             pendingTailEdit = null
@@ -287,12 +304,12 @@ export class MessageEdit {
         if (autoContinue) {
           const { clientTimeZone } = found.original.data.source
           continuationRpcId = randomUUID()
-          // external: DSH tool-skill scans claimed user input, not the rewritten session surface.
-          const continuation = deepFreeze({
-            role: 'user',
+          const continuation = createRetryTrigger({
             id: replayId(continuationRpcId),
-            content: data.content.filter(isText),
-            source: { kind: 'user', rpcId: continuationRpcId, ...(clientTimeZone ? { clientTimeZone } : {}) },
+            rpcId: continuationRpcId,
+            targetMessageId: targetId,
+            revisionSeq: event.seq,
+            clientTimeZone,
           })
           agent.followup(continuation)
           if (agent.inbox?.nextTurn?.length > 1
@@ -405,14 +422,6 @@ async function readBody(req) {
 
 export function apply(ctx) {
   const service = new MessageEdit(ctx)
-  ctx.on('agent/pre-step', async (_, next) => {
-    const decision = await next()
-    if (decision.kind !== 'enter' || !decision.messages.some(isEditReplay)) return decision
-    // external: DSH appends admitted messages to the surface, which already contains the edit.
-    return { ...decision, messages: decision.messages.map(message => isEditReplay(message)
-      ? { ...message, content: [], source: { ...message.source, kind: 'retry' } }
-      : message) }
-  })
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact', path: OP_PATH,
     handler: async (req, res, peer) => {

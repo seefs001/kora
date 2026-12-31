@@ -471,11 +471,87 @@ export function diffCredentialKeys(specId, localText, backupText, mode = 'merge'
       return null
     }
   }
+  if (typeof file === 'string' && file.endsWith('.json')) {
+    try {
+      const localObj = localStr.trim() ? JSON.parse(localStr) : {}
+      const backupObj = backupStr.trim() ? JSON.parse(backupStr) : {}
+      if (
+        localObj && typeof localObj === 'object' && !Array.isArray(localObj)
+        && backupObj && typeof backupObj === 'object' && !Array.isArray(backupObj)
+      ) {
+        const addedKeys = []
+        const updatedKeys = []
+        const removedKeys = []
+        const preservedKeys = []
+        const localKeys = new Set(Object.keys(localObj))
+        const backupKeys = new Set(Object.keys(backupObj))
+        for (const key of backupKeys) {
+          if (!localKeys.has(key)) addedKeys.push(key)
+          else if (JSON.stringify(localObj[key]) !== JSON.stringify(backupObj[key])) updatedKeys.push(key)
+        }
+        for (const key of localKeys) {
+          if (!backupKeys.has(key)) {
+            if (isReplace) removedKeys.push(key)
+            else preservedKeys.push(key)
+          }
+        }
+        return { addedKeys, updatedKeys, removedKeys, preservedKeys }
+      }
+    } catch {
+      return null
+    }
+  }
   return null
+}
+
+function mergeJsonCredential(localText, backupText, file) {
+  let localObj
+  let backupObj
+  try {
+    localObj = localText.trim() ? JSON.parse(localText) : {}
+    backupObj = backupText.trim() ? JSON.parse(backupText) : {}
+  } catch {
+    throw new MergeError(file, 'invalid JSON credential file')
+  }
+  if (
+    !localObj || typeof localObj !== 'object' || Array.isArray(localObj)
+    || !backupObj || typeof backupObj !== 'object' || Array.isArray(backupObj)
+  ) {
+    throw new MergeError(file, 'JSON credential file must be a JSON object')
+  }
+  const merged = { ...localObj }
+  const addedKeys = []
+  const updatedKeys = []
+  const preservedKeys = []
+  for (const [key, value] of Object.entries(backupObj)) {
+    if (!Object.hasOwn(localObj, key)) {
+      addedKeys.push(key)
+      merged[key] = value
+    } else if (JSON.stringify(localObj[key]) !== JSON.stringify(value)) {
+      updatedKeys.push(key)
+      merged[key] = value
+    }
+  }
+  for (const key of Object.keys(localObj)) {
+    if (!Object.hasOwn(backupObj, key)) preservedKeys.push(key)
+  }
+  return {
+    content: `${JSON.stringify(merged, null, 2)}\n`,
+    summary: {
+      added: addedKeys.length,
+      updated: updatedKeys.length,
+      preserved: preservedKeys.length,
+      addedKeys,
+      updatedKeys,
+      preservedKeys,
+      removedKeys: [],
+    },
+  }
 }
 
 export function mergeCredentialFile(specId, localText, backupText, file) {
   if (specId === 'dotenv') return mergeDotenv(localText, backupText)
   if (specId === 'credentials-yaml') return mergeCredentialsYaml(localText, backupText, file)
+  if (typeof file === 'string' && file.endsWith('.json')) return mergeJsonCredential(localText, backupText, file)
   throw new MergeError(file, 'no key-level merge strategy')
 }

@@ -17,6 +17,7 @@ import {
   DOMAIN_SPEC,
   EVIDENCE_ATTACHMENT_KINDS,
   MAX_BULK_ITEMS,
+  MAX_CHAIN_TASKS,
   MAX_CONTEXT_REFS,
   MAX_ROUTINES,
   GITHUB_SUBTYPES,
@@ -44,6 +45,7 @@ import {
   needsActiveSync,
   normalizeBaseRef,
   normalizeCwd,
+  normalizeSessionDispatchMeta,
   pruneState,
   queryTasks,
   registerAsset,
@@ -52,6 +54,7 @@ import {
   resolveTurnEndMove,
   reviewStageForProject,
   selectTaskRuntime,
+  stripReadInlineSelectors,
   taskContextFingerprint,
   taskIdentifier,
   upsertAsBuiltSection,
@@ -90,6 +93,7 @@ const READ_ACTIONS = ['schema', 'current', 'list', 'get', 'routines']
 const WRITE_ACTIONS = [
   'create',
   'bulk_create',
+  'create_task_chain',
   'update',
   'move',
   'bulk_update',
@@ -205,7 +209,7 @@ const READ_TOOL_DESCRIPTION = [
 const WRITE_TOOL_DESCRIPTION = [
   'Mutate the local DSH Task Board.',
   'Tasks can be addressed by id or project identifier (e.g. PROJ-12). Pass expectedVersion for optimistic concurrency checks.',
-  'Actions: create, bulk_create, update, move, bulk_update, delete, add_subtask, add_note, update_note, delete_note,',
+  'Actions: create, bulk_create, create_task_chain, update, move, bulk_update, delete, add_subtask, add_note, update_note, delete_note,',
   'link_session, unlink_session, ack_spec, link_resource, unlink_resource, add_evidence, delete_evidence, attach_image,',
   'create_stage, update_stage, reorder_stages, delete_stage, reset_project_stages,',
   'create_label, update_label, delete_label, create_project, update_project, delete_project,',
@@ -538,6 +542,9 @@ function normalizeWriteOp(args) {
   const op = withAutoCreateLabels({ ...args }, args?.autoCreateLabels)
   if ((op.action === 'bulk_create' || op.action === 'bulk_update') && Array.isArray(op.items)) {
     op.items = op.items.map(item => withAutoCreateLabels(item, args?.autoCreateLabels))
+  }
+  if (op.action === 'create_task_chain' && Array.isArray(op.tasks)) {
+    op.tasks = op.tasks.map(item => withAutoCreateLabels(item, args?.autoCreateLabels))
   }
   return op
 }
@@ -1272,28 +1279,76 @@ export function apply(ctx) {
 
   const recordDispatchedMeta = (sid, meta) => {
     if (!sid || !meta) return
-    const rawGrantTier = typeof meta.grantTier === 'string' && meta.grantTier.trim() ? meta.grantTier.trim() : null
-    const rawAutoDonePolicy = typeof meta.autoDonePolicy === 'string' && meta.autoDonePolicy.trim() ? meta.autoDonePolicy.trim() : null
-    const rawMachineId = typeof meta.targetMachineId === 'string' && meta.targetMachineId.trim() ? meta.targetMachineId.trim() : null
+    const norm = normalizeSessionDispatchMeta(meta)
+    const hasMeta = Boolean(norm.dispatchedBy || norm.grantTier || norm.deskId || norm.autoDonePolicy || norm.targetMachineId || Array.isArray(norm.writePaths))
+    if (!hasMeta) return
     dispatchedMeta.delete(sid)
     dispatchedMeta.set(sid, {
-      dispatchedBy: typeof meta.dispatchedBy === 'string' ? meta.dispatchedBy : null,
-      deskId: typeof meta.deskId === 'string' && meta.deskId.trim() ? meta.deskId.trim() : null,
-      dispatchDepth: Number.isInteger(meta.dispatchDepth) && meta.dispatchDepth >= 0 ? meta.dispatchDepth : 0,
-      watch: meta.watch === 'notify' ? 'notify' : 'inbox',
-      taskId: typeof meta.taskId === 'string' ? meta.taskId : null,
-      ...(rawGrantTier ? { grantTier: rawGrantTier } : {}),
-      ...(rawAutoDonePolicy ? { autoDonePolicy: rawAutoDonePolicy } : {}),
-      ...(rawMachineId ? { targetMachineId: rawMachineId } : {}),
-      ...(Array.isArray(meta.targetMachineTags) && meta.targetMachineTags.length ? { targetMachineTags: meta.targetMachineTags } : {}),
-      ...(meta.machineSelector ? { machineSelector: meta.machineSelector } : {}),
-      createdAt: meta.createdAt != null && meta.createdAt !== '' && typeof meta.createdAt !== 'boolean' && Number.isFinite(Number(meta.createdAt)) && Number(meta.createdAt) > 0 ? Number(meta.createdAt) : Date.now(),
+      dispatchedBy: norm.dispatchedBy ?? null,
+      deskId: norm.deskId ?? null,
+      dispatchDepth: Number.isInteger(norm.dispatchDepth) && norm.dispatchDepth >= 0 ? norm.dispatchDepth : 0,
+      watch: norm.watch === 'notify' ? 'notify' : 'inbox',
+      taskId: typeof meta.taskId === 'string' ? meta.taskId : (typeof meta.activeTaskId === 'string' ? meta.activeTaskId : null),
+      ...(norm.grantTier ? { grantTier: norm.grantTier } : {}),
+      ...(Array.isArray(norm.writePaths) ? { writePaths: norm.writePaths } : {}),
+      ...(norm.autoDonePolicy ? { autoDonePolicy: norm.autoDonePolicy } : {}),
+      ...(norm.targetMachineId ? { targetMachineId: norm.targetMachineId } : {}),
+      ...(Array.isArray(norm.targetMachineTags) && norm.targetMachineTags.length ? { targetMachineTags: norm.targetMachineTags } : {}),
+      ...(norm.machineSelector ? { machineSelector: norm.machineSelector } : {}),
+      createdAt: norm.createdAt ?? Date.now(),
     })
     while (dispatchedMeta.size > MAX_INJECTED_ENTRIES) {
       const oldest = dispatchedMeta.keys().next().value
       if (oldest === undefined) break
       dispatchedMeta.delete(oldest)
     }
+  }
+
+  const resolveSessionDispatchMeta = (state, sid) => {
+    if (!sid) return null
+    const mem = dispatchedMeta.get(sid) ?? null
+    const link = state?.sessionLinks?.[sid] ?? null
+    const persisted = link ? normalizeSessionDispatchMeta(link) : {}
+    const hasPersisted = Object.keys(persisted).length > 0
+    if (!mem && !hasPersisted) return null
+    const merged = { ...persisted, ...(mem ?? {}) }
+    return {
+      dispatchedBy: merged.dispatchedBy ?? null,
+      deskId: merged.deskId ?? null,
+      dispatchDepth: Number.isInteger(merged.dispatchDepth) && merged.dispatchDepth >= 0 ? merged.dispatchDepth : 0,
+      watch: merged.watch === 'notify' ? 'notify' : 'inbox',
+      taskId: mem?.taskId ?? link?.activeTaskId ?? null,
+      ...(merged.grantTier ? { grantTier: merged.grantTier } : {}),
+      ...(Array.isArray(merged.writePaths) ? { writePaths: merged.writePaths } : {}),
+      ...(merged.autoDonePolicy ? { autoDonePolicy: merged.autoDonePolicy } : {}),
+      ...(merged.targetMachineId ? { targetMachineId: merged.targetMachineId } : {}),
+      ...(Array.isArray(merged.targetMachineTags) && merged.targetMachineTags.length ? { targetMachineTags: merged.targetMachineTags } : {}),
+      ...(merged.machineSelector ? { machineSelector: merged.machineSelector } : {}),
+      createdAt: merged.createdAt ?? link?.updatedAt ?? Date.now(),
+    }
+  }
+
+  const preserveSessionDispatchMeta = (prevLinks, nextLinks) => {
+    if (!prevLinks || !nextLinks) return nextLinks
+    let changed = false
+    let out = nextLinks
+    for (const [sid, nextLink] of Object.entries(nextLinks)) {
+      if (!nextLink || typeof nextLink !== 'object') continue
+      const prevLink = prevLinks[sid]
+      if (!prevLink || prevLink.activeTaskId !== nextLink.activeTaskId) continue
+      const prevMeta = normalizeSessionDispatchMeta(prevLink)
+      if (Object.keys(prevMeta).length === 0) continue
+      const nextMeta = normalizeSessionDispatchMeta(nextLink)
+      const mergedMeta = { ...prevMeta, ...nextMeta }
+      if (JSON.stringify(mergedMeta) !== JSON.stringify(nextMeta)) {
+        if (!changed) {
+          out = { ...nextLinks }
+          changed = true
+        }
+        out[sid] = { ...nextLink, ...mergedMeta }
+      }
+    }
+    return out
   }
 
   const computeIdleTasks = (state, runtimeSnap) => {
@@ -1340,12 +1395,14 @@ export function apply(ctx) {
       : runtime.snapshotAll(state ? collectRuntimeSessionIds(state) : [])
     if (!state) return snap
     for (const [sid, entry] of Object.entries(snap)) {
-      const meta = dispatchedMeta.get(sid)
+      const meta = resolveSessionDispatchMeta(state, sid)
       if (meta) {
         entry.dispatchedBy = meta.dispatchedBy
         entry.deskId = meta.deskId ?? null
         entry.dispatchDepth = meta.dispatchDepth
         entry.watch = meta.watch
+        if (meta.grantTier) entry.grantTier = meta.grantTier
+        if (meta.autoDonePolicy) entry.autoDonePolicy = meta.autoDonePolicy
         entry.audience = entry.state === 'needs_attention'
           ? 'owner'
           : (meta.dispatchedBy === 'chief-of-staff' && entry.state === 'ready' ? 'coordinator_only' : 'owner')
@@ -1388,8 +1445,12 @@ export function apply(ctx) {
       latestState = current
       const outcome = await fn(current)
       if (!outcome) return { state: current, result: {} }
-      const next = outcome.state ?? current
+      let next = outcome.state ?? current
       if (next !== current) {
+        const preservedLinks = preserveSessionDispatchMeta(current.sessionLinks, next.sessionLinks)
+        if (preservedLinks !== next.sessionLinks) {
+          next = { ...next, sessionLinks: preservedLinks }
+        }
         await fsStore.persistState(domain, rawCurrent, next, opts)
         latestState = next
         if (opts.flushRuntime) {
@@ -1477,16 +1538,31 @@ export function apply(ctx) {
   const ready = openDomain(ctx).then(async domain => {
     if (closed) return domain
     try {
+      const preInitSessionLinks = domain.global.get()?.sessionLinks ?? null
       const initInfo = await fsStore.initialize(domain)
-      latestState = initInfo.state
+      let initState = initInfo.state
+      const restoredLinks = preserveSessionDispatchMeta(preInitSessionLinks, initState?.sessionLinks)
+      if (initState && restoredLinks !== initState.sessionLinks) {
+        initState = { ...initState, sessionLinks: restoredLinks }
+        await domain.global.set(initState).catch(() => {})
+      }
+      if (initState?.sessionLinks) {
+        for (const [sid, link] of Object.entries(initState.sessionLinks)) {
+          const persisted = normalizeSessionDispatchMeta(link)
+          if (Object.keys(persisted).length > 0) {
+            recordDispatchedMeta(sid, { ...persisted, taskId: link.activeTaskId })
+          }
+        }
+      }
+      latestState = initState
       if (!closed) {
         if (initInfo.canonicalRoot !== registeredRoot) {
           unregisterMount?.()
           registeredRoot = initInfo.canonicalRoot
           unregisterMount = registerBoardMount(registeredRoot)
         }
-        void fsStore.writeRuntimeSnapshot(buildRuntimeSnapshot(initInfo.state))
-        void runtime.hydrateSessions(collectOpenRuntimeSessionIds(initInfo.state)).then(changed => {
+        void fsStore.writeRuntimeSnapshot(buildRuntimeSnapshot(initState))
+        void runtime.hydrateSessions(collectOpenRuntimeSessionIds(initState)).then(changed => {
           if (changed && !closed && latestState) {
             void fsStore.writeRuntimeSnapshot(buildRuntimeSnapshot(latestState))
           }
@@ -1658,7 +1734,7 @@ export function apply(ctx) {
     const live = ctx.get?.('agents')?.get?.(sessionId)
     if (!live || live.status !== 'running' || !isAcpSession(live)) return
     const activeTask = state.tasks.find(t => t.id === nextActiveId)
-    if (!activeTask || !needsActiveSync(state, activeTask)) {
+    if (!activeTask || !needsActiveSync(state, activeTask) || resolveSessionDispatchMeta(state, sessionId)?.grantTier === 'read_only') {
       pendingMidTurnSync.delete(sessionId)
       return
     }
@@ -1804,7 +1880,7 @@ export function apply(ctx) {
     const activeTaskId = state.sessionLinks?.[sessionId]?.activeTaskId ?? null
     if (!activeTaskId || activeTaskId !== pending.taskId) return false
     const activeTask = state.tasks.find(t => t.id === activeTaskId)
-    if (!activeTask || !needsActiveSync(state, activeTask)) return false
+    if (!activeTask || !needsActiveSync(state, activeTask) || resolveSessionDispatchMeta(state, sessionId)?.grantTier === 'read_only') return false
     const prevInjected = injectedBySession.get(sessionId)
     const curFingerprint = taskContextFingerprint(state, activeTask)
     if (prevInjected && prevInjected.taskId === activeTask.id && prevInjected.fingerprint === curFingerprint) return false
@@ -1832,7 +1908,7 @@ export function apply(ctx) {
         return
       }
       const curTask = curState.tasks.find(t => t.id === curActiveId)
-      if (!curTask || !needsActiveSync(curState, curTask)) {
+      if (!curTask || !needsActiveSync(curState, curTask) || resolveSessionDispatchMeta(curState, sessionId)?.grantTier === 'read_only') {
         onSkipOrFail?.()
         return
       }
@@ -1842,7 +1918,17 @@ export function apply(ctx) {
         onSkipOrFail?.()
         return
       }
-      const text = formatMidTurnBindSyncNotice(curState, curTask, { tasksDir: fsStore.tasksDir, mode: pending.mode })
+      const hasActiveTool = (toolName, liveAgent) => {
+        if (!liveAgent) return false
+        const tools = ctx.get?.('tools')
+        if (!tools || typeof tools.get !== 'function') return false
+        try { return Boolean(tools.get(toolName, liveAgent)) } catch { return false }
+      }
+      const text = formatMidTurnBindSyncNotice(curState, curTask, {
+        tasksDir: fsStore.tasksDir,
+        mode: pending.mode,
+        hasBoardWrite: hasActiveTool(WRITE_TOOL, currentLive),
+      })
       if (!text) {
         onSkipOrFail?.()
         return
@@ -1900,14 +1986,17 @@ export function apply(ctx) {
   }
 
   const handleTurnReady = async sessionId => {
-    const dispatchMeta = dispatchedMeta.get(sessionId)
-    if (dispatchMeta?.dispatchedBy === 'chief-of-staff' && dispatchMeta.autoDonePolicy === 'auto') {
+    const dispatchMeta = resolveSessionDispatchMeta(latestState, sessionId)
+    if (dispatchMeta?.dispatchedBy === 'chief-of-staff') {
       return
     }
     try {
       let movedToReviewIds = []
       let shouldAutoSnapshot = false
       await mutate(current => {
+        if (resolveSessionDispatchMeta(current, sessionId)?.dispatchedBy === 'chief-of-staff') {
+          return { state: current, result: { moved: 0 } }
+        }
         const mode = resolveTurnEndMove(current.settings)
         if (mode === 'off') {
           return { state: current, result: { moved: 0 } }
@@ -1996,11 +2085,12 @@ export function apply(ctx) {
   const runtime = createRuntimeTracker(ctx, {
     beforeTurnReady,
     onTurnStart: handleTurnStart,
+    shouldRunTurnReady: sid => resolveSessionDispatchMeta(latestState, sid)?.dispatchedBy !== 'chief-of-staff',
     onTurnReady: handleTurnReady,
     onTurnAttention: handleTurnAttention,
     onStateChange: (sid, prev, next, friction) => {
       const state = latestState
-      const meta = dispatchedMeta.get(sid) ?? null
+      const meta = resolveSessionDispatchMeta(state, sid)
       const activeTaskId = state?.sessionLinks?.[sid]?.activeTaskId ?? meta?.taskId ?? null
       const task = activeTaskId && state
         ? (state.tasks.find(t => t.id === activeTaskId) ?? null)
@@ -3284,7 +3374,21 @@ export function apply(ctx) {
     const dispatchDepth = Number.isInteger(body.dispatchDepth) && body.dispatchDepth >= 0 ? body.dispatchDepth : (dispatchedBy ? 1 : 0)
     const watch = body.watch === 'notify' ? 'notify' : 'inbox'
     const grantTier = typeof body.grantTier === 'string' && body.grantTier.trim() ? body.grantTier.trim() : null
+    const writePaths = Array.isArray(body.writePaths) ? body.writePaths : undefined
     const autoDonePolicy = typeof body.autoDonePolicy === 'string' && body.autoDonePolicy.trim() ? body.autoDonePolicy.trim() : null
+    const dispatchMetaPayload = (dispatchedBy || grantTier || autoDonePolicy || writePaths !== undefined || remoteGate.remoteMeta.targetMachineId)
+      ? normalizeSessionDispatchMeta({
+          dispatchedBy,
+          deskId,
+          dispatchDepth,
+          watch,
+          ...(grantTier ? { grantTier } : {}),
+          ...(writePaths !== undefined ? { writePaths } : {}),
+          ...(autoDonePolicy ? { autoDonePolicy } : {}),
+          ...remoteGate.remoteMeta,
+          createdAt: Date.now(),
+        })
+      : null
     const title = `[${identifier}] ${task.title}`.slice(0, 200)
     let worktree = null
     let selectedModel = null
@@ -3344,7 +3448,15 @@ export function apply(ctx) {
         if (!currentProject || currentTask.projectId !== projectId || (currentProject.cwd ?? null) !== projectCwd) {
           throw new OpError('Task project or working directory changed; review before starting again', 'launch_context_changed', 409)
         }
-        let step = applyOp(current, { action: 'link_session', taskId: currentTask.id, sessionId, sessionTitle: title, setActive: true, syncSpec: true })
+        let step = applyOp(current, {
+          action: 'link_session',
+          taskId: currentTask.id,
+          sessionId,
+          sessionTitle: title,
+          setActive: true,
+          syncSpec: true,
+          ...(dispatchMetaPayload ? { dispatchMeta: dispatchMetaPayload } : {}),
+        })
         if (mode !== 'blank') {
           const currentStage = step.state.stages.find(s => s.id === step.result.task.statusId)
           const waiting = waitingStageForProject(step.state, step.result.task.projectId)
@@ -3361,10 +3473,10 @@ export function apply(ctx) {
       })
       nextState = bound.state
       result = bound.result
-      if (dispatchedBy || remoteGate.remoteMeta.targetMachineId) {
+      if (dispatchMetaPayload) {
         recordDispatchedMeta(sessionId, {
-          dispatchedBy, deskId, dispatchDepth, watch, taskId: task.id,
-          ...(grantTier ? { grantTier } : {}), ...(autoDonePolicy ? { autoDonePolicy } : {}), ...remoteGate.remoteMeta,
+          ...dispatchMetaPayload,
+          taskId: task.id,
         })
       }
 
@@ -3490,7 +3602,30 @@ export function apply(ctx) {
     }
   }
 
-  const offlineDispatchQueue = createOfflineDispatchQueue({ ctx, persistPath: registeredRoot ? join(registeredRoot, 'offline-queue.json') : null, executeDispatch: opts => startTaskSession(opts), onEvent: ev => emitBoardEvent('task-board/offline-queue', ev), logger: ctx.logger })
+  const offlineDispatchExecutors = new Map()
+  const executeOfflineQueuedDispatch = async opts => {
+    const source = typeof opts?.dispatchedBy === 'string' ? opts.dispatchedBy.trim() : ''
+    const customExecutor = source ? offlineDispatchExecutors.get(source) : null
+    if (typeof customExecutor === 'function') {
+      return customExecutor(opts)
+    }
+    if (source === 'chief-of-staff' && opts?.cosDispatchIntent && typeof opts.cosDispatchIntent === 'object') {
+      const cosBridge = ctx.get?.('chiefOfStaff') ?? globalThis[Symbol.for('dsh-plugins.chief-of-staff.v1')]
+      if (typeof cosBridge?.dispatchTask === 'function') {
+        const intent = opts.cosDispatchIntent
+        return cosBridge.dispatchTask({
+          ...intent,
+          taskId: opts.taskId ?? intent.taskId,
+          targetMachineId: opts.targetMachineId ?? intent.targetMachineId,
+          fromOfflineQueue: true,
+          queueId: opts.queueId,
+        }, intent.callerSessionId ?? null)
+      }
+      return { ok: true, queued: true, status: 'queued_machine_offline' }
+    }
+    return startTaskSession(opts)
+  }
+  const offlineDispatchQueue = createOfflineDispatchQueue({ ctx, persistPath: registeredRoot ? join(registeredRoot, 'offline-queue.json') : null, executeDispatch: executeOfflineQueuedDispatch, onEvent: ev => emitBoardEvent('task-board/offline-queue', ev), logger: ctx.logger })
   void offlineDispatchQueue.hydrate()
   const taskBoardService = {
     async getState() {
@@ -3535,27 +3670,52 @@ export function apply(ctx) {
       if (typeof sid === 'string' && sid.trim()) runtime.acknowledge(sid.trim())
     },
     getDispatchMeta(sid) {
-      return sid ? (dispatchedMeta.get(sid) ?? null) : null
+      return sid ? resolveSessionDispatchMeta(latestState, sid) : null
     },
     isDispatchedBy(sid, source) {
-      return Boolean(sid && dispatchedMeta.get(sid)?.dispatchedBy === source)
+      return Boolean(sid && resolveSessionDispatchMeta(latestState, sid)?.dispatchedBy === source)
     },
     listDispatchedSessions(source = null, deskId = null) {
+      const seen = new Set()
       const out = []
-      for (const [sid, meta] of dispatchedMeta.entries()) {
-        if (source && meta.dispatchedBy !== source) continue
-        if (deskId && meta.deskId !== deskId) continue
+      const pushIfMatch = sid => {
+        if (!sid || seen.has(sid)) return
+        seen.add(sid)
+        const meta = resolveSessionDispatchMeta(latestState, sid)
+        if (!meta) return
+        if (source && meta.dispatchedBy !== source) return
+        if (deskId && meta.deskId !== deskId) return
         out.push({ sessionId: sid, ...meta })
       }
+      for (const sid of dispatchedMeta.keys()) pushIfMatch(sid)
+      for (const sid of Object.keys(latestState?.sessionLinks ?? {})) pushIfMatch(sid)
       return out
     },
     hydrateDispatchedMeta(entries) {
       if (!Array.isArray(entries)) return 0
       let count = 0
+      const toPersist = []
       for (const item of entries) {
         if (!item || typeof item !== 'object' || typeof item.sessionId !== 'string' || !item.sessionId.trim()) continue
-        recordDispatchedMeta(item.sessionId.trim(), item)
+        const sid = item.sessionId.trim()
+        recordDispatchedMeta(sid, item)
+        const norm = normalizeSessionDispatchMeta(item)
+        if (Object.keys(norm).length > 0) toPersist.push({ sessionId: sid, dispatchMeta: norm })
         count += 1
+      }
+      if (toPersist.length > 0 && !closed) {
+        void mutate(current => {
+          let state = current
+          for (const entry of toPersist) {
+            if (!state.sessionLinks?.[entry.sessionId]) continue
+            state = applyOp(state, {
+              action: 'set_session_dispatch_meta',
+              sessionId: entry.sessionId,
+              dispatchMeta: entry.dispatchMeta,
+            }).state
+          }
+          return { state, result: {} }
+        }, { skipDiskSync: true }).catch(() => {})
       }
       return count
     },
@@ -3565,6 +3725,54 @@ export function apply(ctx) {
       return () => { eventListeners.delete(fn) }
     },
     getOfflineQueue(filter = {}) { return offlineDispatchQueue.list(filter) },
+    enqueueOfflineDispatch({
+      taskId,
+      identifier = null,
+      targetMachineId = null,
+      machineId = null,
+      targetMachineTags = [],
+      tags = [],
+      machineSelector = null,
+      offlinePolicy = 'queue_until_online',
+      payload = {},
+    } = {}) {
+      if (typeof taskId !== 'string' || !taskId.trim()) {
+        throw new OpError('taskId is required to enqueue an offline dispatch', 'invalid_op', 400)
+      }
+      const daemonRegistry = resolveDaemonRegistry(ctx)
+      if (daemonRegistry) offlineDispatchQueue.attachRegistry(daemonRegistry)
+      const queueEntry = offlineDispatchQueue.enqueue({
+        taskId: taskId.trim(),
+        identifier,
+        machineId: targetMachineId ?? machineId,
+        tags: Array.isArray(targetMachineTags) && targetMachineTags.length ? targetMachineTags : tags,
+        machineSelector,
+        offlinePolicy,
+        payload,
+      })
+      return {
+        ok: true,
+        queued: true,
+        status: queueEntry.status,
+        queueId: queueEntry.queueId,
+        queueEntry,
+        taskId: queueEntry.taskId,
+        identifier: queueEntry.identifier,
+        targetMachineId: queueEntry.targetMachineId,
+        targetMachineTags: queueEntry.targetMachineTags,
+        machineSelector: queueEntry.machineSelector,
+      }
+    },
+    registerOfflineDispatchExecutor(source, executor) {
+      const key = typeof source === 'string' ? source.trim() : ''
+      if (!key || typeof executor !== 'function') return () => {}
+      offlineDispatchExecutors.set(key, executor)
+      return () => {
+        if (offlineDispatchExecutors.get(key) === executor) {
+          offlineDispatchExecutors.delete(key)
+        }
+      }
+    },
     cancelOfflineDispatch(queueId) { return offlineDispatchQueue.cancel(queueId) },
     wakeOfflineQueue(machine) { return offlineDispatchQueue.wakeForMachine(machine) },
   }
@@ -3573,6 +3781,7 @@ export function apply(ctx) {
   }
   globalThis[TASK_BOARD_BRIDGE_KEY] = taskBoardService
   ctx.effect(() => () => {
+    offlineDispatchExecutors.clear()
     offlineDispatchQueue.dispose()
     if (globalThis[TASK_BOARD_BRIDGE_KEY] === taskBoardService) {
       delete globalThis[TASK_BOARD_BRIDGE_KEY]
@@ -4039,11 +4248,21 @@ export function apply(ctx) {
       }
     }
 
+    const hasActiveTool = toolName => {
+      if (!agent) return false
+      const tools = ctx.get?.('tools')
+      if (!tools || typeof tools.get !== 'function') return false
+      try { return Boolean(tools.get(toolName, agent)) } catch { return false }
+    }
+    const sessionDispatchMeta = sid ? resolveSessionDispatchMeta(state, sid) : null
     const baseText = formatPreStepContext(state, {
       activeTask: shouldInjectActive ? activeTask : null,
       mentionedTasks,
       tasksDir: fsStore.tasksDir,
       compact: Boolean(prevInjected?.usedPointers),
+      grantTier: sessionDispatchMeta?.grantTier ?? null,
+      hasBoardRead: hasActiveTool(READ_TOOL),
+      hasBoardWrite: hasActiveTool(WRITE_TOOL),
     })
 
     let text = baseText
@@ -4159,8 +4378,9 @@ export function apply(ctx) {
                 : (typeof args.filePath === 'string'
                     ? args.filePath
                     : (typeof args.Path === 'string' ? args.Path : '')))
-          if (rawPath.trim()) {
-            let expanded = rawPath.trim()
+          const strippedPath = stripReadInlineSelectors(rawPath)
+          if (strippedPath) {
+            let expanded = strippedPath
             if (expanded === '~') expanded = homedir()
             else if (expanded.startsWith('~/')) expanded = `${homedir()}${expanded.slice(1)}`
             const cwd = exec.agent?.session
@@ -4418,6 +4638,35 @@ export function apply(ctx) {
           noteId: { type: 'string', description: 'update_note / delete_note: target note id.' },
           author: { type: 'string', enum: ['agent', 'user'], description: 'add_note: note author (defaults to agent).' },
           items: { type: 'array', items: { type: 'object' }, description: 'bulk_create / bulk_update: batch payload items.' },
+          tasks: {
+            type: 'array',
+            minItems: 1,
+            maxItems: MAX_CHAIN_TASKS,
+            items: {
+              type: 'object',
+              properties: {
+                ref: { type: 'string', description: 'Unique chain node ref matching /^\\$[a-zA-Z0-9_-]{1,32}$/.' },
+                title: { type: 'string', description: 'Task title.' },
+                description: { type: 'string', description: 'Task description in Markdown.' },
+                project: NULLABLE_STRING,
+                projectId: NULLABLE_STRING,
+                parent: NULLABLE_STRING,
+                parentTaskId: NULLABLE_STRING,
+                stage: { type: 'string', description: 'Optional unstarted stage id or name override.' },
+                statusId: { type: 'string', description: 'Alias for stage (must be unstarted).' },
+                priority: { type: 'string', enum: PRIORITIES },
+                dueAt: NULLABLE_STRING,
+                labels: { type: 'array', items: { type: 'string' } },
+                labelIds: { type: 'array', items: { type: 'string' } },
+                autoCreateLabels: { type: 'boolean' },
+                dependsOn: { oneOf: [{ type: 'array', items: { type: 'string' } }, { type: 'null' }] },
+                cwd: NULLABLE_STRING,
+              },
+              required: ['ref', 'title'],
+              additionalProperties: false,
+            },
+            description: 'create_task_chain: 1-12 task nodes with $ref dependencies (mixed with existing task IDs/UIDs), created atomically in topological order into an unstarted stage.',
+          },
           name: { type: 'string', description: 'Stage, label, or project name.' },
           key: { type: 'string', description: 'Project identifier prefix (2-12 uppercase characters).' },
           color: { type: 'string', description: 'Hex color (#rrggbb) for stage, label, or project.' },

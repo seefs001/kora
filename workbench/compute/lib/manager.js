@@ -2,7 +2,7 @@ import { openBackend } from './backend.js'
 import { ensureDaemonReady, inspectSetup, startSetup } from './setup.js'
 import { openTerminal } from './terminal.js'
 import { registerLazyHost } from './transport.js'
-import { InputError, modes, operate, operations, prepare, requireInput } from './workspace.js'
+import { InputError, modes, operate, operations, prepare, readOnlyOperations, requireInput } from './workspace.js'
 
 const HELP = [
   '/compute status | list | inspect | plan  查询状态、实例列表或平台报价',
@@ -322,6 +322,54 @@ export function createManager(resolveKey, getHosts = () => undefined, conversati
     return syncPromise
   }
 
+  function buildUnifiedInstance(snapshot, session) {
+    if (!snapshot || !sandboxBridge) return null
+    const id = snapshot.sandboxId || snapshot.machineId || snapshot.instanceId
+    if (!id) return null
+    const cwd = snapshot.repoPath || snapshot.workspacePath || '/workspace'
+    return {
+      id,
+      unified: true,
+      sandboxId: snapshot.sandboxId ?? id,
+      machineId: snapshot.machineId ?? id,
+      provider: snapshot.providerId ?? 'unified-dshd',
+      cwd,
+      remote: sandboxBridge.createRemote(id, {
+        sessionId: session?.id ?? session?.header?.id ?? 'compute-sandbox',
+        workspaceRoot: cwd,
+      }),
+      setup: {
+        daemon: { state: snapshot.online ? 'ready' : 'pending' },
+        agent: { state: snapshot.online ? 'ready' : 'idle' },
+      },
+      info: {
+        id,
+        sandboxId: snapshot.sandboxId ?? id,
+        machineId: snapshot.machineId ?? id,
+        provider: snapshot.providerId ?? 'unified-dshd',
+        status: snapshot.state,
+        mode: 'unified-dshd',
+        online: snapshot.online,
+        createdAt: snapshot.createdAtMs ? new Date(snapshot.createdAtMs).toISOString() : undefined,
+        timeoutMs: snapshot.ttlMs,
+      },
+    }
+  }
+
+  function clearUnifiedSessionLinks(targetId, machineId = null) {
+    for (const [sess, link] of sessionLinks) {
+      if (!link?.unified) continue
+      if (
+        link.instanceId === targetId
+        || link.sandboxId === targetId
+        || link.machineId === targetId
+        || (machineId && (link.machineId === machineId || link.instanceId === machineId))
+      ) {
+        sessionLinks.delete(sess)
+      }
+    }
+  }
+
   function formatBinding(instance, mode, cwd = instance?.cwd ?? null) {
     if (!instance) return null
     const reg = hostRegs.get(instance.id) ?? instance.host
@@ -332,6 +380,7 @@ export function createManager(resolveKey, getHosts = () => undefined, conversati
       provider: instance.provider,
       mode,
       cwd,
+      ...(instance.unified ? { unified: true, sandboxId: instance.sandboxId, machineId: instance.machineId } : {}),
       host: reg?.handle,
       hostName: reg?.displayName,
       terminal: Boolean(instance.terminal),
@@ -347,6 +396,13 @@ export function createManager(resolveKey, getHosts = () => undefined, conversati
     if (link) {
       const instance = instances.get(link.instanceId)
       if (instance) return { link, instance }
+      if (link.unified && sandboxBridge?.isAvailable?.()) {
+        const snap = sandboxBridge.get(link.sandboxId || link.instanceId)
+        if (snap && snap.state !== 'destroyed' && snap.state !== 'archived') {
+          const unifiedInstance = buildUnifiedInstance(snap, session)
+          if (unifiedInstance) return { link, instance: unifiedInstance }
+        }
+      }
       sessionLinks.delete(session)
     }
     if (!detachedSessions.has(session)) {
@@ -674,13 +730,35 @@ export function createManager(resolveKey, getHosts = () => undefined, conversati
     }
   }
 
-  async function run(session, args, signal, approve) {
+  function describeToolApproval(session, args) {
+    const action = typeof args?.action === 'string' ? args.action : ''
+    if (!action || action === 'status' || readOnlyOperations.has(action)) {
+      return { requiresApproval: false }
+    }
+    if (!operations.has(action)) return null
+    if (!session) return null
+    const linked = getLink(session)
+    const instance = linked?.instance ?? null
+    if (!instance) return null
+    const mode = linked.link.mode ?? 'shell'
+    const sessionCwd = resolveSessionCwd(linked.link, instance)
+    try {
+      const request = prepare({ mode, cwd: sessionCwd }, args, true)
+      const labelBackend = instance.unified ? 'unified-dshd' : backend
+      return { requiresApproval: true, reason: '[' + labelBackend + ' / ' + instance.id + '] ' + request.reason }
+    } catch {
+      return null
+    }
+  }
+
+  async function run(session, args, signal, approveOrOptions) {
     const { action, id } = args
     if (action === 'help') return HELP
     if (!session) return runGlobal(args, signal)
     requireInput(session?.id, '需要有效的 DSH 会话。')
 
-    const isTool = Boolean(approve)
+    const approve = typeof approveOrOptions === 'function' ? approveOrOptions : null
+    const isTool = approve !== null || Boolean(approveOrOptions?.isTool)
 
     if (action === 'status') {
       const unifiedStatus = sandboxBridge?.getStatus?.() ?? { available: false }
@@ -754,17 +832,111 @@ export function createManager(resolveKey, getHosts = () => undefined, conversati
 
     if (action === 'provision'
       || (sandboxBridge?.isAvailable?.() && (
-        action === 'archive'
+        action === 'create'
+        || action === 'list'
+        || action === 'archive'
         || action === 'sleep'
         || action === 'wake'
-        || action === 'create'
-        || action === 'list'
-        || (action === 'inspect' && id && sandboxBridge.has(id))
-        || (action === 'destroy' && id && (sandboxBridge.has(id) || (!instances.has(id) && !hostRegs.has(id))))
+        || ((action === 'attach' || action === 'reconnect') && id && sandboxBridge.has(id))
+        || (action === 'inspect' && ((id && sandboxBridge.has(id)) || (!id && instance?.unified)))
+        || (action === 'destroy' && (
+          (id && (sandboxBridge.has(id) || (!instances.has(id) && !hostRegs.has(id))))
+          || (!id && instance?.unified)
+        ))
       ))) {
       busySessions.add(session)
       try {
+        const targetMode = args.mode && modes.includes(args.mode) ? args.mode : 'shell'
+        if (action === 'provision' || action === 'create') {
+          const snap = await sandboxBridge.provision(args, opSignal)
+          const targetId = snap.sandboxId || snap.machineId || snap.instanceId
+          const nextCwd = snap.repoPath || snap.workspacePath || '/workspace'
+          if (!closed && !disposed.has(session) && targetId) {
+            detachedSessions.delete(session)
+            sessionLinks.set(session, {
+              instanceId: targetId,
+              sandboxId: snap.sandboxId ?? targetId,
+              machineId: snap.machineId ?? targetId,
+              unified: true,
+              mode: targetMode,
+              cwd: nextCwd,
+            })
+          }
+          const boundInst = buildUnifiedInstance(snap, session)
+          return {
+            ...snap,
+            id: targetId,
+            binding: formatBinding(boundInst, targetMode, nextCwd),
+          }
+        }
+        if (action === 'attach' || action === 'reconnect') {
+          let snap = sandboxBridge.get(id)
+          requireInput(snap && snap.state !== 'destroyed' && snap.state !== 'archived', '沙箱实例已销毁或不可用。')
+          if (action === 'reconnect' && snap.state === 'sleeping') {
+            snap = await sandboxBridge.resume(snap.sandboxId || id)
+          }
+          const targetId = snap.sandboxId || snap.machineId || snap.instanceId
+          const prevLink = sessionLinks.get(session)
+          const nextCwd = prevLink?.instanceId === targetId
+            ? (prevLink.cwd ?? snap.repoPath ?? snap.workspacePath ?? '/workspace')
+            : (snap.repoPath ?? snap.workspacePath ?? '/workspace')
+          if (!closed && !disposed.has(session) && targetId) {
+            detachedSessions.delete(session)
+            sessionLinks.set(session, {
+              instanceId: targetId,
+              sandboxId: snap.sandboxId ?? targetId,
+              machineId: snap.machineId ?? targetId,
+              unified: true,
+              mode: targetMode,
+              cwd: nextCwd,
+            })
+          }
+          const boundInst = buildUnifiedInstance(snap, session)
+          return {
+            ...snap,
+            id: targetId,
+            binding: formatBinding(boundInst, targetMode, nextCwd),
+          }
+        }
+        if (action === 'destroy') {
+          const targetId = id || instance?.id
+          requireInput(typeof targetId === 'string' && targetId.trim(), '实例 ID 无效。')
+          const destroyed = await sandboxBridge.destroy(targetId, args, opSignal)
+          clearUnifiedSessionLinks(targetId, destroyed?.machineId ?? instance?.machineId ?? null)
+          return destroyed
+        }
+        if (action === 'archive' || action === 'sleep' || action === 'wake' || action === 'inspect') {
+          const targetId = id || (instance?.unified ? instance.id : '')
+          return await runGlobal({ ...args, id: targetId }, opSignal)
+        }
         return await runGlobal(args, opSignal)
+      } finally {
+        busySessions.delete(session)
+        cleanupOp()
+        if (disposed.has(session)) sessionLinks.delete(session)
+      }
+    }
+
+    if (instance?.unified && operations.has(action)) {
+      busySessions.add(session)
+      try {
+        return await withInstanceLock(instance.id, action, async () => {
+          const sessionCwd = resolveSessionCwd(linked.link, instance)
+          const request = prepare({ mode, cwd: sessionCwd }, args, isTool)
+          if (approve && !readOnlyOperations.has(action)) {
+            const allowed = await approve('[unified-dshd / ' + instance.id + '] ' + request.reason).catch(() => false)
+            requireInput(allowed, '未获得 DSH 单次批准，未执行远端操作。')
+          }
+          check()
+          const result = await operate(instance, request, sessionCwd)
+          if (action === 'cd' && result?.cwd) {
+            const currentLink = sessionLinks.get(session)
+            if (currentLink && currentLink.instanceId === instance.id) {
+              currentLink.cwd = result.cwd
+            }
+          }
+          return { instanceId: instance.id, ...result }
+        })
       } finally {
         busySessions.delete(session)
         cleanupOp()
@@ -841,6 +1013,9 @@ export function createManager(resolveKey, getHosts = () => undefined, conversati
     try {
       return await withInstanceLock(lockInstId, action, async () => {
         const apiKey = await credential()
+        if (!apiKey && sandboxBridge?.isAvailable?.() && (action === 'attach' || action === 'reconnect')) {
+          throw new InputError(`未找到云沙箱实例 "${id}"，请先执行 list 查看可用沙箱。`)
+        }
         requireInput(apiKey, 'Host 未配置 ' + keyName + '。请勿将密钥写进命令或会话。')
         check()
 
@@ -884,7 +1059,7 @@ export function createManager(resolveKey, getHosts = () => undefined, conversati
           }
           const sessionCwd = resolveSessionCwd(linked.link, instance)
           const request = prepare({ mode, cwd: sessionCwd }, args, isTool)
-          if (approve) {
+          if (approve && !readOnlyOperations.has(action)) {
             const allowed = await approve('[' + backend + ' / ' + instance.id + '] ' + request.reason).catch(() => false)
             requireInput(allowed, '未获得 DSH 单次批准，未执行远端操作。')
           }
@@ -1062,6 +1237,7 @@ export function createManager(resolveKey, getHosts = () => undefined, conversati
     cancelSessionById,
     disposeSession,
     disposeSessionById,
+    describeToolApproval,
     run,
     dispose() {
       closed = true

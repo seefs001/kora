@@ -10,6 +10,25 @@ export const OP_PATH = '/branch-switcher/op'
 const COMMAND = 'branch-switcher'
 const SOURCE_KIND = 'branch-switcher'
 const CONTEXT_SUMMARY_MAX_CHARS = 120
+const TASK_BOARD_BRIDGE_KEY = Symbol.for('dsh-plugins.task-board.v1')
+const CHIEF_OF_STAFF_BRIDGE_KEY = Symbol.for('dsh-plugins.chief-of-staff.v1')
+
+function isSessionReadOnlyGrant(ctx, session) {
+  const sid = typeof session?.id === 'string' ? session.id.trim() : ''
+  if (!sid) return false
+  try {
+    const tb = ctx?.get?.('taskBoard') ?? globalThis[TASK_BOARD_BRIDGE_KEY] ?? null
+    const meta = typeof tb?.getDispatchMeta === 'function' ? tb.getDispatchMeta(sid) : null
+    if (meta?.grantTier === 'read_only') return true
+  } catch {}
+  try {
+    const cos = ctx?.get?.('chiefOfStaff') ?? globalThis[CHIEF_OF_STAFF_BRIDGE_KEY] ?? null
+    if (typeof cos?.getSessionGrantTier === 'function' && cos.getSessionGrantTier(sid) === 'read_only') {
+      return true
+    }
+  } catch {}
+  return false
+}
 
 function deepFreeze(value) {
   if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value
@@ -483,7 +502,9 @@ export class BranchSwitcher {
           maintenanceSignal.throwIfAborted()
           signal.throwIfAborted()
           const policy = sandboxPolicy?.resolve?.({ session })
-          if (policy?.mode === 'read-only') throw new Error('Creating branches is unavailable in read-only mode')
+          if (policy?.mode === 'read-only' || isSessionReadOnlyGrant(ctx, session)) {
+            throw new Error('Creating branches is unavailable in read-only mode')
+          }
           if (workingDirectory && workingDirectory.get(session) !== cwd) {
             throw new Error('The Session directory changed; refresh the branch list')
           }
@@ -543,7 +564,9 @@ export class BranchSwitcher {
           maintenanceSignal.throwIfAborted()
           signal.throwIfAborted()
           const policy = sandboxPolicy?.resolve?.({ session })
-          if (policy?.mode === 'read-only') throw new Error('Pulling upstream updates is unavailable in read-only mode')
+          if (policy?.mode === 'read-only' || isSessionReadOnlyGrant(ctx, session)) {
+            throw new Error('Pulling upstream updates is unavailable in read-only mode')
+          }
           if (workingDirectory && workingDirectory.get(session) !== cwd) throw new Error('The Session directory changed; refresh the branch list')
 
           const inProgress = await checkInProgress(gitDir)
@@ -1011,7 +1034,9 @@ export class BranchSwitcher {
         signal.throwIfAborted()
         if (hasStartedTurn(ctx, session, this.agents)) throw new Error('Branches can only be switched before the first message')
         const policy = sandboxPolicy?.resolve?.({ session })
-        if (policy?.mode === 'read-only') throw new Error('Branch switching is unavailable in read-only mode')
+        if (policy?.mode === 'read-only' || isSessionReadOnlyGrant(ctx, session)) {
+          throw new Error('Branch switching is unavailable in read-only mode')
+        }
         if (workingDirectory && workingDirectory.get(session) !== cwd) throw new Error('The Session directory changed; refresh the branch list')
         if (await current() !== args.current) throw new Error('The current branch changed; refresh the branch list')
         if (args.branch !== args.current) {
@@ -1123,15 +1148,20 @@ export function apply(ctx) {
   }), 'branch-switcher: user command')
   ctx.effect(() => ctx.tools.register({
     name: 'branch_switcher',
-    description: 'List local Git branches (action: list), switch an existing local branch before the first message (action: switch with branch, root, and current from list), or safely pull configured upstream updates for a branch after zero-side-effect conflict pre-check (action: pull with branch). Does not create branches, guess remotes, stash, reset, or leave partial merges.',
+    description: 'List local Git branches (action: list), create and switch to a new local branch (action: create with branch and optional startPoint), or safely pull configured upstream updates for a branch after zero-side-effect conflict pre-check (action: pull with branch). Switching existing local branches is only available from the UI/command before the first message. Mutating actions (create, pull) are blocked in read-only sessions. Does not guess remotes, stash, reset, or leave partial merges.',
     parameters: { type: 'object', properties: {
-      action: { type: 'string', enum: ['list', 'switch', 'pull', 'create'] }, branch: { type: 'string' },
+      action: { type: 'string', enum: ['list', 'pull', 'create'] }, branch: { type: 'string' },
       startPoint: { type: 'string' },
       root: { type: 'string' }, cwd: { type: 'string' },
       current: { oneOf: [{ type: 'string' }, { type: 'null' }] },
     }, required: ['action'], additionalProperties: false },
     output: { schema: { type: 'object' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
     timeoutMs: 120_000,
-    execute: (args, exec) => run(exec.agent, args, exec.signal),
+    execute: (args, exec) => {
+      if (args?.action === 'switch') {
+        throw new Error('Switching existing local branches is only available from the UI or /branch-switcher before the first message')
+      }
+      return run(exec.agent, args, exec.signal)
+    },
   }), 'branch-switcher: agent operation')
 }

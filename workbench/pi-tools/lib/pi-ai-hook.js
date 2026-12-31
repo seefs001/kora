@@ -1,39 +1,34 @@
-import { existsSync, realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { pathToFileURL } from 'node:url'
+import { createModels } from '@earendil-works/pi-ai/models'
 
 const KEY = Symbol.for('dsh-plugins.pi-ai-request-transforms')
 const VERSION = 1
 
-function piAiDirectory() {
-  const monorepoCliPkg = resolve(dirname(fileURLToPath(import.meta.url)), '../../../apps/cli/package.json')
-  const anchor = process.env.DSH_INSTALL_DIR ? join(process.env.DSH_INSTALL_DIR, 'package.json') : (existsSync(monorepoCliPkg) ? monorepoCliPkg : process.argv[1])
-  if (!anchor) throw new Error('not running inside a DSH installation')
-  const require = createRequire(realpathSync(anchor))
-  let directory = dirname(realpathSync(require.resolve('@deepseek-ai/dsh-llm-pi-ai/package.json')))
-  for (;;) {
-    const candidate = join(directory, 'node_modules', '@earendil-works', 'pi-ai')
-    if (existsSync(join(candidate, 'package.json'))) return realpathSync(candidate)
-    const parent = dirname(directory)
-    if (parent === directory) throw new Error('cannot find the pi-ai package used by @deepseek-ai/dsh-llm-pi-ai')
-    directory = parent
-  }
+async function readPiAiVersion() {
+  try {
+    let dir = dirname(fileURLToPath(import.meta.resolve('@earendil-works/pi-ai/models')))
+    for (;;) {
+      try {
+        const pkg = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'))
+        if (pkg?.name === '@earendil-works/pi-ai' && typeof pkg.version === 'string') return pkg.version
+      } catch {}
+      const parent = dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
+  } catch {}
+  return 'unknown'
 }
 
 async function install() {
-  const directory = piAiDirectory()
-  const manifest = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'))
-  const entry = manifest.exports?.['./models']
-  const file = typeof entry === 'string' ? entry : entry?.import ?? entry?.default
-  if (typeof file !== 'string') throw new Error(`pi-ai ${manifest.version} has no ./models export`)
-  const { createModels } = await import(pathToFileURL(join(directory, file)).href)
-  if (typeof createModels !== 'function') throw new Error(`pi-ai ${manifest.version} has no createModels()`)
+  const piAiVersion = await readPiAiVersion()
+  if (typeof createModels !== 'function') throw new Error(`pi-ai ${piAiVersion} has no createModels()`)
   const prototype = Object.getPrototypeOf(createModels())
   const original = prototype?.streamSimple
-  if (typeof original !== 'function') throw new Error(`pi-ai ${manifest.version} Models has no streamSimple()`)
+  if (typeof original !== 'function') throw new Error(`pi-ai ${piAiVersion} Models has no streamSimple()`)
+  const manifest = { version: piAiVersion }
   const transforms = new Set()
   prototype.streamSimple = function streamSimple(model, context, options) {
     let request = { model, context, options }

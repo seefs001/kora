@@ -1,12 +1,17 @@
+import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+import { access, mkdir, readFile } from 'node:fs/promises'
+import { isAbsolute, join, resolve as resolvePath } from 'node:path'
+import { promisify } from 'node:util'
 import { extractRecentOwnerMessages, judgeComboGrantAuthorization } from '../decision-model.js'
 import { setBoundedMap } from '../session-lifecycle.js'
 import {
   AUTO_DONE_POLICIES,
+  buildUpstreamChainReceiptsBlock,
   buildWorkerKickoff,
   capabilitiesForGrantTier,
+  CHAIN_DEFAULT_TTL_MS,
+  CHAIN_MAX_TTL_MS,
   computeEffectiveL2DispatchCap,
   DEFAULT_PROJECT_ID,
   getTaskDependencyInfo,
@@ -15,6 +20,7 @@ import {
   MAX_ACP_MODE_LEN,
   MAX_ENGINE_LEN,
   normalizeAcpModeId,
+  normalizeChainGrant,
   normalizeDispatchDefaults,
   normalizeEngineRef,
   normalizeModelSelection,
@@ -31,6 +37,7 @@ import {
   sanitizeDisplay,
   taskBelongsToDesk,
   TURN_MODE_TTL_MS,
+  validateChainGrantSpec,
 } from '../state.js'
 import {
   cleanOptStr,
@@ -40,6 +47,7 @@ import {
   isAcpProvider,
   MAX_SESSION_CACHE,
   NEW_TASK_IDEMPOTENCY_TTL_MS,
+  parseDispatchIntentOrThrow,
   parseModelSelectionInput,
   probeWorkerGitFact,
   PROMPT_TIMEOUT_MS,
@@ -47,6 +55,28 @@ import {
   WATCH_VALUES,
 } from './parsers.js'
 import { prepareDaemonDispatch, removeRemoteWorktree, signExecutionPolicyEnvelope } from './remote-daemon.js'
+
+const execFileAsync = promisify(execFile)
+
+const PENDING_DISPATCH_UNKNOWN_TTL_MS = 10 * 60 * 1000
+
+function sessionHasDispatchEvent(events, dispatchId) {
+  if (!Array.isArray(events) || !dispatchId) return false
+  const marker = `"dispatchId":"${dispatchId}"`
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue
+    if (ev.type !== 'user/message') continue
+    const data = ev.data ?? ev
+    const rpcId = data?.source?.rpcId ?? data?.source?.requestId ?? data?.requestId ?? ev.requestId ?? null
+    if (rpcId === dispatchId) return true
+    const blocks = Array.isArray(data?.content) ? data.content : []
+    for (const blk of blocks) {
+      const text = typeof blk === 'string' ? blk : (typeof blk?.text === 'string' ? blk.text : '')
+      if (text && text.includes(marker)) return true
+    }
+  }
+  return false
+}
 
 export function registerCosDispatch(cosRt) {
   const {
@@ -59,13 +89,202 @@ export function registerCosDispatch(cosRt) {
     trackedWorkersBySession,
     sessionComboGrants,
   } = cosRt
+  const activeDispatchIds = new Set()
 
-  const dispatchTask = async (opts = {}, callerSessionId = null, internalOpts = {}) => {
+  const reconcilePendingEntry = async ({ entry }) => {
+    if (!entry || typeof entry !== 'object') return { outcome: 'not_sent' }
+    if (entry.dispatchId && activeDispatchIds.has(entry.dispatchId)) {
+      return { outcome: 'in_flight' }
+    }
+    const sid = typeof entry.sessionId === 'string' && entry.sessionId.trim() ? entry.sessionId.trim() : null
+    if (!sid) {
+      return { outcome: 'not_sent' }
+    }
+    const liveAgent = ctx.get?.('agents')?.get?.(sid) ?? null
+    const liveSess = liveAgent?.session ?? ctx.get?.('sessions')?.get?.(sid) ?? null
+    let events = null
+    let sessionMissing = false
+    if (typeof liveSess?.snapshotEvents === 'function') {
+      try {
+        const snap = liveSess.snapshotEvents()
+        if (Array.isArray(snap)) events = snap
+      } catch {}
+    }
+    if (!Array.isArray(events)) {
+      const sq = ctx.get?.('sessionQuery')
+      if (typeof sq?.readSession === 'function') {
+        try {
+          const snap = await sq.readSession(sid)
+          if (Array.isArray(snap?.events)) events = snap.events
+          else if (snap === null || snap?.notFound === true) sessionMissing = true
+        } catch {}
+      }
+    }
+    if (Array.isArray(events)) {
+      if (sessionHasDispatchEvent(events, entry.dispatchId)) {
+        return { outcome: 'landed' }
+      }
+      if (liveAgent?.status === 'running') {
+        return { outcome: 'unknown' }
+      }
+      return { outcome: 'not_sent' }
+    }
+    if (sessionMissing) {
+      return { outcome: 'not_sent' }
+    }
+    const createdAt = Number.isFinite(entry.createdAt) ? entry.createdAt : 0
+    if (createdAt > 0 && Date.now() - createdAt >= PENDING_DISPATCH_UNKNOWN_TTL_MS) {
+      return { outcome: 'not_sent' }
+    }
+    return { outcome: 'unknown' }
+  }
+
+  store.setPendingReconciler?.(reconcilePendingEntry)
+
+  const registeredOfflineBoards = new WeakSet()
+  const offlineExecutorDisposers = new Set()
+
+  const executeQueuedCosDispatch = async (queuedOpts = {}) => {
+    await cosRt.ensureReady()
+    const embeddedIntent = queuedOpts?.cosDispatchIntent && typeof queuedOpts.cosDispatchIntent === 'object'
+      ? queuedOpts.cosDispatchIntent
+      : null
+    const deskId = cleanOptStr(queuedOpts.deskId ?? embeddedIntent?.deskId, 128) || cosRt.registry?.defaultDeskId
+    const persisted = typeof store.findOfflineDispatch === 'function'
+      ? await store.findOfflineDispatch(deskId, {
+          queueId: queuedOpts.queueId ?? null,
+          taskId: queuedOpts.taskId ?? null,
+        }).catch(() => null)
+      : null
+    const savedIntent = persisted?.intent && typeof persisted.intent === 'object'
+      ? persisted.intent
+      : embeddedIntent
+    if (!savedIntent) {
+      throw new CosHttpError('Missing persisted Chief of Staff offline dispatch intent', 409, 'offline_intent_missing', {
+        deskId,
+        taskId: queuedOpts.taskId ?? null,
+        queueId: queuedOpts.queueId ?? null,
+      })
+    }
+    const reentryOpts = { ...savedIntent }
+    const savedCallerSessionId = typeof savedIntent.callerSessionId === 'string' && savedIntent.callerSessionId.trim()
+      ? savedIntent.callerSessionId.trim()
+      : null
+    const savedOwnerInitiated = savedIntent.ownerInitiated === true
+    delete reentryOpts.callerSessionId
+    delete reentryOpts.ownerInitiated
+    delete reentryOpts.queuedAt
+    delete reentryOpts.preAuthorizedComboGrant
+    reentryOpts.deskId = deskId
+    reentryOpts.taskId = queuedOpts.taskId ?? savedIntent.taskId
+    if (queuedOpts.targetMachineId) reentryOpts.targetMachineId = queuedOpts.targetMachineId
+    reentryOpts.offlinePolicy = 'queue_until_online'
+    const res = await dispatchTask(reentryOpts, savedCallerSessionId, {
+      ownerInitiated: savedOwnerInitiated,
+      fromOfflineQueue: true,
+      offlineQueueId: queuedOpts.queueId ?? persisted?.queueId ?? null,
+      preAuthorizedFromOfflineQueue: Boolean(persisted || savedIntent.preAuthorizedComboGrant),
+    })
+    if (res && res.queued !== true && typeof store.removeOfflineDispatch === 'function') {
+      await store.removeOfflineDispatch(deskId, {
+        queueId: queuedOpts.queueId ?? persisted?.queueId ?? null,
+        taskId: reentryOpts.taskId,
+      }).catch(err => cosRt.logAsyncError('remove-offline-dispatch', err))
+    }
+    return res
+  }
+
+  const ensureOfflineExecutorRegistered = tb => {
+    if (!tb || typeof tb.registerOfflineDispatchExecutor !== 'function') return
+    if (registeredOfflineBoards.has(tb)) return
+    registeredOfflineBoards.add(tb)
+    const unreg = tb.registerOfflineDispatchExecutor('chief-of-staff', executeQueuedCosDispatch)
+    if (typeof unreg === 'function') offlineExecutorDisposers.add(unreg)
+  }
+
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      for (const dispose of offlineExecutorDisposers) {
+        try { dispose() } catch {}
+      }
+      offlineExecutorDisposers.clear()
+    }, 'chief-of-staff: offline dispatch executor')
+  }
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['taskBoard'], scope => {
+      ensureOfflineExecutorRegistered(scope.taskBoard)
+    })
+  }
+  ensureOfflineExecutorRegistered(cosRt.getTaskBoard?.())
+
+  const dispatchTask = async (rawOpts = {}, rawCallerSessionId = null, rawInternalOpts = {}) => {
     await cosRt.ensureReady()
     const tb = cosRt.getTaskBoard()
     if (!tb) throw new CosHttpError('dsh-task-board service is not active', 503, 'board_unavailable')
+    ensureOfflineExecutorRegistered(tb)
+
+    let opts = rawOpts ?? {}
+    let callerSessionId = rawCallerSessionId
+    let internalOpts = rawInternalOpts ?? {}
+    if (opts.fromOfflineQueue === true && !internalOpts.fromOfflineQueue) {
+      const preDesk = cosRt.resolveTargetDesk(opts, callerSessionId)
+      const persisted = typeof store.findOfflineDispatch === 'function'
+        ? await store.findOfflineDispatch(preDesk.id, {
+            queueId: opts.queueId ?? null,
+            taskId: opts.taskId ?? opts.task ?? null,
+          }).catch(() => null)
+        : null
+      if (persisted?.intent && typeof persisted.intent === 'object') {
+        const hydrated = { ...persisted.intent }
+        const savedCallerSid = typeof hydrated.callerSessionId === 'string' && hydrated.callerSessionId.trim()
+          ? hydrated.callerSessionId.trim()
+          : callerSessionId
+        const savedOwner = hydrated.ownerInitiated === true
+        delete hydrated.callerSessionId
+        delete hydrated.ownerInitiated
+        delete hydrated.queuedAt
+        delete hydrated.preAuthorizedComboGrant
+        opts = {
+          ...hydrated,
+          deskId: preDesk.id,
+          taskId: opts.taskId ?? hydrated.taskId,
+          ...(opts.targetMachineId ? { targetMachineId: opts.targetMachineId } : {}),
+          offlinePolicy: 'queue_until_online',
+        }
+        callerSessionId = savedCallerSid
+        internalOpts = {
+          ...internalOpts,
+          ownerInitiated: savedOwner,
+          fromOfflineQueue: true,
+          offlineQueueId: opts.queueId ?? persisted.queueId ?? null,
+          preAuthorizedFromOfflineQueue: true,
+        }
+      }
+    }
+
     const targetDesk = cosRt.resolveTargetDesk(opts, callerSessionId)
-    const callerMode = !internalOpts?.ownerInitiated && callerSessionId ? cosRt.getActiveTurnMode(callerSessionId) : null
+    const activeChainGrant = internalOpts?.chainGrant && typeof internalOpts.chainGrant === 'object'
+      ? normalizeChainGrant(internalOpts.chainGrant, targetDesk.id)
+      : null
+    let chainGuardResult = null
+    if (activeChainGrant) {
+      const chainTaskRef = typeof opts.taskId === 'string' && opts.taskId.trim()
+        ? opts.taskId.trim()
+        : (typeof opts.task === 'string' && opts.task.trim() ? opts.task.trim() : '')
+      chainGuardResult = await cosRt.validateChainDispatchGuardrails({
+        chain: activeChainGrant,
+        taskId: chainTaskRef,
+        targetDesk,
+        allowAlreadyWriteAhead: internalOpts?.chainWriteAhead === true,
+      })
+      if (!chainGuardResult.ok) {
+        throw new CosHttpError(chainGuardResult.message, chainGuardResult.status, chainGuardResult.code, chainGuardResult.extra)
+      }
+    }
+    const callerMode = !internalOpts?.ownerInitiated && !internalOpts?.fromOfflineQueue && !activeChainGrant && callerSessionId
+      ? cosRt.getActiveTurnMode(callerSessionId)
+      : null
     if (callerMode?.mode === 'reply-only') {
       throw new CosHttpError(
         'REPLY_ONLY: This turn runs without tools; worker dispatch is blocked.',
@@ -105,29 +324,6 @@ export function registerCosDispatch(cosRt) {
       )
     }
     const nextDepth = callerDepth + 1
-    let dispatchSkills
-    if (opts.skills === undefined) {
-      dispatchSkills = normalizeSkillList(targetDesk.skillsHint)
-    } else {
-      const parsedSkills = parseDispatchSkills(opts.skills)
-      if (!parsedSkills.ok) throw new CosHttpError(parsedSkills.error, 400, 'invalid_skills')
-      dispatchSkills = parsedSkills.skills
-    }
-    const parsedWorkerTier = parseWorkerTier(opts.workerTier)
-    if (!parsedWorkerTier.ok) throw new CosHttpError(parsedWorkerTier.error, 400, 'invalid_worker_tier')
-    const explicitModelSelection = parseModelSelectionInput(opts.modelSelection, 'modelSelection')
-    const explicitEngine = opts.engine !== undefined && opts.engine !== null && opts.engine !== ''
-      ? normalizeEngineRef(opts.engine)
-      : null
-    if (opts.engine !== undefined && opts.engine !== null && opts.engine !== '' && (!explicitEngine || String(opts.engine).trim().length > MAX_ENGINE_LEN)) {
-      throw new CosHttpError(`engine must be a non-empty string of up to ${MAX_ENGINE_LEN} characters`, 400, 'invalid_engine')
-    }
-    const explicitAcpModeId = opts.acpModeId !== undefined && opts.acpModeId !== null && opts.acpModeId !== ''
-      ? normalizeAcpModeId(opts.acpModeId)
-      : null
-    if (opts.acpModeId !== undefined && opts.acpModeId !== null && opts.acpModeId !== '' && (!explicitAcpModeId || String(opts.acpModeId).trim().length > MAX_ACP_MODE_LEN)) {
-      throw new CosHttpError(`acpModeId must be a non-empty string of up to ${MAX_ACP_MODE_LEN} characters`, 400, 'invalid_acp_mode')
-    }
     const hasAbsPath = list => Array.isArray(list) && list.some(p => typeof p === 'string' && isAbsolute(p.trim()))
     let pathBaseCwd = null
     if (hasAbsPath(opts.readPaths) || hasAbsPath(opts.writePaths)) {
@@ -152,19 +348,31 @@ export function registerCosDispatch(cosRt) {
         pathBaseCwd = pathProject?.cwd || targetDesk.cwd || null
       }
     }
-    const readPaths = dispatchPaths(opts.readPaths, { baseCwd: pathBaseCwd, fieldName: 'readPaths' })
-    const writePaths = dispatchPaths(opts.writePaths, { baseCwd: pathBaseCwd, fieldName: 'writePaths' })
-    const parsedGrantTier = parseDispatchGrantTier(opts.grantTier)
-    if (!parsedGrantTier.ok) throw new CosHttpError(parsedGrantTier.error, 400, 'invalid_grant_tier')
+    const normOpts = parseDispatchIntentOrThrow(opts, {
+      source: internalOpts?.source || 'dispatch',
+      requireTarget: false,
+      pathBaseCwd,
+    })
+    opts = { ...opts, ...normOpts }
+    const dispatchSkills = normOpts.skills === undefined
+      ? normalizeSkillList(targetDesk.skillsHint)
+      : normOpts.skills
+    const parsedWorkerTier = { ok: true, workerTier: normOpts.workerTier ?? null }
+    const explicitModelSelection = normOpts.modelSelection ?? null
+    const explicitEngine = normOpts.engine ?? null
+    const explicitAcpModeId = normOpts.acpModeId ?? null
+    const readPaths = normOpts.readPaths
+    const writePaths = normOpts.writePaths
+    const parsedGrantTier = { ok: true, grantTier: normOpts.grantTier ?? null }
     const effectiveGrantTier = resolveEffectiveGrantTier({
       grantTier: parsedGrantTier.grantTier,
       writePaths,
     })
     const isElevatedComboGrant = effectiveGrantTier === 'edit_commit' || effectiveGrantTier === 'edit_commit_push'
-    const allowServiceRestart = opts.allowServiceRestart === true
-    const allowCardReceipt = typeof opts.allowCardReceipt === 'boolean' ? opts.allowCardReceipt : undefined
-    const grantReason = cleanOptStr(opts.grantReason, 320) || null
-    const allowedBranch = cleanOptStr(opts.allowedBranch, 128) || null
+    const allowServiceRestart = normOpts.allowServiceRestart === true
+    const allowCardReceipt = typeof normOpts.allowCardReceipt === 'boolean' ? normOpts.allowCardReceipt : undefined
+    const grantReason = normOpts.grantReason ?? null
+    const allowedBranch = normOpts.allowedBranch ?? null
     if (allowedBranch && (!/^[A-Za-z0-9._/@-]+$/.test(allowedBranch) || allowedBranch.includes('..') || allowedBranch.startsWith('-'))) {
       throw new CosHttpError('allowedBranch contains invalid git branch characters', 400, 'invalid_allowed_branch')
     }
@@ -178,7 +386,6 @@ export function registerCosDispatch(cosRt) {
       (callerMode?.mode === 'auto-relay' || callerMode?.mode === 'loop')
       && (isElevatedComboGrant || allowServiceRestart)
     ) {
-      if (callerMode.mode === 'auto-relay') callerMode.hardDenied = true
       throw new CosHttpError(
         `COMBO_GRANT_OWNER_ONLY: grantTier "${effectiveGrantTier}" is prohibited in background ${callerMode.mode} turns.`,
         403,
@@ -196,7 +403,7 @@ export function registerCosDispatch(cosRt) {
     const effectiveAutoDonePolicy = rawAutoDone || dispatchDefaults.autoDonePolicy || 'auto'
     let effectiveGrantReason = grantReason
     let comboGrantJudgeResult = null
-    if ((isElevatedComboGrant || allowServiceRestart) && !internalOpts?.ownerInitiated) {
+    if ((isElevatedComboGrant || allowServiceRestart) && !internalOpts?.ownerInitiated && !internalOpts?.preAuthorizedFromOfflineQueue && !activeChainGrant) {
       if (dispatchDefaults.comboGrantPolicy === 'action_card_only') {
         throw new CosHttpError(
           `COMBO_GRANT_REQUIRES_ACTION_CARD: desk "${targetDesk.id}" requires owner Action Card sign-off for grantTier "${effectiveGrantTier}".`,
@@ -544,13 +751,6 @@ export function registerCosDispatch(cosRt) {
     if (execPlan?.failClosed) {
       throw new CosHttpError(execPlan.message, execPlan.status || 503, execPlan.code || 'MACHINE_OFFLINE', { deskId: targetDesk.id, executionTarget: execPlan.executionTarget, targetHost: execPlan.targetHost, machineId: execPlan.machineId })
     }
-    if (execPlan?.queuedOffline) {
-      if (isExistingTask && typeof tb?.startTaskSession === 'function') {
-        const queued = await tb.startTaskSession({ taskId: canonicalTaskId, targetMachineId: execPlan.machineId, targetMachineTags: execPlan.targetMachineTags, offlinePolicy: 'queue_until_online', dispatchedBy: 'chief-of-staff', deskId: targetDesk.id, useWorktree: execPlan.useWorktree })
-        if (queued?.queued) return { ...queued, deskId: targetDesk.id, executionTarget: execPlan.executionTarget }
-      }
-      return { ok: true, queued: true, status: 'queued_machine_offline', code: 'MACHINE_OFFLINE', deskId: targetDesk.id, taskId: canonicalTaskId, machineId: execPlan.machineId, targetHost: execPlan.targetHost, executionTarget: execPlan.executionTarget, message: execPlan.message }
-    }
     const effectiveExecutionTarget = execPlan?.executionTarget ?? (defaults.useWorktree ? 'local_worktree' : 'local_direct')
     const effectiveTargetHost = execPlan?.targetHost ?? null
     const requestedExecutionTarget = execPlan?.requestedExecutionTarget ?? null
@@ -583,12 +783,182 @@ export function registerCosDispatch(cosRt) {
     const pointerBrief = typeof opts.brief === 'string' && opts.brief.trim()
       ? opts.brief.trim()
       : (typeof opts.prompt === 'string' ? opts.prompt.trim() : '')
+    if (execPlan?.queuedOffline) {
+      let queuedTaskId = canonicalTaskId
+      let queuedIdentifier = preMatched?.identifier ?? null
+      if (!isExistingTask) {
+        if (!allowDuplicate) {
+          const [preDispatches, preBoardState, preRuntime] = await Promise.all([
+            store.getAllDispatches(cosRt.registry),
+            tb.getState(),
+            Promise.resolve(tb.getRuntimeSnapshot?.()).catch(() => null),
+          ])
+          assertTarget(preBoardState)
+          const preArchivedSet = new Set(ctx.get?.('workspaceRegistry')?.archivedSessionIds ?? [])
+          const dupHit = cosRt.findActiveTitleDuplicate({
+            allDispatches: preDispatches.filter(rec => cosRt.isActiveDispatchRecord(rec, {
+              runtimeSnap: preRuntime, archivedSet: preArchivedSet,
+            })),
+            boardState: preBoardState,
+            deskId: targetDesk.id,
+            projectId: resolvedProjectId,
+            title: cleanTitle,
+            archivedSet: preArchivedSet,
+          })
+          if (dupHit) {
+            const dupTaskId = dupHit.taskInfo?.task?.id ?? dupHit.rec.taskId ?? null
+            const dupIdent = dupHit.taskInfo?.identifier ?? dupHit.rec.identifier ?? dupTaskId ?? cleanTitle
+            throw new CosHttpError(
+              `duplicate_active_dispatch: "${cleanTitle}" (${dupIdent}) already has an active worker (${dupHit.rec.sessionId}). Steer the existing worker or pass allowDuplicate: true.`,
+              409,
+              'duplicate_active_dispatch',
+              {
+                taskId: dupTaskId,
+                identifier: dupHit.taskInfo?.identifier ?? dupHit.rec.identifier ?? null,
+                title: dupHit.title,
+                sessionId: dupHit.rec.sessionId,
+                deskId: dupHit.rec.deskId ?? targetDesk.id,
+                projectId: dupHit.projectId,
+              },
+            )
+          }
+        }
+        const created = await tb.runOp({
+          action: 'create_task',
+          title: cleanTitle,
+          ...(normOpts.description ? { description: normOpts.description } : {}),
+          ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+          ...(normOpts.priority ? { priority: normOpts.priority } : {}),
+          ...(normOpts.dependsOn?.length ? { dependsOn: normOpts.dependsOn } : {}),
+          ...(normOpts.parentTaskId ? { parentTaskId: normOpts.parentTaskId } : {}),
+          ...(execPlan.machineId ? { targetMachineId: execPlan.machineId } : {}),
+          ...(execPlan.targetMachineTags?.length ? { targetMachineTags: execPlan.targetMachineTags } : {}),
+          ...(normOpts.machineSelector ? { machineSelector: normOpts.machineSelector } : {}),
+        }, { author: 'agent', sessionId: callerSessionId ?? targetDesk.activeSessionId })
+        queuedTaskId = created?.result?.task?.id ?? null
+        queuedIdentifier = created?.result?.identifier ?? null
+        if (!queuedTaskId || created.result.task.projectId !== resolvedProjectId) {
+          throw new CosHttpError('Created task project changed', 409, 'dispatch_precondition_failed', { taskId: queuedTaskId })
+        }
+      }
+      const cosDispatchIntent = {
+        deskId: targetDesk.id,
+        taskId: queuedTaskId,
+        projectId: resolvedProjectId,
+        ...(normOpts.runId ? { runId: normOpts.runId } : {}),
+        ...(normOpts.cwd ? { cwd: normOpts.cwd } : {}),
+        ...(pointerBrief ? { brief: pointerBrief } : {}),
+        mode,
+        watch,
+        useWorktree: effectiveUseWorktree,
+        ...(explicitBranchName ? { branchName: explicitBranchName } : {}),
+        ...(effectiveBaseRef ? { baseRef: effectiveBaseRef } : {}),
+        ...(normOpts.force === true ? { force: true } : {}),
+        ...(allowDuplicate ? { allowDuplicate: true } : {}),
+        ...(explicitIdemKey ? { idempotencyKey: explicitIdemKey } : {}),
+        skills: dispatchSkills,
+        ...(parsedWorkerTier.workerTier ? { workerTier: parsedWorkerTier.workerTier } : {}),
+        ...(explicitEngine ? { engine: explicitEngine } : {}),
+        ...(explicitAcpModeId ? { acpModeId: explicitAcpModeId } : {}),
+        ...(explicitModelSelection ? { modelSelection: explicitModelSelection } : {}),
+        ...(roleId ? { roleId } : {}),
+        ...(readPaths !== undefined ? { readPaths } : {}),
+        ...(writePaths !== undefined ? { writePaths } : {}),
+        grantTier: effectiveGrantTier,
+        ...(allowedBranch ? { allowedBranch } : {}),
+        ...(effectiveGrantReason ? { grantReason: effectiveGrantReason } : {}),
+        autoDonePolicy: effectiveAutoDonePolicy,
+        ...(typeof allowCardReceipt === 'boolean' ? { allowCardReceipt } : {}),
+        ...(allowServiceRestart ? { allowServiceRestart: true } : {}),
+        ...(normOpts.executionTarget ? { executionTarget: normOpts.executionTarget } : (execPlan.executionTarget ? { executionTarget: execPlan.executionTarget } : {})),
+        ...(normOpts.targetHost ? { targetHost: normOpts.targetHost } : (execPlan.targetHost ? { targetHost: execPlan.targetHost } : {})),
+        ...(execPlan.machineId ? { targetMachineId: execPlan.machineId } : {}),
+        ...(execPlan.targetMachineTags?.length ? { targetMachineTags: [...execPlan.targetMachineTags] } : {}),
+        ...(normOpts.machineSelector ? { machineSelector: normOpts.machineSelector } : {}),
+        offlinePolicy: 'queue_until_online',
+        ...(normOpts.lang ? { lang: normOpts.lang } : {}),
+        ...(normOpts.nmemAgentId ? { nmemAgentId: normOpts.nmemAgentId } : {}),
+        ...(normOpts.policyExpiresAtMs !== undefined ? { policyExpiresAtMs: normOpts.policyExpiresAtMs } : {}),
+        callerSessionId: callerSessionId ?? targetDesk.activeSessionId ?? null,
+        ownerInitiated: Boolean(internalOpts?.ownerInitiated),
+        preAuthorizedComboGrant: Boolean(isElevatedComboGrant || allowServiceRestart),
+        queuedAt: Date.now(),
+      }
+      const queuePayload = {
+        taskId: queuedTaskId,
+        targetMachineId: execPlan.machineId,
+        targetMachineTags: execPlan.targetMachineTags,
+        ...(normOpts.machineSelector ? { machineSelector: normOpts.machineSelector } : {}),
+        offlinePolicy: 'queue_until_online',
+        dispatchedBy: 'chief-of-staff',
+        deskId: targetDesk.id,
+        dispatchDepth: nextDepth,
+        watch,
+        useWorktree: effectiveUseWorktree,
+        ...(explicitBranchName ? { branchName: explicitBranchName } : {}),
+        ...(effectiveBaseRef ? { baseRef: effectiveBaseRef } : {}),
+        grantTier: effectiveGrantTier,
+        ...(writePaths !== undefined ? { writePaths } : {}),
+        autoDonePolicy: effectiveAutoDonePolicy,
+        cosDispatchIntent,
+      }
+      let queued = null
+      if (typeof tb?.enqueueOfflineDispatch === 'function') {
+        queued = await tb.enqueueOfflineDispatch({
+          taskId: queuedTaskId,
+          identifier: queuedIdentifier,
+          targetMachineId: execPlan.machineId,
+          targetMachineTags: execPlan.targetMachineTags,
+          machineSelector: normOpts.machineSelector ?? null,
+          offlinePolicy: 'queue_until_online',
+          payload: queuePayload,
+        })
+      } else if (typeof tb?.startTaskSession === 'function') {
+        queued = await tb.startTaskSession(queuePayload)
+      }
+      const queueId = queued?.queueId ?? queued?.queueEntry?.queueId ?? null
+      if (typeof store.saveOfflineDispatch === 'function') {
+        await store.saveOfflineDispatch(targetDesk.id, {
+          ...(queueId ? { queueId } : {}),
+          taskId: queuedTaskId,
+          identifier: queuedIdentifier,
+          machineId: execPlan.machineId ?? queued?.targetMachineId ?? null,
+          targetMachineTags: execPlan.targetMachineTags ?? [],
+          intent: cosDispatchIntent,
+        })
+      }
+      return {
+        ...(queued && typeof queued === 'object' ? queued : {}),
+        ok: true,
+        queued: true,
+        status: queued?.status ?? 'queued_machine_offline',
+        code: 'MACHINE_OFFLINE',
+        ...(queueId ? { queueId } : {}),
+        deskId: targetDesk.id,
+        taskId: queuedTaskId,
+        identifier: queuedIdentifier,
+        machineId: execPlan.machineId ?? queued?.targetMachineId ?? null,
+        targetMachineId: execPlan.machineId ?? queued?.targetMachineId ?? null,
+        ...(execPlan.targetMachineTags?.length ? { targetMachineTags: execPlan.targetMachineTags } : {}),
+        targetHost: execPlan.targetHost ?? null,
+        executionTarget: execPlan.executionTarget ?? null,
+        grantTier: effectiveGrantTier,
+        autoDonePolicy: effectiveAutoDonePolicy,
+        ...(writePaths !== undefined ? { writePaths } : {}),
+        ...(explicitBranchName ? { branchName: explicitBranchName } : {}),
+        ...(explicitEngine ? { engine: explicitEngine } : {}),
+        skills: dispatchSkills,
+        watch,
+        message: execPlan.message,
+      }
+    }
     const titleDupKey = isExistingTask ? '' : `new:${targetDesk.id}:${resolvedProjectId}:${hashTitleKey(cleanTitle)}`
     const idemKey = explicitIdemKey ? `idem:${targetDesk.id}:${explicitIdemKey}` : ''
     const idempotencyKeyHash = explicitIdemKey ? createHash('sha256').update(explicitIdemKey).digest('hex') : null
     const fingerprint = createHash('sha256').update(JSON.stringify({
       deskId: targetDesk.id, projectId: resolvedProjectId, taskId: canonicalTaskId,
       title: cleanTitle, description: opts.description ?? '', priority: opts.priority ?? '',
+      dependsOn: normOpts.dependsOn ?? null, parentTaskId: normOpts.parentTaskId ?? null,
       spec: preMatched ? [preMatched.task.title, preMatched.task.description] : null,
       mode, watch, pointerBrief, readPaths, writePaths, dispatchSkills, roleId, allowDuplicate,
       grantTier: effectiveGrantTier, allowedBranch, allowCardReceipt: allowCardReceipt ?? null, allowServiceRestart,
@@ -622,8 +992,12 @@ export function registerCosDispatch(cosRt) {
       })
     }
     const dispatchId = randomUUID()
+    activeDispatchIds.add(dispatchId)
     const executeLockedDispatch = async () => {
-      const pending = await store.getPendingDispatches(targetDesk.id)
+      const reconciled = typeof store.reconcilePendingDispatches === 'function'
+        ? await store.reconcilePendingDispatches(targetDesk.id)
+        : { records: null, pending: await store.getPendingDispatches(targetDesk.id) }
+      const pending = reconciled.pending
       const unresolved = pending.find(entry => !entry.record && (
         (idempotencyKeyHash && entry.idempotencyKeyHash === idempotencyKeyHash)
         || (!allowDuplicate && (isExistingTask ? entry.taskId === canonicalTaskId : entry.titleDupKey === titleDupKey))
@@ -654,8 +1028,13 @@ export function registerCosDispatch(cosRt) {
         }
       }
       const requestedCwd = typeof opts.cwd === 'string' ? opts.cwd.trim() : ''
-      if (effectiveUseWorktree && ((!projectCwd && !requestedCwd && !targetDesk.cwd)
-        || (!plannedDaemonMachineId && typeof ctx.get?.('worktrees')?.create !== 'function'))) {
+      const hasPrebuiltSharedWorktree = Boolean(
+        activeChainGrant
+        && activeChainGrant.workspaceStrategy === 'shared_worktree'
+        && internalOpts?.sharedWorktree?.path,
+      )
+      if (effectiveUseWorktree && ((!projectCwd && !requestedCwd && !targetDesk.cwd && !hasPrebuiltSharedWorktree)
+        || (!plannedDaemonMachineId && !hasPrebuiltSharedWorktree && typeof ctx.get?.('worktrees')?.create !== 'function'))) {
         throw new CosHttpError('An isolated workspace requires a working directory and worktree support', 409, 'dispatch_precondition_failed')
       }
       if (roleId && typeof globalThis[ROLES_BRIDGE_KEY]?.assignSessionRole !== 'function') {
@@ -794,6 +1173,8 @@ export function registerCosDispatch(cosRt) {
             ...(opts.description ? { description: String(opts.description) } : {}),
             ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
             ...(opts.priority ? { priority: opts.priority } : {}),
+            ...(normOpts.dependsOn?.length ? { dependsOn: normOpts.dependsOn } : {}),
+            ...(normOpts.parentTaskId ? { parentTaskId: normOpts.parentTaskId } : {}),
           }, { author: 'agent', sessionId: callerSessionId ?? targetDesk.activeSessionId })
           taskId = created?.result?.task?.id ?? null
           if (!taskId || created.result.task.projectId !== resolvedProjectId) {
@@ -907,8 +1288,15 @@ export function registerCosDispatch(cosRt) {
           }
         }
 
+        const isSharedChainWorktree = Boolean(
+          activeChainGrant
+          && activeChainGrant.workspaceStrategy === 'shared_worktree'
+          && internalOpts?.sharedWorktree?.path
+          && !plannedDaemonMachineId,
+        )
+        const sharedChainWorktree = isSharedChainWorktree ? internalOpts.sharedWorktree : null
         const cwdConflicts = []
-        if (!effectiveUseWorktree && explicitCwd) {
+        if (!effectiveUseWorktree && !isSharedChainWorktree && explicitCwd) {
           const normTargetCwd = explicitCwd.replace(/\/+$/, '')
           const projectCwdById = new Map((boardState?.projects ?? []).map(p => [p.id, p.cwd || '']))
           for (const rec of allDispatches) {
@@ -932,7 +1320,9 @@ export function registerCosDispatch(cosRt) {
           }
         }
 
-        let effectiveBranchName = explicitBranchName
+        let effectiveBranchName = isSharedChainWorktree && sharedChainWorktree?.branch
+          ? sharedChainWorktree.branch
+          : explicitBranchName
         if (effectiveUseWorktree && !effectiveBranchName && defaults.branchPrefix) {
           const titleSlug = String(matchedTask?.title || cleanTitle || '')
             .toLowerCase()
@@ -1028,8 +1418,8 @@ export function registerCosDispatch(cosRt) {
             remoteWorktree = prep.remoteWorktree
             actualRemoteCwd = prep.remoteCwd
           }
-          const launchCwd = remoteWorktree?.path || explicitCwd
-          const localUseWorktree = plannedDaemonMachineId ? false : effectiveUseWorktree
+          const launchCwd = remoteWorktree?.path || sharedChainWorktree?.path || explicitCwd
+          const localUseWorktree = (plannedDaemonMachineId || isSharedChainWorktree) ? false : effectiveUseWorktree
           const startSessionPayload = {
             taskId: effectiveTaskId,
             mode: 'blank',
@@ -1044,6 +1434,7 @@ export function registerCosDispatch(cosRt) {
             dispatchDepth: nextDepth,
             watch,
             grantTier: effectiveGrantTier,
+            ...(writePaths !== undefined ? { writePaths } : {}),
             autoDonePolicy: effectiveAutoDonePolicy,
             lang: opts.lang === 'en' ? 'en' : 'zh',
           }
@@ -1072,13 +1463,21 @@ export function registerCosDispatch(cosRt) {
                 : (typeof createdWorktree?.path === 'string' && createdWorktree.path.trim()
                     ? await cosRt.canonicalizeNearestPath(createdWorktree.path.trim())
                     : ''))
-          const useWorktree = Boolean(remoteWorktree)
+          const canonicalSharedWtPath = isSharedChainWorktree && sharedChainWorktree?.path
+            ? await cosRt.canonicalizeNearestPath(sharedChainWorktree.path)
+            : ''
+          const useWorktree = isSharedChainWorktree
+            || Boolean(remoteWorktree)
             || started.useWorktree === true
             || started.worktreeCreated === true
             || started.worktree === true
             || (Boolean(canonicalWorktreePath) && canonicalWorktreePath === canonicalCwd)
           if (!canonicalCwd || effectiveUseWorktree !== useWorktree) throw new Error('Worker workspace not confirmed')
-          if (!plannedDaemonMachineId) {
+          if (isSharedChainWorktree) {
+            if (!canonicalSharedWtPath || canonicalCwd !== canonicalSharedWtPath) {
+              throw new Error('Worker directory does not match shared chain worktree')
+            }
+          } else if (!plannedDaemonMachineId) {
             const sameDirectory = canonicalCwd === canonicalExplicitCwd
             if (sameDirectory === useWorktree) throw new Error('Worker directory does not match requested isolation')
             if (hasLiveWorkingDirService && startedCwd) {
@@ -1089,9 +1488,9 @@ export function registerCosDispatch(cosRt) {
             }
           }
           const reportedBranchName = useWorktree
-            ? cleanOptStr(remoteWorktree?.branch ?? started.branchName ?? started.worktree?.branch ?? createdWorktree?.branch, 128)
+            ? cleanOptStr(sharedChainWorktree?.branch ?? remoteWorktree?.branch ?? started.branchName ?? started.worktree?.branch ?? createdWorktree?.branch, 128)
             : null
-          const baseRef = useWorktree ? cleanOptStr(remoteWorktree?.baseRef ?? started.baseRef ?? started.worktree?.baseRef, 128) : null
+          const baseRef = useWorktree ? cleanOptStr(sharedChainWorktree?.baseRef ?? remoteWorktree?.baseRef ?? started.baseRef ?? started.worktree?.baseRef, 128) : null
           if ((reportedBranchName && effectiveBranchName && reportedBranchName !== effectiveBranchName)
             || (baseRef && effectiveBaseRef && baseRef !== effectiveBaseRef)) throw new Error('Worker branch or base changed')
           const branchName = useWorktree ? (reportedBranchName || effectiveBranchName || null) : null
@@ -1196,9 +1595,11 @@ export function registerCosDispatch(cosRt) {
           }).catch(() => null)
           const effectiveAllowedBranch = allowedBranch || (effectiveGrantTier === 'edit_commit_push' && useWorktree ? branchName : null)
           const grantMeta = {
-            issuedBy: internalOpts?.ownerInitiated
-              ? 'owner_action_card'
-              : (activeGrant ? (activeGrant.source || 'router_grant') : (comboGrantJudgeResult?.ok ? 'owner_turn_judged' : 'owner_turn')),
+            issuedBy: activeChainGrant
+              ? 'chain_grant'
+              : (internalOpts?.ownerInitiated
+                  ? 'owner_action_card'
+                  : (activeGrant ? (activeGrant.source || 'router_grant') : (comboGrantJudgeResult?.ok ? 'owner_turn_judged' : 'owner_turn'))),
             ...(effectiveAllowedBranch ? { allowedBranch: effectiveAllowedBranch } : {}),
             ...(effectiveGrantReason ? { reason: effectiveGrantReason } : {}),
             ...(allowCardReceipt === true ? { allowCardReceipt: true } : {}),
@@ -1210,10 +1611,15 @@ export function registerCosDispatch(cosRt) {
             grantTier: effectiveGrantTier,
             grantMeta,
             autoDonePolicy: effectiveAutoDonePolicy,
+            ...(activeChainGrant ? { chainId: activeChainGrant.chainId } : {}),
+            ...(isSharedChainWorktree && sharedChainWorktree?.path ? { sharedWorktreePath: sharedChainWorktree.path } : {}),
             ...(baselineGit?.available && baselineGit.headSha ? { baseHeadSha: baselineGit.headSha } : {}),
             ...(baselineGit?.available && baselineGit.branch ? { baseBranch: baselineGit.branch } : {}),
             ...(baselineGit?.available && baselineGit.dirty === true ? { baseDirty: true } : {}),
             ...(baselineGit?.available && baselineGit.dirtyFingerprint ? { baseDirtyFingerprint: baselineGit.dirtyFingerprint } : {}),
+            ...(baselineGit?.available && baselineGit.dirtyFileDigests && Object.keys(baselineGit.dirtyFileDigests).length > 0
+              ? { baseDirtyFileDigests: baselineGit.dirtyFileDigests }
+              : {}),
             ...(typeof current.task.version === 'number' && Number.isInteger(current.task.version) ? { boundTaskRev: current.task.version } : {}),
             boundNoteCount: Array.isArray(current.task.notes) ? current.task.notes.length : 0,
             boundEvidenceCount: Array.isArray(current.task.evidences) ? current.task.evidences.length : 0,
@@ -1241,16 +1647,48 @@ export function registerCosDispatch(cosRt) {
             ...(acpPlan?.modeId ? { acpModeId: acpPlan.modeId } : {}),
             ...(acpDegraded ? { acpDegraded: true } : {}),
           }
+          if (activeChainGrant) {
+            await store.bindChainDispatchSession(targetDesk.id, activeChainGrant.chainId, effectiveTaskId, {
+              dispatchId,
+              sessionId: sid,
+              identifier: current.identifier,
+              ...(baselineGit?.available && baselineGit.headSha ? { baseHeadSha: baselineGit.headSha } : {}),
+              ...(baselineGit?.available && baselineGit.dirtyFingerprint ? { baseDirtyFingerprint: baselineGit.dirtyFingerprint } : {}),
+              ...(baselineGit?.available && baselineGit.dirtyFileDigests ? { baseDirtyFileDigests: baselineGit.dirtyFileDigests } : {}),
+            }).catch(() => {})
+          }
           if (mode !== 'blank') {
+            const exemptWritePaths = effectiveGrantTier === 'read_only'
+              ? [
+                  sharedCtx?.assignedNotePath || store.deskWorkerNotesDir?.(targetDesk.id),
+                  ...(sid && store.boardRoot
+                    ? [join(resolvePath(store.boardRoot, '..', '..'), 'run', cosRt.safeSessionSegment(sid), 'scratch')]
+                    : []),
+                ].filter(Boolean)
+              : undefined
+            const upstreamReceiptsBlock = activeChainGrant
+              ? buildUpstreamChainReceiptsBlock(activeChainGrant, current.task.dependsOn ?? [])
+              : ''
             const prompt = prependSkillsToPrompt(buildWorkerKickoff({
-              brief: combinedBrief, boundTask, inputs, readPaths, writePaths, dispatchId,
+              brief: combinedBrief, boundTask, inputs, readPaths, writePaths, exemptWritePaths, dispatchId,
               baseRef: useWorktree ? effectiveBaseRef : null,
               grantTier: effectiveGrantTier,
               allowedBranch: effectiveAllowedBranch,
               allowCardReceipt,
               allowServiceRestart,
               autoDonePolicy: effectiveAutoDonePolicy,
+              ...(activeChainGrant
+                ? {
+                    chainStep: {
+                      chainId: activeChainGrant.chainId,
+                      isTerminal: chainGuardResult?.isTerminal === true,
+                      grantTier: effectiveGrantTier,
+                    },
+                    upstreamReceiptsBlock,
+                  }
+                : {}),
             }), dispatchSkills)
+            await store.markPendingPrompting?.(targetDesk.id, dispatchId, record).catch(() => {})
             prompting = true
             const response = await ctx.sessionController.prompt({
               requestId: dispatchId, sessionId: sid, mode: 'queue', content: [{ type: 'text', text: prompt }],
@@ -1432,6 +1870,12 @@ export function registerCosDispatch(cosRt) {
         if (signedPolicy?.envelope) dispatchResult.policyEnvelope = signedPolicy.envelope
         delete dispatchResult.idempotencyKeyHash
         delete dispatchResult.fingerprint
+        if (internalOpts?.fromOfflineQueue === true && typeof store.removeOfflineDispatch === 'function') {
+          await store.removeOfflineDispatch(targetDesk.id, {
+            queueId: internalOpts.offlineQueueId ?? null,
+            taskId: record.taskId,
+          }).catch(err => cosRt.logAsyncError('remove-offline-dispatch', err))
+        }
         if (idemKey) {
           recentNewTaskDispatches.set(idemKey, {
             result: dispatchResult, fingerprint,
@@ -1465,13 +1909,433 @@ export function registerCosDispatch(cosRt) {
     try {
       return await flight.promise
     } finally {
+      activeDispatchIds.delete(dispatchId)
       for (const key of lockKeys) {
         if (inFlightDispatches.get(key) === flight) inFlightDispatches.delete(key)
       }
     }
   }
 
+  const runGitLocal = async (cwd, args) => {
+    const { stdout } = await execFileAsync('git', args, {
+      cwd,
+      timeout: 15_000,
+      maxBuffer: 256 * 1024,
+      windowsHide: true,
+    })
+    return typeof stdout === 'string' ? stdout.trim() : ''
+  }
+
+  const ensureChainSharedWorktree = async ({ chainId, repoRoot, baseRef = null, branchPrefix = null }) => {
+    const cleanRoot = typeof repoRoot === 'string' ? repoRoot.trim() : ''
+    if (!cleanRoot) {
+      throw new CosHttpError('Cannot create shared_worktree: repository cwd is missing', 400, 'chain_missing_repo_cwd')
+    }
+    const lockKey = await cosRt.canonicalizeNearestPath(cleanRoot) || cleanRoot
+    return cosRt.withWorktreeCreateLock(lockKey, async () => {
+      let topLevel
+      try {
+        topLevel = await runGitLocal(cleanRoot, ['rev-parse', '--show-toplevel'])
+      } catch {
+        throw new CosHttpError(`Cannot create shared_worktree: "${cleanRoot}" is not a git repository`, 400, 'chain_not_git_repo')
+      }
+      const slug = chainId.replace(/^chn_/, '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || randomUUID().slice(0, 8)
+      const prefix = typeof branchPrefix === 'string' && branchPrefix.trim()
+        ? branchPrefix.trim().replace(/\/+$/, '')
+        : 'cos'
+      const branch = `${prefix}/chain-${slug}`.slice(0, 120)
+      const worktreeDir = join(topLevel, '.worktrees')
+      const worktreePath = join(worktreeDir, `cos-chain-${slug}`)
+      let effectiveBaseRef = typeof baseRef === 'string' && baseRef.trim() ? baseRef.trim() : ''
+      if (!effectiveBaseRef) {
+        try {
+          const curBranch = await runGitLocal(topLevel, ['rev-parse', '--abbrev-ref', 'HEAD'])
+          effectiveBaseRef = curBranch && curBranch !== 'HEAD' ? curBranch : 'HEAD'
+        } catch {
+          effectiveBaseRef = 'HEAD'
+        }
+      }
+      let exists = false
+      try {
+        await access(worktreePath)
+        exists = true
+      } catch {}
+      if (!exists) {
+        await mkdir(worktreeDir, { recursive: true })
+        let branchExists = false
+        try {
+          await runGitLocal(topLevel, ['rev-parse', '--verify', `refs/heads/${branch}`])
+          branchExists = true
+        } catch {}
+        try {
+          if (branchExists) {
+            await runGitLocal(topLevel, ['worktree', 'add', worktreePath, branch])
+          } else {
+            await runGitLocal(topLevel, ['worktree', 'add', '-b', branch, worktreePath, effectiveBaseRef])
+          }
+        } catch (err) {
+          throw new CosHttpError(
+            `Failed to create shared chain worktree at ${worktreePath}: ${err?.message ?? err}`,
+            500,
+            'chain_worktree_create_failed',
+          )
+        }
+      }
+      return {
+        path: worktreePath,
+        branch,
+        baseRef: effectiveBaseRef,
+        repoRoot: topLevel,
+      }
+    })
+  }
+
+  const dispatchChainStep = async ({ desk, chain, taskId, boardState = null, allowDuplicate = false }) => {
+    const targetDesk = desk && typeof desk === 'object' ? desk : cosRt.registry.desks.find(d => d.id === chain?.deskId)
+    if (!targetDesk) {
+      throw new CosHttpError('Desk not found for chain step dispatch', 404, 'desk_not_found')
+    }
+    const freshChain = await store.getChain(targetDesk.id, chain.chainId)
+    if (!freshChain) {
+      return { ok: false, skipped: true, code: 'chain_not_found' }
+    }
+    const guard = await cosRt.validateChainDispatchGuardrails({
+      chain: freshChain,
+      taskId,
+      targetDesk,
+    })
+    if (!guard.ok) {
+      return { ok: false, skipped: true, code: guard.code, message: guard.message }
+    }
+    const requireSingleFlight = freshChain.workspaceStrategy !== 'per_wave_worktree'
+    const preDispatchId = `dsp_chn_${randomUUID().slice(0, 12)}`
+    const wa = await store.recordChainDispatchWriteAhead(
+      targetDesk.id,
+      freshChain.chainId,
+      taskId,
+      { dispatchId: preDispatchId },
+      { requireSingleFlight },
+    )
+    if (!wa.ok) {
+      return { ok: false, skipped: true, code: wa.code, chain: wa.chain }
+    }
+    const stepSpec = freshChain.stepSpecs?.[taskId] ?? {}
+    const effectiveGrantTier = resolveEffectiveGrantTier({
+      grantTier: stepSpec.grantTier ?? freshChain.maxGrantTier,
+      writePaths: stepSpec.writePaths,
+    })
+    const stepOpts = {
+      deskId: targetDesk.id,
+      taskId,
+      grantTier: effectiveGrantTier,
+      ...(stepSpec.writePaths !== undefined ? { writePaths: stepSpec.writePaths } : {}),
+      ...(stepSpec.readPaths !== undefined ? { readPaths: stepSpec.readPaths } : {}),
+      ...(stepSpec.engine ? { engine: stepSpec.engine } : {}),
+      ...(stepSpec.acpModeId ? { acpModeId: stepSpec.acpModeId } : {}),
+      ...(stepSpec.workerTier ? { workerTier: stepSpec.workerTier } : {}),
+      ...(stepSpec.brief ? { brief: stepSpec.brief } : {}),
+      ...(stepSpec.roleId ? { roleId: stepSpec.roleId } : {}),
+      ...(stepSpec.skills ? { skills: stepSpec.skills } : {}),
+      ...(stepSpec.allowedBranch ? { allowedBranch: stepSpec.allowedBranch } : {}),
+      ...(stepSpec.allowServiceRestart === true ? { allowServiceRestart: true } : {}),
+      ...(freshChain.sharedWorktree?.branch ? { branchName: freshChain.sharedWorktree.branch } : {}),
+      ...(freshChain.sharedWorktree?.baseRef ? { baseRef: freshChain.sharedWorktree.baseRef } : {}),
+      grantReason: freshChain.grantReason || `ChainGrant ${freshChain.chainId}`,
+      useWorktree: freshChain.workspaceStrategy !== 'local_direct',
+      watch: 'inbox',
+      autoDonePolicy: 'auto',
+      ...(allowDuplicate === true ? { allowDuplicate: true } : {}),
+    }
+    try {
+      const result = await dispatchTask(stepOpts, null, {
+        ownerInitiated: false,
+        chainGrant: wa.chain,
+        sharedWorktree: wa.chain.sharedWorktree ?? null,
+        chainWriteAhead: true,
+        source: 'chain_grant',
+      })
+      return { ok: true, chain: await store.getChain(targetDesk.id, freshChain.chainId), dispatch: result }
+    } catch (err) {
+      const stopDetail = err instanceof CosHttpError
+        ? `${err.code}: ${err.message}`
+        : String(err?.message ?? err)
+      const stopped = await store.completeChainStep(targetDesk.id, freshChain.chainId, taskId, {
+        nextStatus: 'stopped_failed',
+        stopReason: 'dispatch_error',
+        stopDetail,
+        clearDispatchedIfUnlaunched: true,
+      }).catch(() => null)
+      await cosRt.notifyChainHalt?.({
+        desk: targetDesk,
+        chain: stopped ?? freshChain,
+        taskId,
+        stopReason: 'dispatch_error',
+        stopDetail,
+      }).catch(() => {})
+      return {
+        ok: false,
+        code: err instanceof CosHttpError ? err.code : 'dispatch_error',
+        message: stopDetail,
+        chain: stopped ?? freshChain,
+      }
+    }
+  }
+
+  const startChainGrant = async ({
+    desk = null,
+    deskId = null,
+    taskIds = [],
+    maxGrantTier = 'edit_verify',
+    workspaceStrategy = null,
+    ttlMinutes = null,
+    stepOverrides = null,
+    grantReason = '',
+    authorizedBy = 'owner_action_card',
+    allowTerminalPushOrRestart = false,
+    callerSessionId = null,
+  } = {}) => {
+    await cosRt.ensureReady()
+    const tb = cosRt.getTaskBoard()
+    if (!tb) throw new CosHttpError('Task board is not available', 503, 'task_board_unavailable')
+    const targetDesk = desk ?? cosRt.resolveTargetDesk({ deskId }, callerSessionId)
+    if (targetDesk.paused) {
+      throw new CosHttpError(`Desk "${targetDesk.id}" is paused`, 409, 'desk_paused')
+    }
+    const routerMode = await cosRt.getEventRouterMode()
+    if (routerMode === 'freeze') {
+      throw new CosHttpError('event-router is in freeze mode; cannot start ChainGrant', 423, 'ROUTER_FROZEN')
+    }
+    const boardState = await tb.getState()
+    const resolvedTaskIds = []
+    const refToUid = new Map()
+    for (const rawRef of Array.isArray(taskIds) ? taskIds : []) {
+      const info = cosRt.resolveBoardTask(boardState, rawRef)
+      if (!info?.task?.id) {
+        throw new CosHttpError(`Chain task "${rawRef}" was not found on the task board`, 404, 'chain_task_not_found', { taskRef: rawRef })
+      }
+      if (!resolvedTaskIds.includes(info.task.id)) resolvedTaskIds.push(info.task.id)
+      refToUid.set(String(rawRef).trim(), info.task.id)
+      if (info.identifier) refToUid.set(info.identifier, info.task.id)
+      refToUid.set(info.task.id, info.task.id)
+    }
+    const mappedStepSpecs = {}
+    if (stepOverrides && typeof stepOverrides === 'object' && !Array.isArray(stepOverrides)) {
+      for (const [k, spec] of Object.entries(stepOverrides)) {
+        const uid = refToUid.get(String(k).trim())
+        if (uid && spec && typeof spec === 'object') {
+          mappedStepSpecs[uid] = spec
+        }
+      }
+    }
+    const allDispatches = await store.getAllDispatches(cosRt.registry)
+    const sessionDeskMap = new Map(allDispatches.map(r => [r.sessionId, r.deskId]))
+    const validated = validateChainGrantSpec({
+      allowedTaskIds: resolvedTaskIds,
+      boardState,
+      desk: targetDesk,
+      registry: cosRt.registry,
+      maxGrantTier,
+      workspaceStrategy,
+      stepSpecs: mappedStepSpecs,
+      allowTerminalPushOrRestart: allowTerminalPushOrRestart === true,
+      sessionDeskMap,
+    })
+    if (!validated.ok) {
+      throw new CosHttpError(validated.message, validated.status, validated.code)
+    }
+
+    // Resolve repository root from first task project or desk cwd
+    const firstTask = (boardState.tasks ?? []).find(t => t.id === validated.allowedTaskIds[0])
+    const firstProject = (boardState.projects ?? []).find(p => p.id === firstTask?.projectId) ?? null
+    const repoCwd = firstProject?.cwd || targetDesk.cwd || null
+
+    if (validated.workspaceStrategy === 'local_direct' && repoCwd) {
+      const runtimeSnap = tb.getRuntimeSnapshot?.() ?? {}
+      const archivedSet = new Set(tb.getArchivedSessionIds?.() ?? [])
+      const now = Date.now()
+      const normTarget = await cosRt.canonicalizeNearestPath(repoCwd)
+      for (const rec of allDispatches) {
+        if (!cosRt.isActiveDispatchRecord(rec, { now, runtimeSnap, archivedSet })) continue
+        if (rec.useWorktree === true) continue
+        const recCwd = rec.cwd || ''
+        if (!recCwd) continue
+        const normRec = await cosRt.canonicalizeNearestPath(recCwd)
+        if (normRec && normTarget && normRec === normTarget) {
+          throw new CosHttpError(
+            `local_direct chain blocked: active worker "${rec.sessionId}" is already running in ${repoCwd}. Use shared_worktree instead.`,
+            409,
+            'chain_local_direct_conflict',
+            { conflictingSessionId: rec.sessionId, cwd: repoCwd },
+          )
+        }
+      }
+    }
+
+    const chainId = `chn_${randomUUID().replace(/-/g, '').slice(0, 14)}`
+    let sharedWorktree = null
+    if (validated.workspaceStrategy === 'shared_worktree') {
+      const defaults = targetDesk.dispatchDefaults ?? normalizeDispatchDefaults({})
+      sharedWorktree = await ensureChainSharedWorktree({
+        chainId,
+        repoRoot: repoCwd,
+        baseRef: defaults.baseRef ?? null,
+        branchPrefix: defaults.branchPrefix ?? null,
+      })
+    }
+
+    const now = Date.now()
+    const ttlMs = Number.isInteger(ttlMinutes) && ttlMinutes >= 15
+      ? Math.min(CHAIN_MAX_TTL_MS, ttlMinutes * 60_000)
+      : CHAIN_DEFAULT_TTL_MS
+    const newChain = await store.upsertChain(targetDesk.id, {
+      chainId,
+      deskId: targetDesk.id,
+      status: 'active',
+      authorizedBy,
+      grantReason: grantReason || `Owner approved ${validated.allowedTaskIds.length}-step ${maxGrantTier} chain`,
+      createdAt: now,
+      expiresAt: now + ttlMs,
+      updatedAt: now,
+      maxGrantTier,
+      workspaceStrategy: validated.workspaceStrategy,
+      sharedWorktree,
+      allowedTaskIds: validated.allowedTaskIds,
+      terminalTaskIds: validated.terminalTaskIds,
+      stepSpecs: validated.stepSpecs,
+      budget: {
+        maxSteps: validated.allowedTaskIds.length,
+        maxAttemptsPerTask: 1,
+        hopCount: 0,
+      },
+      activeStepTaskId: null,
+      dispatchedTaskIds: {},
+      acceptedTaskIds: {},
+      stopReason: null,
+    })
+
+    // Dispatch root wave(s): serial/shared_worktree launches first root; parallel/per_wave launches all roots
+    const rootsToLaunch = validated.workspaceStrategy === 'per_wave_worktree'
+      ? validated.rootTaskIds
+      : validated.rootTaskIds.slice(0, 1)
+    const launched = []
+    for (const rootId of rootsToLaunch) {
+      const stepRes = await dispatchChainStep({
+        desk: targetDesk,
+        chain: newChain,
+        taskId: rootId,
+        boardState,
+      })
+      launched.push({ taskId: rootId, ...stepRes })
+      if (!stepRes.ok) break
+    }
+    const finalChain = await store.getChain(targetDesk.id, chainId)
+    return {
+      ok: launched.every(r => r.ok),
+      chainId,
+      chain: finalChain,
+      launched,
+    }
+  }
+
+  const stopChainGrant = async ({ deskId, chainId, reason = 'owner_stopped', status = 'stopped_cancelled' } = {}) => {
+    await cosRt.ensureReady()
+    const cleanId = typeof chainId === 'string' ? chainId.trim() : ''
+    if (!cleanId) throw new CosHttpError('chainId is required', 400, 'invalid_chain_id')
+    const targetDeskId = deskId || cosRt.registry?.defaultDeskId
+    const existing = await store.getChain(targetDeskId, cleanId)
+    if (!existing) throw new CosHttpError(`Chain "${cleanId}" not found`, 404, 'chain_not_found')
+    const updated = await store.mutateChain(targetDeskId, cleanId, chain => {
+      chain.status = status
+      chain.stopReason = cleanOptStr(reason, 120) || 'owner_stopped'
+      chain.activeStepTaskId = null
+      return chain
+    })
+    return { ok: true, chainId: cleanId, chain: updated }
+  }
+
+  const resumeChainGrant = async ({ desk = null, deskId = null, chainId, fromTaskId = null, ttlMinutes = null, callerSessionId = null } = {}) => {
+    await cosRt.ensureReady()
+    const tb = cosRt.getTaskBoard()
+    if (!tb) throw new CosHttpError('Task board is not available', 503, 'task_board_unavailable')
+    const targetDesk = desk ?? cosRt.resolveTargetDesk({ deskId }, callerSessionId)
+    if (targetDesk.paused) {
+      throw new CosHttpError(`Desk "${targetDesk.id}" is paused`, 409, 'desk_paused')
+    }
+    const existing = await store.getChain(targetDesk.id, chainId)
+    if (!existing) throw new CosHttpError(`Chain "${chainId}" not found`, 404, 'chain_not_found')
+    if (existing.status === 'completed') {
+      throw new CosHttpError(`Chain "${chainId}" is already completed`, 409, 'chain_already_completed')
+    }
+    const boardState = await tb.getState()
+    let resolvedFromUid = null
+    if (fromTaskId) {
+      const info = cosRt.resolveBoardTask(boardState, fromTaskId)
+      resolvedFromUid = info?.task?.id ?? fromTaskId
+      if (!existing.allowedTaskIds.includes(resolvedFromUid)) {
+        throw new CosHttpError(`fromTaskId "${fromTaskId}" is not in chain "${chainId}"`, 400, 'chain_task_not_allowed')
+      }
+    }
+    const stages = Array.isArray(boardState.stages) ? boardState.stages : []
+    const stageById = new Map(stages.map(s => [s.id, s]))
+    const taskById = new Map((boardState.tasks ?? []).map(t => [t.id, t]))
+
+    // Determine next candidate task to dispatch
+    const nextTaskId = resolvedFromUid ?? existing.allowedTaskIds.find(tid => {
+      if (existing.acceptedTaskIds?.[tid]) return false
+      const task = taskById.get(tid)
+      if (!task) return false
+      const cat = stageById.get(task.statusId)?.category
+      if (cat === 'completed' || cat === 'cancelled') return false
+      return !getTaskDependencyInfo(boardState, task).isBlockedByDeps
+    })
+    if (!nextTaskId) {
+      throw new CosHttpError(`No eligible unblocked task remaining to resume in chain "${chainId}"`, 409, 'chain_no_resumable_task')
+    }
+
+    const now = Date.now()
+    const ttlMs = Number.isInteger(ttlMinutes) && ttlMinutes >= 15
+      ? Math.min(CHAIN_MAX_TTL_MS, ttlMinutes * 60_000)
+      : CHAIN_DEFAULT_TTL_MS
+    const resumed = await store.mutateChain(targetDesk.id, chainId, chain => {
+      chain.status = 'active'
+      chain.stopReason = null
+      delete chain.stopDetail
+      chain.activeStepTaskId = null
+      if (now >= chain.expiresAt || ttlMinutes) {
+        chain.expiresAt = Math.min(now + ttlMs, chain.createdAt + CHAIN_MAX_TTL_MS)
+      }
+      // Clear unaccepted failed dispatch ledger entry for nextTaskId so owner-approved resume can run it cleanly
+      if (chain.dispatchedTaskIds?.[nextTaskId] && !chain.acceptedTaskIds?.[nextTaskId]) {
+        delete chain.dispatchedTaskIds[nextTaskId]
+        if (chain.budget.hopCount > 0) chain.budget.hopCount -= 1
+      }
+      return chain
+    })
+
+    const stepRes = await dispatchChainStep({
+      desk: targetDesk,
+      chain: resumed,
+      taskId: nextTaskId,
+      boardState,
+      allowDuplicate: true,
+    })
+    const finalChain = await store.getChain(targetDesk.id, chainId)
+    return {
+      ok: stepRes.ok,
+      chainId,
+      resumedTaskId: nextTaskId,
+      chain: finalChain,
+      dispatch: stepRes.dispatch ?? null,
+      ...(stepRes.ok ? {} : { code: stepRes.code, message: stepRes.message }),
+    }
+  }
+
   Object.assign(cosRt, {
+    dispatchChainStep,
     dispatchTask,
+    ensureChainSharedWorktree,
+    resumeChainGrant,
+    startChainGrant,
+    stopChainGrant,
   })
 }

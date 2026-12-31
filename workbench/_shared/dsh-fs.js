@@ -421,6 +421,7 @@ function createBus() {
       archiveOwner: null,
       skillsOwner: null,
       serviceOwner: null,
+      hostBridgeOwner: null,
     },
     registerSubpath(descriptor) {
       if (!descriptor || typeof descriptor.mountId !== 'string' || !descriptor.mountId) {
@@ -602,12 +603,21 @@ function createBus() {
       return { ok: true, supported: true }
     },
     emitChange(event) {
-      if (!event || typeof event.mount !== 'string') return
+      if (!event) return
+      const mount = typeof event.mount === 'string' && event.mount
+        ? event.mount
+        : (typeof event.domain === 'string' && event.domain ? event.domain : '')
+      if (!mount) return
+      const domain = typeof event.domain === 'string' && event.domain ? event.domain : mount
+      const ts = Date.now()
       const payload = {
-        mount: event.mount,
-        rev: event.rev ?? Date.now(),
+        domain,
+        mount,
+        rev: event.rev ?? ts,
         ...(event.path ? { path: event.path } : {}),
-        ts: Date.now(),
+        ...(typeof event.kind === 'string' && event.kind ? { kind: event.kind } : {}),
+        ...(typeof event.id === 'string' && event.id ? { id: event.id } : {}),
+        ts,
       }
       for (const listener of changeListeners) {
         try { listener(payload) } catch {}
@@ -674,6 +684,109 @@ function extractWritePaths(toolName, args) {
   return out
 }
 
+const DEFAULT_PREFS_RO_MIRRORS = [
+  '- `~/.dsh/ro/config/{service-tiers,model-efforts,bark-notify}.yaml`, `auto-review/*`, `pi-tools-defaults.json`',
+]
+
+export function renderPrefsSchemaMd(fragments) {
+  const ordered = [...fragments].toSorted((a, b) => a.id.localeCompare(b.id))
+  const rwLines = ordered
+    .map(entry => (typeof entry?.rwEntry === 'string' ? entry.rwEntry.trim() : ''))
+    .filter(Boolean)
+  const roSet = new Set()
+  for (const entry of ordered) {
+    if (!Array.isArray(entry?.roEntries)) continue
+    for (const line of entry.roEntries) {
+      const trimmed = typeof line === 'string' ? line.trim() : ''
+      if (trimmed) roSet.add(trimmed)
+    }
+  }
+  for (const line of DEFAULT_PREFS_RO_MIRRORS) roSet.add(line)
+
+  return [
+    '# prefs/_SCHEMA.md (read-only)',
+    '',
+    'One plugin per file (never shared across plugins). Keep existing `rev` intact when editing (optimistic CAS); the host increments it on accept:',
+    ...(rwLines.length > 0 ? rwLines : ['- (no prefs mounts registered yet)']),
+    '',
+    'Read-only mirrors (managed via Web UI / profile configEditor / dedicated tools, never edit on disk):',
+    ...roSet,
+    '',
+  ].join('\n')
+}
+
+export async function registerPrefsSchemaFragment({
+  prefsDir,
+  id,
+  rwEntry,
+  roEntries = [],
+  echoSuppressor,
+} = {}) {
+  if (typeof prefsDir !== 'string' || !prefsDir || typeof id !== 'string' || !id) {
+    return () => {}
+  }
+  const bus = getDshFsBus()
+  const registry = (bus.hostRuntime.prefsSchemaRegistry ??= new Map())
+  const canonicalDir = await canonicalizeNearest(prefsDir).catch(() => resolve(prefsDir))
+  let state = registry.get(canonicalDir)
+  if (!state) {
+    state = { fragments: new Map(), writeChain: Promise.resolve() }
+    registry.set(canonicalDir, state)
+  }
+  const fragment = {
+    id,
+    rwEntry: typeof rwEntry === 'string' ? rwEntry : '',
+    roEntries: Array.isArray(roEntries) ? roEntries.filter(line => typeof line === 'string' && line.trim()) : [],
+  }
+  state.fragments.set(id, fragment)
+
+  const flush = () => {
+    const schemaPath = join(canonicalDir, '_SCHEMA.md')
+    const content = renderPrefsSchemaMd(state.fragments.values())
+    state.writeChain = state.writeChain
+      .then(() => writeFileAtomic(schemaPath, content, {
+        readOnly: true,
+        skipIfUnchanged: true,
+        echoSuppressor,
+      }))
+      .catch(() => {})
+    return state.writeChain
+  }
+
+  await flush()
+
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    if (state.fragments.get(id) === fragment) {
+      state.fragments.delete(id)
+      if (state.fragments.size === 0) {
+        if (registry.get(canonicalDir) === state) registry.delete(canonicalDir)
+      } else {
+        void flush()
+      }
+    }
+  }
+}
+
+function resolveAuthoritativeHostDshFs(ctx) {
+  const candidate = ctx?.get?.('dshFs')
+  if (!candidate || typeof candidate !== 'object') return null
+  if (typeof candidate.handleRemoteRequest === 'function' && typeof candidate.registerSubpath === 'function') {
+    return candidate
+  }
+  return null
+}
+
+function inferDshFsArea(mountRoot, hostRoots) {
+  if (typeof mountRoot === 'string' && mountRoot && hostRoots) {
+    if (typeof hostRoots.roRoot === 'string' && isWithinDir(hostRoots.roRoot, mountRoot)) return 'ro'
+    if (typeof hostRoots.runRoot === 'string' && isWithinDir(hostRoots.runRoot, mountRoot)) return 'run'
+  }
+  return 'fs'
+}
+
 export function attachDshFsHostRuntime(ctx) {
   const bus = getDshFsBus()
   const runtime = bus.hostRuntime
@@ -685,8 +798,9 @@ export function attachDshFsHostRuntime(ctx) {
     guard: 'guardOwner',
     sse: 'sseOwner',
     service: 'serviceOwner',
+    hostBridge: 'hostBridgeOwner',
   }
-  const roleNames = ['sandbox', 'archive', 'skills', 'guard', 'sse', 'service']
+  const roleNames = ['hostBridge', 'sandbox', 'archive', 'skills', 'guard', 'sse', 'service']
   const reg = {
     token: Symbol('dsh-fs-owner'),
     ctx,
@@ -703,6 +817,7 @@ export function attachDshFsHostRuntime(ctx) {
 
   const isEligible = (role, candidate) => {
     if (!candidate || candidate.disposed || candidate.failedRoles.has(role)) return false
+    if (role === 'hostBridge') return resolveAuthoritativeHostDshFs(candidate.ctx) !== null || typeof candidate.ctx?.inject === 'function'
     if (role === 'archive') return typeof candidate.ctx?.on === 'function'
     if (role === 'service') return typeof candidate.ctx?.provide === 'function'
     return typeof candidate.ctx?.inject === 'function'
@@ -1169,14 +1284,161 @@ export function attachDshFsHostRuntime(ctx) {
     }
   }
 
+  const bindHostBridgeRole = targetReg => {
+    const ownerField = ownerFieldByRole.hostBridge
+    const targetCtx = targetReg.ctx
+    const token = targetReg.token
+    const directHost = resolveAuthoritativeHostDshFs(targetCtx)
+    if (!directHost) {
+      if (typeof targetCtx?.inject !== 'function') {
+        releaseRole('hostBridge', targetReg, { markFailed: true, disposeCleanup: false })
+        return
+      }
+      runtime[ownerField] = token
+      const fork = targetCtx.inject(['dshFs'], scope => {
+        if (targetReg.disposed) return
+        if (runtime[ownerField] && runtime[ownerField] !== token) return
+        const host = resolveAuthoritativeHostDshFs(scope)
+        if (!host) {
+          releaseRole('hostBridge', targetReg, { markFailed: true, disposeCleanup: false })
+          return
+        }
+        const disposeBridge = attachBridge(host)
+        scope.effect(() => () => {
+          disposeBridge()
+          if (runtime[ownerField] === token) {
+            runtime[ownerField] = null
+            electRole('hostBridge', targetReg)
+          }
+        }, 'dsh-fs: host ctx.dshFs bridge')
+      })
+      if (runtime[ownerField] === token) {
+        targetReg.roleCleanups.set('hostBridge', () => {
+          try { fork?.dispose?.() } catch {}
+        })
+      } else {
+        try { fork?.dispose?.() } catch {}
+      }
+      return
+    }
+
+    runtime[ownerField] = token
+    const disposeBridge = attachBridge(directHost)
+    targetReg.roleCleanups.set('hostBridge', () => {
+      disposeBridge()
+    })
+
+    function attachBridge(host) {
+      const mountDisposers = new Map()
+      const syncMounts = snap => {
+        if (typeof host.registerMount !== 'function') return
+        const nextIds = new Set()
+        for (const entry of snap) {
+          nextIds.add(entry.id)
+          const existing = mountDisposers.get(entry.id)
+          const sig = `${entry.root}|${entry.mode}|${entry.summary ?? ''}|${entry.schemaFile ?? ''}`
+          if (existing?.sig === sig) continue
+          if (existing) {
+            try { existing.dispose() } catch {}
+          }
+          try {
+            const dispose = host.registerMount({
+              id: entry.id,
+              area: inferDshFsArea(entry.root, host.roots),
+              mountPath: entry.root,
+              description: entry.summary ?? '',
+              ...(entry.schemaFile ? { schemaPath: entry.schemaFile } : {}),
+              readOnly: entry.mode === 'ro',
+            })
+            if (typeof dispose === 'function') {
+              mountDisposers.set(entry.id, { sig, dispose })
+            }
+          } catch {}
+        }
+        for (const [id, entry] of mountDisposers) {
+          if (!nextIds.has(id)) {
+            mountDisposers.delete(id)
+            try { entry.dispose() } catch {}
+          }
+        }
+      }
+
+      syncMounts(bus.listMounts())
+      const unsubMounts = bus.subscribeMounts(syncMounts)
+
+      let forwardingToHost = false
+      let forwardingFromHost = false
+      const unsubBusChanges = typeof host.emitChange === 'function'
+        ? bus.subscribeChanges(ev => {
+          if (forwardingFromHost) return
+          forwardingToHost = true
+          try {
+            host.emitChange({
+              domain: ev.domain || ev.mount,
+              mount: ev.mount || ev.domain,
+              rev: ev.rev,
+              ...(ev.path ? { path: ev.path } : {}),
+              ...(ev.kind ? { kind: ev.kind } : {}),
+              ...(ev.id ? { id: ev.id } : {}),
+            })
+          } catch {} finally {
+            forwardingToHost = false
+          }
+        })
+        : null
+
+      const unsubHostChanges = typeof host.onChange === 'function'
+        ? host.onChange(ev => {
+          if (forwardingToHost) return
+          forwardingFromHost = true
+          try {
+            bus.emitChange({
+              domain: ev.domain || ev.mount,
+              mount: ev.mount || ev.domain,
+              rev: ev.rev,
+              ...(ev.path ? { path: ev.path } : {}),
+              ...(ev.kind ? { kind: ev.kind } : {}),
+              ...(ev.id ? { id: ev.id } : {}),
+            })
+          } catch {} finally {
+            forwardingFromHost = false
+          }
+        })
+        : null
+
+      return () => {
+        try { unsubMounts?.() } catch {}
+        try { unsubBusChanges?.() } catch {}
+        try { unsubHostChanges?.() } catch {}
+        for (const entry of mountDisposers.values()) {
+          try { entry.dispose() } catch {}
+        }
+        mountDisposers.clear()
+      }
+    }
+  }
+
   const bindSseRole = targetReg => {
     const ownerField = ownerFieldByRole.sse
     const targetCtx = targetReg.ctx
     const token = targetReg.token
+    const hostDshFs = resolveAuthoritativeHostDshFs(targetCtx)
+    if (hostDshFs && hostDshFs.ownsSse !== false && typeof hostDshFs.handleSseRequest === 'function') {
+      // Authoritative host ctx.dshFs owns GET /dsh-fs/events on ctx.webServer;
+      // events flow through the hostBridge role without registering a duplicate route.
+      runtime[ownerField] = token
+      targetReg.roleCleanups.set('sse', () => {})
+      return
+    }
     runtime[ownerField] = token
     const fork = targetCtx.inject(['webServer'], scope => {
       if (targetReg.disposed) return
       if (runtime[ownerField] && runtime[ownerField] !== token) return
+      const scopedHostDshFs = resolveAuthoritativeHostDshFs(scope)
+      if (scopedHostDshFs && scopedHostDshFs.ownsSse !== false && typeof scopedHostDshFs.handleSseRequest === 'function') {
+        runtime[ownerField] = token
+        return
+      }
       if (!scope?.webServer || typeof scope.webServer.register !== 'function') {
         releaseRole('sse', targetReg, { markFailed: true, disposeCleanup: false })
         return
@@ -1190,7 +1452,7 @@ export function attachDshFsHostRuntime(ctx) {
             client.drop()
             continue
           }
-          if (client.filter && !client.filter.has(event.mount)) continue
+          if (client.filter && !client.filter.has(event.mount) && !client.filter.has(event.domain)) continue
           try {
             if (client.res.writableLength > 512 * 1024) {
               client.res.end()
@@ -1310,6 +1572,7 @@ export function attachDshFsHostRuntime(ctx) {
   }
 
   const bindByRole = {
+    hostBridge: bindHostBridgeRole,
     sandbox: bindSandboxRole,
     archive: bindArchiveRole,
     skills: bindSkillsRole,

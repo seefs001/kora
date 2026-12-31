@@ -8,7 +8,33 @@ const MAX_TURNS = 24
 const MAX_QUESTION_CHARS = 32_000
 const MAX_QUOTE_CHARS = 16_000
 const MAX_BODY_BYTES = 128 * 1024
+export const BTW_PURPOSE = 'side-chat'
 const roWriteQueues = new Map()
+
+export function isAcpProvider(provider) {
+  return typeof provider === 'string' && provider.trim().toLowerCase().startsWith('acp-')
+}
+
+function sanitizeRouteConfig(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const provider = typeof raw.provider === 'string' ? raw.provider.trim() : ''
+  const model = typeof raw.model === 'string' ? raw.model.trim() : ''
+  if (!provider || !model) return null
+  const {
+    tools: _dropTools,
+    toolHistory: _dropToolHistory,
+    messages: _dropMessages,
+    sessionId: _dropSessionId,
+    signal: _dropSignal,
+    purpose: _dropPurpose,
+    ...rest
+  } = raw
+  const effort = typeof rest.reasoningEffort === 'string' ? rest.reasoningEffort.trim() : ''
+  const next = { ...rest, provider, model }
+  if (effort) next.reasoningEffort = effort
+  else delete next.reasoningEffort
+  return next
+}
 
 function getDshHomeDir() {
   const custom = typeof process.env.DSH_HOME === 'string' ? process.env.DSH_HOME.trim() : ''
@@ -299,7 +325,135 @@ export class BtwRuntime {
     return { session: resolved.agent.session, agent: resolved.agent }
   }
 
-  captureSnapshot(session) {
+  async resolveRouteConfig(header, signal) {
+    const llm = this.ctx?.llm
+    const providerInfos = typeof llm?.listProviders === 'function' ? llm.listProviders() : []
+    const providerIds = new Set(
+      (Array.isArray(providerInfos) ? providerInfos : [])
+        .map(p => (typeof p?.id === 'string' ? p.id.trim() : ''))
+        .filter(Boolean),
+    )
+
+    const isUsableNativeProvider = provider => {
+      if (typeof provider !== 'string') return false
+      const id = provider.trim()
+      if (!id || isAcpProvider(id)) return false
+      return providerIds.size === 0 || providerIds.has(id)
+    }
+
+    const rawPrimary = sanitizeRouteConfig(header?.config)
+    const fromAcp = Boolean(rawPrimary && isAcpProvider(rawPrimary.provider))
+    if (rawPrimary && isUsableNativeProvider(rawPrimary.provider)) {
+      return { config: rawPrimary, fallbackFromAcp: false }
+    }
+
+    const tryFallback = async candidate => {
+      signal?.throwIfAborted()
+      const clean = sanitizeRouteConfig(candidate)
+      if (!clean || !isUsableNativeProvider(clean.provider)) return null
+      if (typeof llm?.resolveCallConfig === 'function') {
+        try {
+          const resolved = await llm.resolveCallConfig(clean, signal)
+          const checked = sanitizeRouteConfig(resolved)
+          if (checked && isUsableNativeProvider(checked.provider)) return checked
+        } catch {
+          if (clean.reasoningEffort) {
+            try {
+              const { reasoningEffort: _drop, ...withoutEffort } = clean
+              const resolved = await llm.resolveCallConfig(withoutEffort, signal)
+              const checked = sanitizeRouteConfig(resolved)
+              if (checked && isUsableNativeProvider(checked.provider)) return checked
+            } catch {}
+          }
+        }
+        return null
+      }
+      return clean
+    }
+
+    const getService = typeof this.ctx?.get === 'function' ? key => this.ctx.get(key) : () => undefined
+
+    const configEditor = getService('configEditor')
+    if (typeof configEditor?.entries === 'function') {
+      try {
+        const auxEntry = configEditor.entries().find(entry =>
+          entry?.options?.name === '@deepseek-ai/dsh-auxiliary-model' && !entry?.options?.disabled)
+        const auxModel = auxEntry?.fiber?.effectiveConfig?.model
+        const auxEffort = typeof auxEntry?.fiber?.effectiveConfig?.reasoningEffort === 'string'
+          ? auxEntry.fiber.effectiveConfig.reasoningEffort
+          : ''
+        if (auxModel && typeof auxModel === 'object' && auxModel.provider && auxModel.model) {
+          const picked = await tryFallback({
+            provider: auxModel.provider,
+            model: auxModel.model,
+            ...(auxEffort ? { reasoningEffort: auxEffort } : {}),
+          })
+          if (picked) return { config: picked, fallbackFromAcp: fromAcp }
+        }
+      } catch {}
+    }
+
+    let catalog = null
+    const modelController = getService('modelController')
+    if (typeof modelController?.catalog === 'function') {
+      try {
+        catalog = await modelController.catalog()
+      } catch {}
+    }
+    if (catalog?.auxiliaryAutomatic && typeof catalog.auxiliaryAutomatic === 'object') {
+      const picked = await tryFallback(catalog.auxiliaryAutomatic)
+      if (picked) return { config: picked, fallbackFromAcp: fromAcp }
+    }
+    if (catalog?.default && typeof catalog.default === 'object') {
+      const picked = await tryFallback(catalog.default)
+      if (picked) return { config: picked, fallbackFromAcp: fromAcp }
+    }
+
+    const defaultModel = getService('agentDefaultModel')
+    if (typeof defaultModel?.currentSelection === 'function') {
+      try {
+        const sel = await defaultModel.currentSelection()
+        const picked = await tryFallback(sel)
+        if (picked) return { config: picked, fallbackFromAcp: fromAcp }
+      } catch {}
+    }
+
+    for (const group of catalog?.groups ?? []) {
+      const groupId = typeof group?.id === 'string' ? group.id.trim() : ''
+      if (!isUsableNativeProvider(groupId)) continue
+      for (const item of group?.models ?? []) {
+        const modelId = typeof item?.id === 'string' ? item.id.trim() : ''
+        if (!modelId) continue
+        const picked = await tryFallback({ provider: groupId, model: modelId })
+        if (picked) return { config: picked, fallbackFromAcp: fromAcp }
+      }
+    }
+
+    if (typeof llm?.listModels === 'function') {
+      for (const id of providerIds) {
+        if (!isUsableNativeProvider(id)) continue
+        try {
+          const models = await llm.listModels(id, signal)
+          for (const item of Array.isArray(models) ? models : []) {
+            const modelId = typeof item?.id === 'string' ? item.id.trim() : ''
+            if (!modelId) continue
+            const picked = await tryFallback({ provider: id, model: modelId })
+            if (picked) return { config: picked, fallbackFromAcp: fromAcp }
+          }
+        } catch {}
+      }
+    }
+
+    if (fromAcp) {
+      throw new Error('No native completion model is available for /btw while using an ACP session')
+    }
+    if (!rawPrimary) {
+      throw new Error('Send at least one message in the main conversation before using /btw')
+    }
+    throw new Error(`Model provider "${rawPrimary.provider}" is unavailable for /btw`)
+  }
+
+  async captureSnapshot(session, signal) {
     const header = session.requestHeader()
     if (!header?.config?.provider || !header?.config?.model) {
       throw new Error('Send at least one message in the main conversation before using /btw')
@@ -308,12 +462,13 @@ export class BtwRuntime {
     if (baseMessages.length === 0) {
       throw new Error('The main conversation has no completed prefix for /btw yet')
     }
+    const { config, fallbackFromAcp } = await this.resolveRouteConfig(header, signal)
     return {
       sessionId: session.id,
       anchorSeq: session.seq,
       anchorGeneration: session.surface.contentGeneration,
-      header,
-      toolHistory: session.toolHistory(),
+      header: { config },
+      fallbackFromAcp,
       baseMessages,
       turns: [],
       updatedAt: Date.now(),
@@ -330,6 +485,7 @@ export class BtwRuntime {
     return {
       sessionId: thread.sessionId,
       route: routeOf(thread.header),
+      fallbackFromAcp: Boolean(thread.fallbackFromAcp),
       anchorSeq: thread.anchorSeq,
       reusedPrefixMessages: thread.baseMessages.length,
       mainAdvanced: this.hasMainAdvanced(thread, session),
@@ -379,8 +535,10 @@ export class BtwRuntime {
       combinedSignal.throwIfAborted()
       if ((this.generations.get(id) ?? 0) !== gen) throw new Error('Request was cancelled')
       let thread = syncLatest ? null : this.threads.get(id)
-      if (!thread) {
-        thread = this.captureSnapshot(session)
+      if (!thread || isAcpProvider(thread.header?.config?.provider)) {
+        thread = await this.captureSnapshot(session, combinedSignal)
+        combinedSignal.throwIfAborted()
+        if ((this.generations.get(id) ?? 0) !== gen) throw new Error('Request was cancelled')
       }
       if (thread.turns.length >= MAX_TURNS) {
         throw new Error(`This /btw thread reached ${MAX_TURNS} turns; clear it or continue in Side Chat`)
@@ -396,18 +554,22 @@ export class BtwRuntime {
         ...answered.flatMap(turn => [turn.userMessage, turn.assistantMessage]),
         userMessage,
       ]
+      const routeConfig = sanitizeRouteConfig(thread.header?.config)
+      if (!routeConfig || isAcpProvider(routeConfig.provider)) {
+        throw new Error('No native completion model is available for /btw while using an ACP session')
+      }
       const request = {
-        ...thread.header.config,
+        ...routeConfig,
         messages: history,
-        toolHistory: thread.toolHistory,
-        ...(thread.header.tools !== undefined ? { tools: thread.header.tools } : {}),
         sessionId: session.id,
+        purpose: BTW_PURPOSE,
         signal: combinedSignal,
       }
 
       emit({
         type: 'meta',
         route: routeOf(thread.header),
+        fallbackFromAcp: Boolean(thread.fallbackFromAcp),
         reusedPrefixMessages: thread.baseMessages.length,
         anchorSeq: thread.anchorSeq,
         mainAdvanced: this.hasMainAdvanced(thread, session),

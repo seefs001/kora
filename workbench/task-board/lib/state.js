@@ -108,6 +108,8 @@ export const MAX_NOTES_PER_TASK = 20
 export const MAX_NOTE_BYTES = 4 * 1024
 export const MAX_SESSIONS_PER_TASK = 24
 export const MAX_DEPENDS_ON_PER_TASK = 16
+export const MAX_CHAIN_TASKS = 12
+export const CHAIN_REF_RE = /^\$[a-zA-Z0-9_-]{1,32}$/
 export const MAX_LINKS_PER_TASK = 24
 export const MAX_LINK_REF_LEN = 512
 export const MAX_LINK_TITLE_LEN = 180
@@ -1246,6 +1248,7 @@ export function normalizeState(raw) {
         boundSpecRev,
         warnEmitted: link.warnEmitted === true,
         updatedAt: Number.isFinite(link.updatedAt) ? link.updatedAt : Date.now(),
+        ...normalizeSessionDispatchMeta(link),
       }
     }
   }
@@ -1267,6 +1270,59 @@ export function normalizeState(raw) {
     sessionLinks,
     assets,
   })
+}
+
+export function stripReadInlineSelectors(rawPath) {
+  const trimmed = String(rawPath ?? '').trim()
+  if (!trimmed) return ''
+  return trimmed
+    .replace(/\?\$.*$/, '')
+    .replace(/:(?:\d+.*|tail=.*|-\d+|conflicts)$/i, '')
+}
+
+export function normalizeSessionDispatchMeta(raw) {
+  if (!isRecord(raw)) return {}
+  const out = {}
+  if (typeof raw.dispatchedBy === 'string' && raw.dispatchedBy.trim()) {
+    out.dispatchedBy = raw.dispatchedBy.trim().slice(0, 80)
+  }
+  if (typeof raw.deskId === 'string' && raw.deskId.trim()) {
+    out.deskId = raw.deskId.trim().slice(0, 80)
+  }
+  if (typeof raw.grantTier === 'string' && raw.grantTier.trim()) {
+    out.grantTier = raw.grantTier.trim().slice(0, 48)
+  }
+  if (Array.isArray(raw.writePaths)) {
+    const cleanPaths = raw.writePaths
+      .filter(p => typeof p === 'string' && p.trim() && p.length <= 256)
+      .slice(0, 32)
+    if (cleanPaths.length > 0 || raw.writePaths.length === 0) {
+      out.writePaths = cleanPaths
+    }
+  }
+  if (typeof raw.autoDonePolicy === 'string' && raw.autoDonePolicy.trim()) {
+    out.autoDonePolicy = raw.autoDonePolicy.trim().slice(0, 32)
+  }
+  if (Number.isInteger(raw.dispatchDepth) && raw.dispatchDepth >= 0) {
+    out.dispatchDepth = raw.dispatchDepth
+  }
+  if (raw.watch === 'notify' || raw.watch === 'inbox') {
+    out.watch = raw.watch
+  }
+  if (typeof raw.targetMachineId === 'string' && raw.targetMachineId.trim()) {
+    out.targetMachineId = raw.targetMachineId.trim().slice(0, 128)
+  }
+  if (Array.isArray(raw.targetMachineTags)) {
+    const tags = raw.targetMachineTags.filter(t => typeof t === 'string' && t.trim()).slice(0, 16)
+    if (tags.length > 0) out.targetMachineTags = tags
+  }
+  if (isRecord(raw.machineSelector) && Object.keys(raw.machineSelector).length > 0) {
+    out.machineSelector = { ...raw.machineSelector }
+  }
+  if (raw.createdAt != null && raw.createdAt !== '' && typeof raw.createdAt !== 'boolean' && Number.isFinite(Number(raw.createdAt)) && Number(raw.createdAt) > 0) {
+    out.createdAt = Math.trunc(Number(raw.createdAt))
+  }
+  return out
 }
 
 export const STATE_SCHEMA = {
@@ -2020,6 +2076,233 @@ function createSingleTask(state, op, ctx = {}) {
   return { state: next, task, identifier: `${project.key}-${number}` }
 }
 
+function findChainCycle(remainingRefs, intraDepsByRef) {
+  const remaining = new Set(remainingRefs)
+  const color = new Map()
+  const stack = []
+  const dfs = ref => {
+    color.set(ref, 1)
+    stack.push(ref)
+    for (const dep of intraDepsByRef.get(ref) ?? []) {
+      if (!remaining.has(dep)) continue
+      const c = color.get(dep) ?? 0
+      if (c === 1) {
+        const idx = stack.indexOf(dep)
+        return [...stack.slice(idx), dep]
+      }
+      if (c === 0) {
+        const found = dfs(dep)
+        if (found) return found
+      }
+    }
+    stack.pop()
+    color.set(ref, 2)
+    return null
+  }
+  for (const ref of remainingRefs) {
+    if ((color.get(ref) ?? 0) === 0) {
+      const found = dfs(ref)
+      if (found) return found
+    }
+  }
+  return remainingRefs
+}
+
+function createTaskChain(state, op, ctx = {}) {
+  const rawTasks = Array.isArray(op.tasks) ? op.tasks : null
+  if (!rawTasks || rawTasks.length === 0 || rawTasks.length > MAX_CHAIN_TASKS) {
+    throw new OpError(`tasks must contain 1-${MAX_CHAIN_TASKS} tasks`, 'invalid_chain_tasks', 400, {
+      min: 1,
+      max: MAX_CHAIN_TASKS,
+    })
+  }
+  const nodes = []
+  const nodeByRef = new Map()
+  for (let index = 0; index < rawTasks.length; index += 1) {
+    const item = rawTasks[index]
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new OpError(`tasks[${index}] must be an object`, 'invalid_chain_tasks', 400, { index })
+    }
+    const ref = typeof item.ref === 'string' ? item.ref.trim() : ''
+    if (!CHAIN_REF_RE.test(ref)) {
+      throw new OpError(`Invalid chain ref "${item.ref ?? ''}" (expected /^\\$[a-zA-Z0-9_-]{1,32}$/)`, 'invalid_chain_ref', 400, {
+        index,
+        ref: item.ref ?? '',
+      })
+    }
+    if (nodeByRef.has(ref)) {
+      throw new OpError(`Duplicate chain ref "${ref}"`, 'duplicate_chain_ref', 400, { ref })
+    }
+    requireText(item.title, 'title', MAX_TITLE_LEN)
+    const priority = item.priority === undefined ? 'none' : item.priority
+    if (!PRIORITIES.includes(priority)) {
+      throw new OpError(`Invalid priority "${priority}"`, 'invalid_priority', 400, { ref, priority })
+    }
+    normalizeDueAt(item.dueAt)
+    const node = { ref, index, item, intraDeps: [], externalDepIds: [] }
+    nodes.push(node)
+    nodeByRef.set(ref, node)
+  }
+
+  for (const node of nodes) {
+    const rawDeps = node.item.dependsOn
+    if (rawDeps === undefined || rawDeps === null) continue
+    if (!Array.isArray(rawDeps)) {
+      throw new OpError(`dependsOn for "${node.ref}" must be an array of task IDs, identifiers, or chain $refs`, 'invalid_depends_on', 400, {
+        ref: node.ref,
+      })
+    }
+    for (const raw of rawDeps) {
+      if (typeof raw !== 'string' || !raw.trim()) {
+        throw new OpError(`Each item in dependsOn for "${node.ref}" must be a non-empty task ID, identifier, or chain $ref`, 'invalid_depends_on', 400, {
+          ref: node.ref,
+        })
+      }
+      const token = raw.trim()
+      if (token.startsWith('$')) {
+        if (token === node.ref) {
+          throw new OpError(`Task "${node.ref}" cannot depend on itself`, 'self_dependency', 400, {
+            ref: node.ref,
+          })
+        }
+        if (!nodeByRef.has(token)) {
+          throw new OpError(`Unknown chain ref "${token}" in dependsOn of "${node.ref}"`, 'unknown_chain_ref', 400, {
+            ref: node.ref,
+            unknownRef: token,
+          })
+        }
+        if (!node.intraDeps.includes(token)) node.intraDeps.push(token)
+      } else {
+        const hit = resolveTask(state, token)
+        if (!hit) {
+          throw new OpError(`Dependency task "${token}" not found`, 'dependency_not_found', 404, {
+            ref: node.ref,
+            depRef: token,
+          })
+        }
+        if (!node.externalDepIds.includes(hit.id)) node.externalDepIds.push(hit.id)
+      }
+      if (node.intraDeps.length + node.externalDepIds.length > MAX_DEPENDS_ON_PER_TASK) {
+        throw new OpError(`At most ${MAX_DEPENDS_ON_PER_TASK} dependencies allowed per task`, 'max_dependencies', 400, {
+          ref: node.ref,
+          limit: MAX_DEPENDS_ON_PER_TASK,
+        })
+      }
+    }
+  }
+
+  const inDegree = new Map()
+  const dependents = new Map()
+  const intraDepsByRef = new Map()
+  for (const node of nodes) {
+    inDegree.set(node.ref, node.intraDeps.length)
+    dependents.set(node.ref, [])
+    intraDepsByRef.set(node.ref, node.intraDeps)
+  }
+  for (const node of nodes) {
+    for (const depRef of node.intraDeps) {
+      dependents.get(depRef).push(node.ref)
+    }
+  }
+
+  const ready = nodes.filter(n => inDegree.get(n.ref) === 0).map(n => n.ref)
+  const topoOrder = []
+  while (ready.length > 0) {
+    ready.sort((a, b) => nodeByRef.get(a).index - nodeByRef.get(b).index)
+    const ref = ready.shift()
+    topoOrder.push(ref)
+    for (const nextRef of dependents.get(ref)) {
+      const nextDeg = inDegree.get(nextRef) - 1
+      inDegree.set(nextRef, nextDeg)
+      if (nextDeg === 0) ready.push(nextRef)
+    }
+  }
+  if (topoOrder.length !== nodes.length) {
+    const remainingRefs = nodes.filter(n => (inDegree.get(n.ref) ?? 0) > 0).map(n => n.ref)
+    const cycle = findChainCycle(remainingRefs, intraDepsByRef)
+    throw new OpError(`Dependency cycle detected: ${cycle.join(' -> ')}`, 'dependency_cycle', 400, {
+      cycle,
+    })
+  }
+
+  const rootRefs = topoOrder.filter(ref => nodeByRef.get(ref).intraDeps.length === 0)
+  const terminalRefs = topoOrder.filter(ref => dependents.get(ref).length === 0)
+
+  let working = state
+  const refToTask = new Map()
+  const created = []
+  for (const ref of topoOrder) {
+    const node = nodeByRef.get(ref)
+    const item = node.item
+    const effectiveCwd = item.cwd ?? op.cwd ?? ctx.cwd
+    let project = resolveProject(working, item.projectId ?? item.project ?? op.projectId ?? op.project, effectiveCwd)
+    if (!project) {
+      if (effectiveCwd) {
+        const ensured = ensureWorkspaceProject(working, effectiveCwd)
+        working = ensured.state
+        project = ensured.project
+      } else {
+        project = working.projects[0]
+      }
+    }
+    const parentRef = item.parentTaskId ?? item.parent ?? op.parentTaskId ?? op.parent
+    let parent = null
+    if (parentRef !== undefined && parentRef !== null && String(parentRef).trim() !== '') {
+      parent = resolveTask(working, parentRef)
+      if (!parent) {
+        throw new OpError(`Parent task "${parentRef}" not found`, 'not_found', 404, { ref, parent: parentRef })
+      }
+      project = working.projects.find(p => p.id === parent.projectId) ?? project
+    }
+    const stageRef = item.statusId ?? item.stage ?? op.statusId ?? op.stage
+    const stage = (stageRef !== undefined && stageRef !== null && String(stageRef).trim() !== '')
+      ? resolveStage(working, project.id, stageRef)
+      : (stagesForProject(working, project.id).find(s => s.category === 'unstarted') ?? null)
+    if (!stage) {
+      throw new OpError(
+        stageRef ? `Stage "${stageRef}" not found in project scope` : 'No unstarted stage found in project scope',
+        'stage_not_in_project',
+        400,
+        { ref, projectId: project.id },
+      )
+    }
+    if (stage.category !== 'unstarted') {
+      throw new OpError(
+        `create_task_chain requires an unstarted stage (got "${stage.name}" in category "${stage.category}")`,
+        'invalid_chain_stage',
+        400,
+        { ref, stageId: stage.id, category: stage.category },
+      )
+    }
+    const resolvedDependsOn = [
+      ...node.externalDepIds,
+      ...node.intraDeps.map(depRef => refToTask.get(depRef).id),
+    ]
+    const res = createSingleTask(working, {
+      ...item,
+      projectId: project.id,
+      parentTaskId: parent ? parent.id : undefined,
+      statusId: stage.id,
+      cwd: item.cwd ?? op.cwd,
+      dependsOn: resolvedDependsOn,
+      sessionId: item.sessionId ?? op.sessionId,
+      sessionTitle: item.sessionTitle ?? (!item.sessionId || item.sessionId === op.sessionId ? op.sessionTitle : null),
+      autoCreateLabels: item.autoCreateLabels ?? op.autoCreateLabels,
+      setActiveSession: false,
+    }, ctx)
+    working = res.state
+    refToTask.set(ref, res.task)
+    created.push({
+      ref,
+      uid: res.task.id,
+      identifier: res.identifier,
+      title: res.task.title,
+      dependsOn: [...res.task.dependsOn],
+    })
+  }
+  return finalize(state, working, { created, rootRefs, terminalRefs, topoOrder })
+}
+
 function updateSingleTask(state, op, ctx = {}) {
   const now = ctx.now ?? Date.now()
   const ref = op.taskId ?? op.id ?? op.task
@@ -2571,6 +2854,9 @@ export function applyOp(state, op, ctx = {}) {
       }
       return finalize(state, working, { created })
     }
+    case 'create_task_chain': {
+      return createTaskChain(state, op, ctx)
+    }
     case 'update_task':
     case 'update':
     case 'move_task':
@@ -2939,6 +3225,9 @@ export function applyOp(state, op, ctx = {}) {
         version: existing.version + 1,
         updatedAt: now,
       }
+      const incomingDispatchMeta = normalizeSessionDispatchMeta(isRecord(op.dispatchMeta) ? op.dispatchMeta : op)
+      const preservedDispatchMeta = alreadyBoundToTask ? normalizeSessionDispatchMeta(prevLink) : {}
+      const mergedDispatchMeta = { ...preservedDispatchMeta, ...incomingDispatchMeta }
       const tasks = state.tasks.map(t => (t.id === existing.id ? updated : t))
       const sessionLinks = op.setActive === false
         ? state.sessionLinks
@@ -2949,6 +3238,7 @@ export function applyOp(state, op, ctx = {}) {
               boundSpecRev: nextBoundSpecRev,
               warnEmitted: nextWarnEmitted,
               updatedAt: now,
+              ...mergedDispatchMeta,
             },
           }
       return finalize(state, { ...state, tasks, sessionLinks }, { task: updated, identifier: taskIdentifier(state, updated) })
@@ -3002,6 +3292,7 @@ export function applyOp(state, op, ctx = {}) {
       const sessionLinks = {
         ...state.sessionLinks,
         [sessionId]: {
+          ...(existingLink ? normalizeSessionDispatchMeta(existingLink) : {}),
           activeTaskId: existingLink?.activeTaskId ?? task.id,
           boundSpecRev: nextBound,
           warnEmitted: false,
@@ -3016,6 +3307,26 @@ export function applyOp(state, op, ctx = {}) {
         publishedSpecRev: published,
         stale: nextBound < published,
       })
+    }
+    case 'set_session_dispatch_meta': {
+      const sessionId = isId(op.sessionId) ? op.sessionId : (isId(ctx.sessionId) ? ctx.sessionId : null)
+      if (!sessionId) throw new OpError('sessionId is required')
+      const existingLink = state.sessionLinks?.[sessionId]
+      if (!existingLink) return { state, result: { sessionId, updated: false } }
+      const incoming = normalizeSessionDispatchMeta(isRecord(op.dispatchMeta) ? op.dispatchMeta : op)
+      if (Object.keys(incoming).length === 0) return { state, result: { sessionId, updated: false } }
+      const nextLink = {
+        ...existingLink,
+        ...incoming,
+      }
+      if (JSON.stringify(nextLink) === JSON.stringify(existingLink)) {
+        return { state, result: { sessionId, updated: false } }
+      }
+      const sessionLinks = {
+        ...state.sessionLinks,
+        [sessionId]: nextLink,
+      }
+      return finalize(state, { ...state, sessionLinks }, { sessionId, updated: true })
     }
     case 'mark_stale_warned': {
       const sessionId = isId(op.sessionId) ? op.sessionId : (isId(ctx.sessionId) ? ctx.sessionId : null)
@@ -3628,7 +3939,8 @@ export function formatTaskSnapshot(state, task, { heading, tasksDir } = {}) {
   return lines.join('\n')
 }
 
-export function formatTaskPointers(state, { activeTask, mentionedTasks, tasksDir, omitCadenceRule = false } = {}) {
+export function formatTaskPointers(state, { activeTask, mentionedTasks, tasksDir, omitCadenceRule = false, grantTier = null, readOnly = false, hasBoardWrite = false } = {}) {
+  const isReadOnly = readOnly === true || grantTier === 'read_only'
   const rows = []
   const seen = new Set()
   const stageById = new Map(state.stages.map(s => [s.id, s]))
@@ -3660,24 +3972,36 @@ export function formatTaskPointers(state, { activeTask, mentionedTasks, tasksDir
       ]))
     }
     if (needsActiveSync(state, activeTask)) {
-      const stages = syncPolicyStages(state, activeTask)
-      const { waitingStageId, completedStageId, reviewStageId, completedStage } = stages
-      const policyAttrs = [
-        `task="${escapeXmlAttr(activeIdent)}"`,
-        waitingStageId ? `waiting-stage="${escapeXmlAttr(waitingStageId)}"` : null,
-        reviewStageId ? `review-stage="${escapeXmlAttr(reviewStageId)}"` : null,
-        completedStageId ? `completed-stage="${escapeXmlAttr(completedStageId)}"` : null,
-      ].filter(Boolean).join(' ')
-      const completedRef = formatStageRef(completedStage)
-      const subDirective = subtasks.length > 0
-        ? ` and mark each completed subtask done${completedRef ? ` (set stage to ${completedRef})` : ''}`
-        : ''
-      const stageRule = buildStageTransitionRule(stages)
-      const cadenceRule = omitCadenceRule
-        ? ''
-        : ' Prefer piggybacking board updates with your last substantive tool call; if a stage change is still pending before your final reply, update the card before replying rather than leaving it stale. Never spend an extra turn solely to inspect *.error.json.'
-      const policyText = `This session is bound to ${activeIdent}. Keep ${activeIdent} (stage, notes/evidences)${subDirective} in sync via task files or board_write as milestones complete and before ending your turn.${stageRule ? ` ${stageRule}` : ''}${cadenceRule}`
-      rows.push(`  <sync-policy ${policyAttrs}>${escapeXmlText(policyText)}</sync-policy>`)
+      if (isReadOnly) {
+        const policyAttrs = [
+          `task="${escapeXmlAttr(activeIdent)}"`,
+          'mode="read_only"',
+        ].join(' ')
+        const policyText = `This session is bound to ${activeIdent} in read-only mode (grantTier=read_only). Do not modify task files${hasBoardWrite ? ' or call board_write' : ''}; the host handles task stage transitions.`
+        rows.push(`  <sync-policy ${policyAttrs}>${escapeXmlText(policyText)}</sync-policy>`)
+      } else {
+        const stages = syncPolicyStages(state, activeTask)
+        const { waitingStageId, completedStageId, reviewStageId, completedStage } = stages
+        const policyAttrs = [
+          `task="${escapeXmlAttr(activeIdent)}"`,
+          waitingStageId ? `waiting-stage="${escapeXmlAttr(waitingStageId)}"` : null,
+          reviewStageId ? `review-stage="${escapeXmlAttr(reviewStageId)}"` : null,
+          completedStageId ? `completed-stage="${escapeXmlAttr(completedStageId)}"` : null,
+        ].filter(Boolean).join(' ')
+        const completedRef = formatStageRef(completedStage)
+        const subDirective = subtasks.length > 0
+          ? ` and mark each completed subtask done${completedRef ? ` (set stage to ${completedRef})` : ''}`
+          : ''
+        const stageRule = buildStageTransitionRule(stages)
+        const cadenceRule = omitCadenceRule
+          ? ''
+          : ' Prefer piggybacking board updates with your last substantive tool call; if a stage change is still pending before your final reply, update the card before replying rather than leaving it stale. Never spend an extra turn solely to inspect *.error.json.'
+        const writeTarget = tasksDir
+          ? (hasBoardWrite ? 'task files or board_write' : 'task files')
+          : 'board_write'
+        const policyText = `This session is bound to ${activeIdent}. Keep ${activeIdent} (stage, notes/evidences)${subDirective} in sync via ${writeTarget} as milestones complete and before ending your turn.${stageRule ? ` ${stageRule}` : ''}${cadenceRule}`
+        rows.push(`  <sync-policy ${policyAttrs}>${escapeXmlText(policyText)}</sync-policy>`)
+      }
     }
   }
   for (const task of (mentionedTasks ?? []).slice(0, MAX_CONTEXT_REFS)) {
@@ -3689,9 +4013,15 @@ export function formatTaskPointers(state, { activeTask, mentionedTasks, tasksDir
   return `<dsh-task-pointers>\n${rows.join('\n')}\n</dsh-task-pointers>`
 }
 
-export function formatMidTurnBindSyncNotice(state, task, { tasksDir = null, mode = 'bound' } = {}) {
+export function formatMidTurnBindSyncNotice(state, task, { tasksDir = null, mode = 'bound', grantTier = null, readOnly = false, hasBoardWrite = false } = {}) {
   if (!state || !task) return ''
+  const isReadOnly = readOnly === true || grantTier === 'read_only'
   const ident = taskIdentifier(state, task)
+  if (isReadOnly) {
+    const lead = `Task [${ident}] is bound to this session in read-only mode (grantTier=read_only). Do not modify task files${hasBoardWrite ? ' or call board_write' : ''}; the host handles task stage transitions.`
+    const pointers = formatTaskPointers(state, { activeTask: task, mentionedTasks: [], tasksDir, omitCadenceRule: true, grantTier, readOnly: true, hasBoardWrite })
+    return pointers ? `${lead}\n\n${pointers}` : lead
+  }
   const stageById = new Map(state.stages.map(s => [s.id, s]))
   const openSubs = sortedSubtasksOf(state, task.id).filter(sub => !isClosedCategory(stageById.get(sub.statusId)?.category))
   const subHint = openSubs.length > 0
@@ -3706,11 +4036,12 @@ export function formatMidTurnBindSyncNotice(state, task, { tasksDir = null, mode
   const lead = mode === 'subtasks'
     ? `Subtasks for bound task [${ident}] were updated while your previous turn was running. Review your previous reply and completed work, update [${ident}] (stage, notes/evidences if appropriate)${subHint}, then reply in one brief sentence without redoing the task.${stageHint}`
     : `Task [${ident}] was bound to this session while your previous turn was running. Review your previous reply and completed work, update [${ident}] (stage, notes/evidences if appropriate)${subHint}, then reply in one brief sentence without redoing the task.${stageHint}`
-  const pointers = formatTaskPointers(state, { activeTask: task, mentionedTasks: [], tasksDir, omitCadenceRule: true })
+  const pointers = formatTaskPointers(state, { activeTask: task, mentionedTasks: [], tasksDir, omitCadenceRule: true, hasBoardWrite })
   return pointers ? `${lead}\n\n${pointers}` : lead
 }
 
-export function formatPreStepContext(state, { activeTask, mentionedTasks, tasksDir, compact = false } = {}) {
+export function formatPreStepContext(state, { activeTask, mentionedTasks, tasksDir, compact = false, grantTier = null, readOnly = false, hasBoardRead = false, hasBoardWrite = false } = {}) {
+  const isReadOnly = readOnly === true || grantTier === 'read_only'
   const dedupedMentions = []
   const seen = new Set()
   if (activeTask) seen.add(activeTask.id)
@@ -3721,19 +4052,22 @@ export function formatPreStepContext(state, { activeTask, mentionedTasks, tasksD
   }
   if (!activeTask && dedupedMentions.length === 0) return null
   if (compact && tasksDir) {
-    return formatTaskPointers(state, { activeTask, mentionedTasks: dedupedMentions, tasksDir })
+    return formatTaskPointers(state, { activeTask, mentionedTasks: dedupedMentions, tasksDir, grantTier, readOnly: isReadOnly, hasBoardWrite })
   }
   const sections = []
   let bytes = 0
-  const activeSync = Boolean(activeTask && needsActiveSync(state, activeTask))
+  const activeSync = Boolean(activeTask && !isReadOnly && needsActiveSync(state, activeTask))
   const activeIdent = activeTask ? taskIdentifier(state, activeTask) : ''
-  const header = activeSync
-    ? (tasksDir
-        ? `DSH Task Board context for this session (bound to ${activeIdent}; update task stage, notes/evidences, and mark completed subtasks done via task files under ${tasksDir} or board_write):`
-        : `DSH Task Board context for this session (bound to ${activeIdent}; update task stage, notes/evidences, and mark completed subtasks done via board_read / board_write):`)
-    : (tasksDir
-        ? `Read-only DSH Task Board context for this session (edit task files under ${tasksDir} or use board_read / board_write):`
-        : 'Read-only DSH Task Board context for this session (use board_read / board_write to inspect or update):')
+  const activeBoardTools = [hasBoardRead ? 'board_read' : null, hasBoardWrite ? 'board_write' : null].filter(Boolean).join(' / ')
+  const header = isReadOnly
+    ? `Read-only DSH Task Board context for this session (${activeIdent ? `bound to ${activeIdent}; ` : ''}grantTier=read_only — do not modify task files${hasBoardWrite ? ' or call board_write' : ''}; inspect only via read${hasBoardRead ? ' or board_read' : ''}):`
+    : (activeSync
+        ? (tasksDir
+            ? `DSH Task Board context for this session (bound to ${activeIdent}; update task stage, notes/evidences, and mark completed subtasks done via task files under ${tasksDir}${hasBoardWrite ? ' or board_write' : ''}):`
+            : `DSH Task Board context for this session (bound to ${activeIdent}; update task stage, notes/evidences, and mark completed subtasks done via board_read / board_write):`)
+        : (tasksDir
+            ? `Read-only DSH Task Board context for this session (edit task files under ${tasksDir}${activeBoardTools ? ` or use ${activeBoardTools}` : ''}):`
+            : 'Read-only DSH Task Board context for this session (use board_read / board_write to inspect or update):'))
   bytes += Buffer.byteLength(header, 'utf8')
   if (activeTask) {
     const block = formatTaskSnapshot(state, activeTask, { heading: 'Bound task', tasksDir })
@@ -3751,12 +4085,12 @@ export function formatPreStepContext(state, { activeTask, mentionedTasks, tasksD
     bytes += b
   }
   if (sections.length === 0) {
-    return tasksDir ? formatTaskPointers(state, { activeTask, mentionedTasks: dedupedMentions, tasksDir }) : null
+    return tasksDir ? formatTaskPointers(state, { activeTask, mentionedTasks: dedupedMentions, tasksDir, grantTier, readOnly: isReadOnly, hasBoardWrite }) : null
   }
   const bodyText = sections.join('\n\n')
   const baseInlineText = `${header}\n\n${bodyText}`
   if (tasksDir && Buffer.byteLength(baseInlineText, 'utf8') > INLINE_CONTEXT_THRESHOLD_BYTES) {
-    return formatTaskPointers(state, { activeTask, mentionedTasks: dedupedMentions, tasksDir })
+    return formatTaskPointers(state, { activeTask, mentionedTasks: dedupedMentions, tasksDir, grantTier, readOnly: isReadOnly, hasBoardWrite })
   }
   const activeStageRule = activeSync ? buildStageTransitionRule(syncPolicyStages(state, activeTask)) : ''
   return activeStageRule ? `${header}\n${activeStageRule}\n\n${bodyText}` : baseInlineText

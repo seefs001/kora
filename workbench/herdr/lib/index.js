@@ -86,10 +86,10 @@ export function apply(ctx, config = {}) {
       emitClear(addr, 'seen')
     },
   })
-  const fsProjection = createHerdrFsProjection(coreClient, ctx.logger)
+  const fsProjection = createHerdrFsProjection(coreClient, ctx.logger, daemonPty)
   const disposeAgent = registerHerdrAgentIntegration(ctx, coreClient, fsProjection, daemonPty)
 
-  const onCoreEvent = (evt, snap) => {
+  const handleTerminalEvent = (evt, snap) => {
     const addr = typeof evt?.terminal === 'string' ? evt.terminal : ''
     if (!addr) return
     if (evt.type === 'removed' || evt.type === 'finished') {
@@ -120,7 +120,15 @@ export function apply(ctx, config = {}) {
     emitClear(addr, word || 'cleared')
   }
 
+  const onCoreEvent = (evt, snap) => {
+    handleTerminalEvent(evt, daemonPty.mergeSnapshot(snap ?? coreClient.getSnapshot()))
+  }
+  const onDaemonEvent = (evt) => {
+    handleTerminalEvent(evt, daemonPty.mergeSnapshot(coreClient.getSnapshot()))
+  }
+
   coreClient.on('event', onCoreEvent)
+  daemonPty.on('event', onDaemonEvent)
   coreClient.start()
   if (daemonPty.available) {
     void daemonPty.refresh().catch(() => {})
@@ -203,6 +211,7 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => () => {
     coreClient.off('event', onCoreEvent)
+    daemonPty.off('event', onDaemonEvent)
     activeAttention.clear()
     disposeAgent()
     fsProjection.dispose()

@@ -6,6 +6,8 @@ import {
   createEchoSuppressor,
   getDshHomeDir,
   hasNulByte,
+  registerPrefsSchemaFragment,
+  renderPrefsSchemaMd,
   writeFileAtomic,
 } from './dsh-fs.js'
 import { MAX_DESCRIPTION, RULE_MATCH_MODES, normalizeRulesList } from './smart-rules.js'
@@ -22,25 +24,17 @@ const MAX_NAME = 80
 const MAX_ID = 200
 const WATCH_DEBOUNCE_MS = 120
 const MAX_FILE_BYTES = 512 * 1024
-const TOP_ALLOWED_KEYS = ['groups']
+const TOP_ALLOWED_KEYS = ['rev', 'groups']
 const GROUP_ALLOWED_KEYS = ['id', 'name', 'kind', 'description', 'autoAssign', 'ruleMatch', 'rules', 'sessionIds', 'pinned']
 const YAML_SPECIAL_START_RE = /^[-?:,[\]{}#&*!|>'"%@`~]/
 const YAML_BOOL_NULL_RE = /^(?:true|false|null|yes|no|on|off|~|\.inf|-\.inf|\.nan)$/i
 const YAML_NUM_RE = /^[+-]?(?:0|[1-9]\d*|0x[0-9a-fA-F]+|0o[0-7]+)(?:\.\d+)?(?:[eE][+-]?\d+)?$/
 
-export const PREFS_SCHEMA_MD = [
-  '# prefs/_SCHEMA.md (read-only)',
-  '',
-  'One plugin per file (never shared across plugins):',
-  '- `model-favorites.yaml` [rw, owner: dsh-model-favorites] - `{ favorites: [{ provider, model }] }` (max 200)',
-  '- `session-groups.yaml` [rw, owner: dsh-session-groups] - `{ groups: [{ id, name (<=80), kind? (manual|smart), description? (<=200), autoAssign?, ruleMatch? (all|any), rules?, sessionIds, pinned }] }` (max 200 groups)',
-  '- `cheat-sheet.yaml` [rw, owner: dsh-cheat-sheet] - `{ pinned: ["skill-a", "skill-b"] }`',
-  '',
-  'Read-only mirrors (managed via Web UI / profile configEditor / dedicated tools, never edit on disk):',
-  '- `~/.dsh/ro/prefs/cheat-sheet-usage.json` - `{ counts, manualCounts, manualBackfilled }`',
-  '- `~/.dsh/ro/config/{service-tiers,model-efforts,bark-notify}.yaml`, `auto-review/*`, `pi-tools-defaults.json`',
-  '',
-].join('\n')
+export const SCHEMA_RW_ENTRY = '- `session-groups.yaml` [rw, owner: dsh-session-groups] - `{ rev?: <int>, groups: [{ id, name (<=80), kind? (manual|smart), description? (<=200), autoAssign?, ruleMatch? (all|any), rules?, sessionIds, pinned }] }` (max 200 groups)'
+
+export const PREFS_SCHEMA_MD = renderPrefsSchemaMd([
+  { id: MOUNT_ID, rwEntry: SCHEMA_RW_ENTRY },
+])
 
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 
@@ -63,10 +57,13 @@ function formatYamlString(value) {
   return str
 }
 
-export function serializeSessionGroupsYaml(groups) {
+export function serializeSessionGroupsYaml(groups, options = {}) {
   const list = Array.isArray(groups) ? groups : []
-  if (list.length === 0) return 'groups: []\n'
-  const lines = ['groups:']
+  const prefix = typeof options?.rev === 'number' && Number.isSafeInteger(options.rev) && options.rev >= 0
+    ? `rev: ${options.rev}\n`
+    : ''
+  if (list.length === 0) return `${prefix}groups: []\n`
+  const lines = prefix ? [`rev: ${options.rev}`, 'groups:'] : ['groups:']
   for (const g of list) {
     const isSmart = g.kind === 'smart'
     lines.push(`  - id: ${formatYamlString(g.id)}`)
@@ -677,7 +674,7 @@ function isValidId(value) {
     && !value.includes('\0') && !value.includes('\r') && !value.includes('\n')
 }
 
-export function validateSessionGroupsText(targetPath, rawText) {
+export function validateSessionGroupsText(targetPath, rawText, options = {}) {
   if (typeof rawText !== 'string') {
     return makeError(targetPath, 'invalid_yaml', {
       line: 1,
@@ -714,9 +711,32 @@ export function validateSessionGroupsText(targetPath, rawText) {
         field: key,
         got: data[key],
         allowed: TOP_ALLOWED_KEYS,
-        hint: `Only "groups" is allowed in ${FILE_NAME}.`,
+        hint: `Only ${TOP_ALLOWED_KEYS.join(', ')} are allowed in ${FILE_NAME}.`,
       })
     }
+  }
+  let parsedRev
+  if (Object.hasOwn(data, 'rev') && data.rev !== null && data.rev !== undefined) {
+    if (typeof data.rev !== 'number' || !Number.isSafeInteger(data.rev) || data.rev < 0) {
+      return makeError(targetPath, 'invalid_field', {
+        line: lineByKey.get('rev'),
+        field: 'rev',
+        got: data.rev,
+        allowed: ['non-negative integer'],
+        hint: 'rev must be a non-negative integer.',
+      })
+    }
+    if (typeof options?.expectedRev === 'number' && Number.isSafeInteger(options.expectedRev) && data.rev !== options.expectedRev) {
+      return makeError(targetPath, 'rev_conflict', {
+        line: lineByKey.get('rev'),
+        field: 'rev',
+        got: data.rev,
+        currentRev: options.expectedRev,
+        allowed: [options.expectedRev],
+        hint: `Revision conflict: expected rev ${options.expectedRev}, got ${data.rev}. Re-read ${FILE_NAME} and retry with rev: ${options.expectedRev}.`,
+      })
+    }
+    parsedRev = data.rev
   }
   if (!Object.hasOwn(data, 'groups')) {
     return makeError(targetPath, 'missing_field', {
@@ -1034,13 +1054,20 @@ export function validateSessionGroupsText(targetPath, rawText) {
     })
   }
 
-  const normalizedText = serializeSessionGroupsYaml(groups)
+  const normalizedRev = typeof options?.nextRev === 'number' && Number.isSafeInteger(options.nextRev)
+    ? options.nextRev
+    : parsedRev
+  const normalizedText = serializeSessionGroupsYaml(groups, normalizedRev !== undefined ? { rev: normalizedRev } : undefined)
   return {
     ok: true,
     canonicalPath: targetPath,
     normalizedText,
     meta: { groups },
-    receipt: { count: groups.length },
+    expectedRev: parsedRev,
+    receipt: {
+      count: groups.length,
+      ...(normalizedRev !== undefined ? { rev: normalizedRev } : {}),
+    },
   }
 }
 
@@ -1063,6 +1090,7 @@ export function createSessionGroupsFsStore({
   let watcher = null
   let watchTimer = null
   let unregisterMount = null
+  let unregisterSchema = null
 
   const errorSidecarPath = () => join(canonicalPrefsDir, ERROR_FILE_NAME)
 
@@ -1077,8 +1105,8 @@ export function createSessionGroupsFsStore({
     await unlink(target).catch(() => {})
   }
 
-  const writeYaml = async groups => {
-    const text = serializeSessionGroupsYaml(groups)
+  const writeYaml = async (groups, rev = mountRev) => {
+    const text = serializeSessionGroupsYaml(groups, { rev })
     await writeFileAtomic(canonicalFilePath, text, { echoSuppressor, skipIfUnchanged: true })
     return text
   }
@@ -1091,28 +1119,29 @@ export function createSessionGroupsFsStore({
     } catch (error) {
       if (error?.code === 'ENOENT') {
         const current = getState?.() ?? { version: 1, groups: [] }
-        await writeFileAtomic(canonicalFilePath, serializeSessionGroupsYaml(current.groups), { echoSuppressor })
+        await writeFileAtomic(canonicalFilePath, serializeSessionGroupsYaml(current.groups, { rev: mountRev }), { echoSuppressor })
         await clearErrorSidecar()
       }
       return
     }
     if (echoSuppressor.isEcho(canonicalFilePath, text)) return
     const current = getState?.() ?? { version: 1, groups: [] }
-    if (text === serializeSessionGroupsYaml(current.groups)) {
+    if (text === serializeSessionGroupsYaml(current.groups, { rev: mountRev })) {
       await clearErrorSidecar()
       return
     }
-    const validation = validateSessionGroupsText(canonicalFilePath, text)
+    const validation = validateSessionGroupsText(canonicalFilePath, text, { expectedRev: mountRev, nextRev: mountRev + 1 })
     if (!validation.ok) {
       await writeErrorSidecar(validation.error)
       return
     }
     await clearErrorSidecar()
     const nextGroups = validation.meta.groups
-    await writeFileAtomic(canonicalFilePath, validation.normalizedText, { echoSuppressor, skipIfUnchanged: true })
+    const nextRev = ++mountRev
+    await writeFileAtomic(canonicalFilePath, serializeSessionGroupsYaml(nextGroups, { rev: nextRev }), { echoSuppressor, skipIfUnchanged: true })
     if (!groupsEqual(current.groups, nextGroups)) {
       await applyExternalState?.({ version: 1, groups: nextGroups }, {
-        rev: ++mountRev,
+        rev: nextRev,
         path: canonicalFilePath,
       })
     }
@@ -1170,7 +1199,10 @@ export function createSessionGroupsFsStore({
         hint: `Only ${FILE_NAME} is writable under ${MOUNT_ID}.`,
       })
     }
-    const result = validateSessionGroupsText(canonicalFilePath, input?.afterText)
+    const result = validateSessionGroupsText(canonicalFilePath, input?.afterText, {
+      expectedRev: mountRev,
+      nextRev: mountRev + 1,
+    })
     if (result.ok && typeof result.normalizedText === 'string') {
       echoSuppressor.record(canonicalFilePath, result.normalizedText)
     }
@@ -1187,26 +1219,43 @@ export function createSessionGroupsFsStore({
         hint: `Only ${FILE_NAME} is writable under ${MOUNT_ID}.`,
       })
     }
-    let meta = input?.validation?.meta ?? input?.result?.meta ?? null
-    let receipt = input?.validation?.receipt ?? input?.result?.receipt ?? null
+    const prevalidated = input?.validation ?? input?.result ?? null
+    let meta = prevalidated?.meta ?? null
+    let receipt = prevalidated?.receipt ?? null
+    let expectedRev = prevalidated ? prevalidated.expectedRev : undefined
     if (!meta) {
-      const checked = validateSessionGroupsText(canonicalFilePath, input?.afterText)
+      const checked = validateSessionGroupsText(canonicalFilePath, input?.afterText, {
+        expectedRev: mountRev,
+        nextRev: mountRev + 1,
+      })
       if (!checked.ok) return checked
       meta = checked.meta
       receipt = checked.receipt
+      expectedRev = checked.expectedRev
+    } else if (typeof expectedRev === 'number' && expectedRev !== mountRev) {
+      return makeError(canonicalFilePath, 'rev_conflict', {
+        field: 'rev',
+        got: expectedRev,
+        currentRev: mountRev,
+        allowed: [mountRev],
+        hint: `Revision conflict: expected rev ${mountRev}, got ${expectedRev}. Re-read ${FILE_NAME} and retry with rev: ${mountRev}.`,
+      })
     }
+    const nextRev = ++mountRev
+    const canonicalText = serializeSessionGroupsYaml(meta.groups, { rev: nextRev })
     if (typeof input?.afterText === 'string') {
       echoSuppressor.record(canonicalFilePath, input.afterText)
     }
+    await writeFileAtomic(canonicalFilePath, canonicalText, { echoSuppressor, skipIfUnchanged: true })
     await clearErrorSidecar()
     const current = getState?.() ?? { version: 1, groups: [] }
     if (!groupsEqual(current.groups, meta.groups)) {
       await applyExternalState?.({ version: 1, groups: meta.groups }, {
-        rev: ++mountRev,
+        rev: nextRev,
         path: canonicalFilePath,
       })
     }
-    return { ok: true, receipt: receipt ?? { count: meta.groups.length } }
+    return { ok: true, receipt: { ...(receipt ?? { count: meta.groups.length }), rev: nextRev } }
   })
 
   const init = async domainState => {
@@ -1217,12 +1266,17 @@ export function createSessionGroupsFsStore({
     if (closed) return domainState
 
     const schemaPath = await assertRealpathWithin(canonicalPrefsDir, join(canonicalPrefsDir, SCHEMA_FILE_NAME))
-    await writeFileAtomic(schemaPath, PREFS_SCHEMA_MD, {
-      readOnly: true,
-      skipIfUnchanged: true,
+    unregisterSchema = await registerPrefsSchemaFragment({
+      prefsDir: canonicalPrefsDir,
+      id: MOUNT_ID,
+      rwEntry: SCHEMA_RW_ENTRY,
       echoSuppressor,
     })
-    if (closed) return domainState
+    if (closed) {
+      unregisterSchema?.()
+      unregisterSchema = null
+      return domainState
+    }
 
     const migratedPath = await assertRealpathWithin(canonicalPrefsDir, join(canonicalPrefsDir, MIGRATED_FILE_NAME))
     let hasMigratedMarker = false
@@ -1281,7 +1335,8 @@ export function createSessionGroupsFsStore({
       }
       for (const g of domainGroups) pushGroup(g)
 
-      await writeFileAtomic(canonicalFilePath, serializeSessionGroupsYaml(merged), { echoSuppressor })
+      const initialRev = Math.max(1, mountRev + 1)
+      await writeFileAtomic(canonicalFilePath, serializeSessionGroupsYaml(merged, { rev: initialRev }), { echoSuppressor })
       const verifyText = await readFile(canonicalFilePath, 'utf8')
       const verify = validateSessionGroupsText(canonicalFilePath, verifyText)
       if (!verify.ok) {
@@ -1296,28 +1351,35 @@ export function createSessionGroupsFsStore({
       await writeFileAtomic(migratedPath, marker, { readOnly: true, echoSuppressor })
       await clearErrorSidecar()
       resolvedGroups = verify.meta.groups
+      mountRev = initialRev
     } else if (diskText !== null) {
       const diskCheck = validateSessionGroupsText(canonicalFilePath, diskText)
       if (diskCheck.ok) {
+        const initialRev = typeof diskCheck.expectedRev === 'number' && diskCheck.expectedRev > 0
+          ? diskCheck.expectedRev
+          : Math.max(1, mountRev + 1)
         await clearErrorSidecar()
-        await writeFileAtomic(canonicalFilePath, diskCheck.normalizedText, {
+        await writeFileAtomic(canonicalFilePath, serializeSessionGroupsYaml(diskCheck.meta.groups, { rev: initialRev }), {
           echoSuppressor,
           skipIfUnchanged: true,
         })
         resolvedGroups = diskCheck.meta.groups
+        mountRev = initialRev
       } else {
         await writeErrorSidecar(diskCheck.error)
         resolvedGroups = domainGroups
+        mountRev = Math.max(1, mountRev + 1)
       }
     } else {
+      const initialRev = Math.max(1, mountRev + 1)
       resolvedGroups = hasMigratedMarker ? [] : domainGroups
-      await writeFileAtomic(canonicalFilePath, serializeSessionGroupsYaml(resolvedGroups), { echoSuppressor })
+      await writeFileAtomic(canonicalFilePath, serializeSessionGroupsYaml(resolvedGroups, { rev: initialRev }), { echoSuppressor })
       await clearErrorSidecar()
+      mountRev = initialRev
     }
 
     if (closed) return { version: 1, groups: resolvedGroups }
     initialized = true
-    mountRev += 1
 
     if (bus && typeof bus.registerMount === 'function') {
       unregisterMount = bus.registerMount({
@@ -1338,9 +1400,9 @@ export function createSessionGroupsFsStore({
             if (!check.ok) {
               throw new Error(check.error?.hint || `Invalid ${FILE_NAME} content in restore`)
             }
-            await writeFileAtomic(canonicalFilePath, file.content, { echoSuppressor })
-            await clearErrorSidecar()
             mountRev += 1
+            await writeFileAtomic(canonicalFilePath, serializeSessionGroupsYaml(check.meta.groups, { rev: mountRev }), { echoSuppressor })
+            await clearErrorSidecar()
             await enqueue(() => applyExternalState({ version: 1, groups: check.meta.groups }, { rev: mountRev, path: canonicalFilePath }))
           }
         },
@@ -1353,9 +1415,10 @@ export function createSessionGroupsFsStore({
 
   const syncToDisk = async nextState => {
     if (closed || !initialized) return
-    await writeYaml(nextState.groups)
+    mountRev += 1
+    await writeYaml(nextState.groups, mountRev)
     await clearErrorSidecar()
-    bus?.emitChange?.({ mount: MOUNT_ID, rev: ++mountRev, path: canonicalFilePath })
+    bus?.emitChange?.({ mount: MOUNT_ID, rev: mountRev, path: canonicalFilePath })
   }
 
   const dispose = () => {
@@ -1371,6 +1434,10 @@ export function createSessionGroupsFsStore({
     if (unregisterMount) {
       try { unregisterMount() } catch {}
       unregisterMount = null
+    }
+    if (unregisterSchema) {
+      try { unregisterSchema() } catch {}
+      unregisterSchema = null
     }
     echoSuppressor.clear()
   }

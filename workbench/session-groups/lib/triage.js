@@ -477,14 +477,55 @@ export function createTriageService(ctx, { initialConfig, getGroups, applyManual
     return { settings }
   }
 
-  const recordManualChanges = async ({ added = [], removed = [], deletedGroupIds = [] }) => {
+  const recordManualChanges = async ({ added = [], moved = [], removed = [], deletedGroupIds = [] }) => {
     await mutateDomain(async domain => {
       const triageTable = domain.table('triage')
       const sugTable = domain.table('suggestions')
       const now = Date.now()
 
-      for (const sid of added) {
+      // Normalize any legacy caller that places a moved session in both added and removed
+      const movedList = [...moved]
+      const movedSids = new Set(movedList.map(m => m?.sessionId).filter(Boolean))
+      const addedSet = new Set(added.filter(sid => typeof sid === 'string' && sid && !movedSids.has(sid)))
+      const pureRemoved = []
+      for (const item of removed) {
+        const sid = typeof item === 'string' ? item : item?.sessionId
+        const fromGroupId = typeof item === 'object' ? item?.fromGroupId : ''
+        if (!sid || movedSids.has(sid)) continue
+        if (addedSet.has(sid)) {
+          addedSet.delete(sid)
+          movedSids.add(sid)
+          movedList.push({ sessionId: sid, fromGroupId })
+        } else {
+          pureRemoved.push({ sessionId: sid, fromGroupId })
+        }
+      }
+
+      for (const item of movedList) {
+        const sid = item?.sessionId
+        const fromGroupId = item?.fromGroupId ?? ''
         if (typeof sid !== 'string' || !sid) continue
+        const prev = triageTable.get(sid)
+        const rejected = new Set(prev?.rejectedGroupIds ?? [])
+        if (fromGroupId && (prev?.origin === 'ai' || prev?.assignedGroupId === fromGroupId)) {
+          rejected.add(fromGroupId)
+        }
+        await putTriage(triageTable, sid, {
+          sessionId: sid,
+          contentFingerprint: prev?.contentFingerprint ?? '',
+          groupsFingerprint: prev?.groupsFingerprint ?? '',
+          classifiedAt: prev?.classifiedAt ?? now,
+          origin: 'manual',
+          manualLocked: true,
+          assignedGroupId: '',
+          reason: '',
+          confidence: 0,
+          rejectedGroupIds: [...rejected].slice(-20),
+        })
+        if (sugMeta.has(sid) || sugTable.get(sid)) await deleteSug(sugTable, sid)
+      }
+
+      for (const sid of addedSet) {
         const prev = triageTable.get(sid)
         await putTriage(triageTable, sid, {
           sessionId: sid,
@@ -501,10 +542,7 @@ export function createTriageService(ctx, { initialConfig, getGroups, applyManual
         if (sugMeta.has(sid) || sugTable.get(sid)) await deleteSug(sugTable, sid)
       }
 
-      for (const item of removed) {
-        const sid = typeof item === 'string' ? item : item?.sessionId
-        const fromGroupId = typeof item === 'object' ? item?.fromGroupId : ''
-        if (!sid) continue
+      for (const { sessionId: sid, fromGroupId } of pureRemoved) {
         const prev = triageTable.get(sid)
         const rejected = new Set(prev?.rejectedGroupIds ?? [])
         if (fromGroupId && (prev?.origin === 'ai' || prev?.assignedGroupId === fromGroupId)) {
@@ -568,6 +606,7 @@ export function createTriageService(ctx, { initialConfig, getGroups, applyManual
       const requestedSet = Array.isArray(sessionIds) && sessionIds.length > 0 ? new Set(sessionIds) : null
       const candidates = sessions
         .filter(s => s && !s.blank && s.origin !== 'subagent' && !groupedIds.has(s.id))
+        .filter(s => !triageTable.get(s.id)?.manualLocked)
         .filter(s => !requestedSet || requestedSet.has(s.id))
         .toSorted((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
         .slice(0, MAX_BATCH_SESSIONS)
@@ -589,14 +628,18 @@ export function createTriageService(ctx, { initialConfig, getGroups, applyManual
         signal,
       })
 
-      const validGroupIds = new Set(manualGroups.map(g => g.id))
+      const latestGroups = getGroups()
+      const latestManualGroups = latestGroups.filter(g => g.kind !== 'smart')
+      const validGroupIds = new Set(latestManualGroups.map(g => g.id))
+      const latestGroupedIds = new Set()
+      for (const g of latestManualGroups) for (const id of g.sessionIds) latestGroupedIds.add(id)
       const digestBySid = new Map(digests.map(d => [d.card.sessionId, d]))
       const now = Date.now()
       const cleanSuggestions = []
 
       for (const item of decisions) {
         const sid = typeof item?.sessionId === 'string' ? item.sessionId.trim() : ''
-        if (!sid || !digestBySid.has(sid) || groupedIds.has(sid)) continue
+        if (!sid || !digestBySid.has(sid) || latestGroupedIds.has(sid)) continue
         const targetGroupId = typeof item.targetGroupId === 'string' && validGroupIds.has(item.targetGroupId.trim())
           ? item.targetGroupId.trim()
           : ''
@@ -605,6 +648,7 @@ export function createTriageService(ctx, { initialConfig, getGroups, applyManual
           : ''
         if (!targetGroupId && !proposedGroupName) continue
         const prev = triageTable.get(sid)
+        if (prev?.manualLocked) continue
         if (targetGroupId && prev?.rejectedGroupIds?.includes(targetGroupId)) continue
         const rawConf = item.confidence
         const parsedConf = typeof rawConf === 'number'
@@ -635,15 +679,27 @@ export function createTriageService(ctx, { initialConfig, getGroups, applyManual
       }
       const finalSuggestions = cleanSuggestions.filter(s => !s.proposedGroupName || (proposedCounts.get(s.proposedGroupName) ?? 0) >= 2)
 
+      const committedSuggestions = []
       await mutateDomain(async dom => {
+        const liveGroups = getGroups().filter(g => g.kind !== 'smart')
+        const liveValidGroupIds = new Set(liveGroups.map(g => g.id))
+        const liveGroupedIds = new Set()
+        for (const g of liveGroups) for (const id of g.sessionIds) liveGroupedIds.add(id)
+        const liveTriage = dom.table('triage')
         const sugTable = dom.table('suggestions')
         for (const sug of finalSuggestions) {
+          if (liveGroupedIds.has(sug.sessionId)) continue
+          if (sug.targetGroupId && !liveValidGroupIds.has(sug.targetGroupId)) continue
+          const rec = liveTriage.get(sug.sessionId)
+          if (rec?.manualLocked) continue
+          if (sug.targetGroupId && rec?.rejectedGroupIds?.includes(sug.targetGroupId)) continue
           await putSug(sugTable, sug.sessionId, sug)
+          committedSuggestions.push(sug)
         }
         await trimTable(sugTable, sugMeta, MAX_SUGGESTIONS, 'createdAt')
       })
       onStateChange?.()
-      return { suggestions: finalSuggestions, analyzedCount: candidates.length }
+      return { suggestions: committedSuggestions, analyzedCount: candidates.length }
     })()
 
     activeTasks.add(task)
