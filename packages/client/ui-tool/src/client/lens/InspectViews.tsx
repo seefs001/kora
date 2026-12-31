@@ -423,7 +423,7 @@ export function GithubFetchRow(props: GithubFetchRowProps): ReactElement {
 
   const preparing = phase === 'preparing'
   const state = preparing ? 'running' : callState(block)
-  const { raw, args } = preparing ? { raw: '', args: undefined } : parseArgs(block)
+  const { raw, args } = preparing ? { raw: '', args: null } : parseArgs(block)
   const argObj = isRecord(args) ? args : null
   const output = preparing ? null : resultText(block)
   const payload = preparing ? null : parseJsonObject(output)
@@ -594,7 +594,7 @@ export function PaseoSyncRow(props: PaseoSyncRowProps): ReactElement {
 
   const preparing = phase === 'preparing'
   const rawState = preparing ? 'running' : callState(block)
-  const { raw, args } = preparing ? { raw: '', args: undefined } : parseArgs(block)
+  const { raw, args } = preparing ? { raw: '', args: null } : parseArgs(block)
   const argObj = isRecord(args) ? args : null
   const output = preparing ? null : resultText(block)
   const payload = preparing ? null : parseJsonObject(output)

@@ -432,7 +432,7 @@ export function resolvePanelAction(
     title: actionTitle,
     run: () => {
       const currentLayout = ctx.get('layout')
-      if (currentLayout === undefined) return
+      if (currentLayout?.navigatePanel === undefined) return
       const params = spec.payload(panelTarget, sessionId)
       const navOptions = params !== null ? { params } : undefined
       void currentLayout.navigatePanel(panelId, navOptions).catch((error: unknown) => {

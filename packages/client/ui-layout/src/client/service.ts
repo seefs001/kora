@@ -85,7 +85,7 @@ export interface ILayout {
    * @param navigator - callback executed when {@link navigatePanel} targets this panel.
    * @returns disposer that unregisters this handler.
    */
-  registerPanelNavigator(panelId: string, navigator: PanelNavigator): () => void
+  registerPanelNavigator?(panelId: string, navigator: PanelNavigator): () => void
   /**
    * Navigate to a panel by id, delegating to a registered {@link PanelNavigator} when present
    * or falling back to {@link selectPanel} for registered main panels.
@@ -93,7 +93,7 @@ export interface ILayout {
    * @param options - optional sub-route and structured parameters.
    * @returns whether a navigator or main panel handled the request.
    */
-  navigatePanel(
+  navigatePanel?(
     panelId: string,
     options?: { readonly route?: string; readonly params?: Readonly<Record<string, unknown>> },
   ): Promise<PanelNavigationResult>

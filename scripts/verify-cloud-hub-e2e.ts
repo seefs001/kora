@@ -2320,6 +2320,7 @@ async function runE2e4a(ctx: ScenarioContext): Promise<Readonly<Record<string, u
       await createDirectAttachBridge(missingKeyChannel.port2, {
         ticket: tamperedSigTicket,
         socketPath: profilePaths.controlSocketPath,
+        hubEd25519PubHex: '',
       })
     } catch (error: unknown) {
       missingKeyRejected = error instanceof Error && error.message.toLowerCase().includes('public')

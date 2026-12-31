@@ -31,7 +31,7 @@ export interface WebApp {
    * Report whether macOS idle-sleep prevention (`caffeinate -i -w`) is currently active.
    * @returns true when the idle-sleep guard process is alive.
    */
-  isKeepAwakeActive(): boolean
+  isKeepAwakeActive?(): boolean
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -64,7 +64,7 @@ export interface Config {
    * Prevent macOS idle sleep (`caffeinate -i -w <pid>`) while the Web Host runs,
    * without forcing the display awake. No-op on non-macOS platforms.
    */
-  keepAwake: boolean
+  keepAwake?: boolean
   /**
    * Canonical HTTP(S) root to advertise in the printed and opened URL,
    * `DSH_WEB_URL`, and `webApp.getAdvertisedUrl()`, which supplies the Web GUI
@@ -217,7 +217,7 @@ export function apply(ctx: Context, config: Config): void {
   /** The advertised root: the canonical `publicUrl`, or the listener's own origin. */
   const appRootUrl = (): string => publicUrl ?? ctx.webServer.getOrigin()
   let keepAwakeChild: ChildProcess | undefined
-  if (config.keepAwake && process.platform === 'darwin') {
+  if (config.keepAwake !== false && process.platform === 'darwin') {
     ctx.effect(() => {
       const child = spawn('/usr/bin/caffeinate', ['-i', '-w', String(process.pid)], {
         stdio: 'ignore',
