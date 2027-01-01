@@ -39,9 +39,9 @@ window.__ModuleLoader__.load({
         inbH: 'Send to the desk chat for triage, or mark read.',
         kAt: 'Attention',
         kRn: 'Running',
-        kRt: 'Review & follow-up',
-        revReady: 'Ready to review',
-        revVerify: 'Needs verification',
+        kRt: 'To confirm',
+        revReady: 'Result check',
+        revVerify: 'Needs check',
         revOpen: 'Review output',
         revAsk: 'Follow up',
         revBlocked: 'Verification blocked',
@@ -407,7 +407,7 @@ window.__ModuleLoader__.load({
       zh: {
         empT: '当前席位一切正常',
         relayAck: '标为已读', relayFailed: '转发失败，请查看会话', relayDenied: '转发因权限不足停止',
-        receiptMissing: '缺少卡片回执', receiptUnknown: '卡片回执待核实', receiptPresent: '卡片已回执', receiptNotRequired: '只读免回执',
+        receiptMissing: '缺少卡片回执', receiptUnknown: '卡片回执待确认', receiptPresent: '卡片已回执', receiptNotRequired: '只读免回执',
         workerError: '工人执行出错', verifyBlocked: '验证受阻，请核实后再试',
         relayMetrics: '工人回合结束后耗时（P90）', relayConsumed: '移出未读', relayDelivered: '收件箱展示', relayConfirmed: '标为已读',
         empH: '没有阻塞任务、运行中会话或待读动态。',
@@ -427,11 +427,11 @@ window.__ModuleLoader__.load({
         dkDmA: '全部标为已读',
         inbT: '待读动态',
         inbH: '紧急异常已置顶，可发给总控对话汇总决策，或直接标为已读。',
-        kAt: '待处理',
+        kAt: '等你处理',
         kRn: '执行中',
-        kRt: '验收与跟进',
-        revReady: '可验收',
-        revVerify: '待核实',
+        kRt: '待确认',
+        revReady: '结果确认',
+        revVerify: '疑问核对',
         revOpen: '查看产出',
         revAsk: '继续跟进',
         revBlocked: '验证受阻',
@@ -908,13 +908,28 @@ window.__ModuleLoader__.load({
         IconCopyOutlineRegular, IconPauseOutlineRegular, IconPlayOutlineRegular, IconRightUpOutlineRegular,
         useLocaleRev, useSlice, useRowContextMenu, findViewById, deskBoardTarget,
         setSnap, refresh, fetchJson, loadModelCatalog, enterActivePanel, toastOk, toastErr,
-        openSession, navigatePanel,
+        openSession, navigatePanel, openBoardTask,
         openDeskChat, triggerShift, syncInbox, triggerRetro, togglePauseDesk,
       } = api
+      const syncAfterMutation = api.syncAfterMutation ?? (() => refresh())
+      const stopChain = api.stopChain ?? (() => Promise.resolve(null))
+      const resumeChain = api.resumeChain ?? (() => Promise.resolve(null))
+      const clearEndedChains = api.clearEndedChains ?? (() => Promise.resolve(null))
       const t = key => {
         const v = tPage(key)
         return v === key ? tCore(key) : v
       }
+      const chainsMod = api.chainsMod ?? (() => {
+        if (typeof require.syncChunk === 'function') {
+          try { return require.syncChunk('./client.chains.js') ?? null } catch {}
+        }
+        return null
+      })()
+      const chainViews = typeof chainsMod?.createChainViews === 'function'
+        ? chainsMod.createChainViews({ t, tf, trLookup, stopChain, resumeChain, clearEndedChains })
+        : null
+      const ChainList = chainViews?.ChainList ?? (() => null)
+      const partitionChains = chainViews?.partitionChains ?? ((list = []) => ({ active: [], halted: [], paused: [], ended: list, main: [], collapsedEnded: list }))
       const btn = (p, ...c) => h(Button, { size: 'sm', ...p }, ...c)
       let cachedCatalog = null
 
@@ -1043,7 +1058,7 @@ window.__ModuleLoader__.load({
           await fetchJson('/chief-of-staff/consume-inbox', { method: 'POST', body: {
             deskId, ids: [id], dismiss: true, acknowledge: true,
           } })
-          await refresh()
+          await syncAfterMutation(deskId)
         } catch (err) { toastErr(err) }
       }
 
@@ -1062,45 +1077,8 @@ window.__ModuleLoader__.load({
       }
 
       function useRouterMode() {
-        const [mode, setMode] = React.useState(null)
-        React.useEffect(() => {
-          let alive = true
-          let unavailable = false
-          const load = () => {
-            if (unavailable || typeof fetch !== 'function') return
-            fetch('event-router/state', { headers: { accept: 'application/json' } })
-              .then(r => {
-                if (r.status === 404 || r.status === 405) { unavailable = true; return null }
-                return r.ok ? r.json() : null
-              })
-              .then(d => {
-                if (!alive) return
-                const next = d && (d.mode === 'quiet' || d.mode === 'freeze') ? d.mode : null
-                setMode(next)
-              })
-              .catch(() => { if (alive) setMode(null) })
-          }
-          load()
-          const id = setInterval(() => {
-            if (typeof document !== 'undefined' && document.hidden) return
-            load()
-          }, 30_000)
-          id?.unref?.()
-          const onVis = () => {
-            if (typeof document !== 'undefined' && !document.hidden) load()
-          }
-          if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-            document.addEventListener('visibilitychange', onVis)
-          }
-          return () => {
-            alive = false
-            clearInterval(id)
-            if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-              document.removeEventListener('visibilitychange', onVis)
-            }
-          }
-        }, [])
-        return mode
+        const mode = useSlice(s => s.routerMode)
+        return mode === 'quiet' || mode === 'freeze' ? mode : null
       }
 
       const openEventRouter = () => {
@@ -1342,7 +1320,7 @@ window.__ModuleLoader__.load({
               focusPrompt: focusPrompt.trim(), skillsHint,
             }
             const res = await fetchJson(useTpl ? '/chief-of-staff/templates' : '/chief-of-staff/desks', { method: 'POST', body })
-            await refresh()
+            await syncAfterMutation(null)
             toastOk(isEdit ? t('okSv') : tf(t, 'okCr', { name: res.desk?.name || name.trim() }))
             onSaved(res.desk?.id ?? desk?.id ?? null)
             onClose()
@@ -1359,7 +1337,7 @@ window.__ModuleLoader__.load({
           setBusy(true)
           try {
             await fetchJson('/chief-of-staff/desks', { method: 'POST', body: { action: 'delete', deskId: desk.id } })
-            await refresh()
+            await syncAfterMutation(null)
             toastOk(t('okDl'))
             onSaved(null)
             onClose()
@@ -1572,7 +1550,7 @@ window.__ModuleLoader__.load({
                 },
               })
             }
-            await refresh()
+            await syncAfterMutation(desk.id)
             toastOk([name.trim(), t('lpOkSv')].join(' · '))
             onClose()
           } catch (err) {
@@ -1591,7 +1569,7 @@ window.__ModuleLoader__.load({
               method: 'POST',
               body: { action: 'delete', deskId: desk.id, loopId: loop.id },
             })
-            await refresh()
+            await syncAfterMutation(desk.id)
             toastOk([loopName(loop), t('lpOkDl'), result.deletedScheduleId && t('lpAlsoDeleted'), result.playbookPreserved && t('lpPreserved')].filter(Boolean).join(' · '))
             onClose()
           } catch (err) {
@@ -1825,7 +1803,7 @@ window.__ModuleLoader__.load({
 
         const prevDeskIdRef = React.useRef(activeDeskId)
 
-        React.useEffect(() => { const leave = enterActivePanel(); void refresh(); return leave }, [])
+        React.useEffect(() => enterActivePanel(), [])
 
         React.useEffect(() => {
           if (prevDeskIdRef.current !== activeDeskId) {
@@ -2012,7 +1990,7 @@ window.__ModuleLoader__.load({
 
         const updateSettings = patch => runSaving(async () => {
           await fetchJson('/chief-of-staff/settings', { method: 'POST', body: { deskId: activeDeskId, ...patch } })
-          await refresh()
+          await syncAfterMutation(activeDeskId)
           toastOk(t('okSv'))
         })
 
@@ -2057,7 +2035,7 @@ window.__ModuleLoader__.load({
             const [pageRes] = await Promise.all([
               fetchJson('/chief-of-staff/wiki', { method: 'POST', body: pageBody }).catch(() => null),
               loadWikiHistory(),
-              refresh(),
+              syncAfterMutation(activeDeskId),
             ])
             if (pageRes && typeof pageRes.content === 'string') setWikiContent(pageRes.content)
             toastOk(t('wkUndoOk'))
@@ -2082,7 +2060,7 @@ window.__ModuleLoader__.load({
 
         const registerSchedule = action => runSaving(async () => {
           await fetchJson('/chief-of-staff/schedule', { method: 'POST', body: { deskId: activeDeskId, action } })
-          await refresh()
+          await syncAfterMutation(activeDeskId)
           toastOk(t('okSc'))
         })
 
@@ -2091,7 +2069,7 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: { deskId: activeDeskId, action: 'toggle', scheduleId: item.id, active: !item.active },
           })
-          await refresh()
+          await syncAfterMutation(activeDeskId)
           toastOk([result.title || scheduleName(item), t(result.active ? 'schActive' : 'schPaused')].join(' · '))
         })
 
@@ -2100,7 +2078,7 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: { deskId: activeDeskId, action: 'toggle', loopId: lp.id, enabled: !lp.enabled },
           })
-          await refresh()
+          await syncAfterMutation(activeDeskId)
           toastOk([result.name || loopName(lp), t(result.enabled ? 'schActive' : 'schPaused')].join(' · '))
         })
 
@@ -2109,7 +2087,7 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: { deskId: activeDeskId, action: 'run_now', loopId: lp.id },
           })
-          await refresh()
+          await syncAfterMutation(activeDeskId)
           toastOk([loopName(lp), t('lpOkRun')].join(' · '))
         })
 
@@ -2218,7 +2196,7 @@ window.__ModuleLoader__.load({
           })
           const finalEnabled = res?.webhookConfig?.enabled === true
           setWebhookEnabledLocal(finalEnabled)
-          await refresh()
+          await syncAfterMutation(null)
           void loadWebhookAudit()
           toastOk(t(finalEnabled ? 'whGateOkOn' : 'whGateOkOff'))
         })
@@ -2236,7 +2214,7 @@ window.__ModuleLoader__.load({
               tsHeader: res.webhookTimestampHeader || 'X-DSH-Timestamp',
             })
           }
-          await refresh()
+          await syncAfterMutation(activeDeskId)
           toastOk(t('subOk'))
         })
 
@@ -2245,7 +2223,7 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: { deskId: activeDeskId, action, ...extra },
           })
-          await refresh()
+          await syncAfterMutation(activeDeskId)
           toastOk(t('prwOk'))
         })
 
@@ -2254,13 +2232,13 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: { action: 'export_desk', deskId: targetDesk.id, name: `${targetDesk.name} Template` },
           })
-          await refresh()
+          await syncAfterMutation(null)
           toastOk(tf(t, 'flExportOk', { name: res?.template?.name || targetDesk.name }))
         })
 
         const removeCustomTpl = tplId => runSaving(async () => {
           await fetchJson('/chief-of-staff/templates', { method: 'POST', body: { action: 'delete', templateId: tplId } })
-          await refresh()
+          await syncAfterMutation(null)
           toastOk(t('tplDelOk'))
         })
 
@@ -2271,7 +2249,7 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: { deskId: activeDeskId, action: 'synthesize_notes', fileNames },
           })
-          await refresh()
+          await syncAfterMutation(activeDeskId)
           toastOk(tf(t, 'wnSynthOk', { n: res?.moved?.length ?? fileNames.length }))
         })
 
@@ -2280,9 +2258,12 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: { deskId: activeDeskId, action: 'archive', consultId },
           })
-          await refresh()
+          await syncAfterMutation(activeDeskId)
         })
-        const hasLive = buckets.needsAttention.length + unblockedRows.length + buckets.running.length + reviewRows.length + retroQueue.length + buckets.idleTasks.length + buckets.dueRoutines.length > 0
+        const deskChains = Array.isArray(view?.chains) ? view.chains : []
+        const pageChainParts = partitionChains(deskChains, 'page')
+        const activeChainsCount = pageChainParts.active.length
+        const hasLive = pageChainParts.main.length + buckets.needsAttention.length + unblockedRows.length + buckets.running.length + reviewRows.length + retroQueue.length + buckets.idleTasks.length + buckets.dueRoutines.length > 0
         const showQuietState = !hasLive && sortedInbox.length === 0
         const totalOverviewItems = sortedInbox.length + buckets.needsAttention.length + unblockedRows.length + buckets.running.length + reviewRows.length + retroQueue.length + buckets.idleTasks.length + buckets.dueRoutines.length + settledRows.length
         const filteredInbox = activeTab === 'overview' && normQuery
@@ -2513,6 +2494,11 @@ window.__ModuleLoader__.load({
             target: buckets.needsAttention.length > 0 ? 'cos-sec-attn' : (sortedInbox.length > 0 ? 'cos-sec-inbox' : null),
           },
           {
+            key: 'chains', val: activeChainsCount, lbl: t('chSec'),
+            tone: activeChainsCount > 0 ? ' is-a' : '',
+            target: deskChains.length > 0 ? 'cos-sec-chains' : null,
+          },
+          {
             key: 'run', val: buckets.running.length, lbl: t('kRn'),
             tone: buckets.running.length > 0 ? ' is-a' : '',
             target: buckets.running.length > 0 ? 'cos-sec-run' : null,
@@ -2658,6 +2644,22 @@ window.__ModuleLoader__.load({
               overviewFilterEmpty ? h('div', { className: 'cos-flt-emp', role: 'status' },
                 h('span', null, t('fltEmp')),
                 btn({ variant: 'ghost', onClick: () => setFilterQuery('') }, t('fltClr'))) : null,
+              (pageChainParts.main.length > 0 || pageChainParts.collapsedEnded.length > 0) ? card(
+                h('div', { className: 'cos-cdhc' },
+                  h('div', { className: 'cos-cht' }, h('h2', { className: 'cos-ch' }, t('chSec')), h('span', { className: `cos-cnt${activeChainsCount > 0 ? ' is-a' : ''}` }, String(pageChainParts.main.length)))),
+                h(ChainList, {
+                  deskId: desk.id,
+                  chains: deskChains,
+                  surface: 'page',
+                  busy: state.busy || saving,
+                  onOpenStep: st => {
+                    if (st?.sessionId) openSession(st.sessionId, desk.id)
+                    else if (st?.taskId) openBoardTask({ taskId: st.taskId, identifier: st.identifier })
+                  },
+                  t,
+                }),
+                null,
+                'cos-sec-chains') : null,
               filteredInbox.length > 0 ? card(
                 h('div', { className: 'cos-cdhc' },
                   h('div', { className: 'cos-cht' }, h('h2', { className: 'cos-ch' }, t('inbT')), h('span', { className: `cos-cnt${alert.urgentInbox > 0 ? ' is-w' : ''}` }, String(filteredInbox.length))),
@@ -2817,8 +2819,8 @@ window.__ModuleLoader__.load({
                     onContextMenu: e => rowCtx.openAt(e, 'task', r),
                     action: h('div', { className: 'cos-cda' },
                       r.sessionId
-                        ? btn({ variant: 'primary', onClick: () => openSession(r.sessionId, desk.id) }, t('opWrk'))
-                        : btn({ variant: 'primary', onClick: () => openBoardTask(r) }, t('opBd')),
+                        ? btn({ variant: 'outline', onClick: () => openSession(r.sessionId, desk.id) }, t('opWrk'))
+                        : btn({ variant: 'outline', onClick: () => openBoardTask(r) }, t('opBd')),
                       r.sessionId ? boardActBtn(r) : null,
                       rowCtx.menuBtn('task', r)),
                   }),
@@ -3387,7 +3389,7 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'cos-srh' }, [sub.scopeLabel, sub.action, tf(t, 'subHits', { n: sub.triggerCount ?? 0 })].filter(Boolean).join(' · '))),
                     h('div', { className: 'cos-row-ac' },
                       sub.status === 'pending_approval'
-                        ? btn({ variant: 'primary', disabled: saving, onClick: () => void runSubAction('resume', { subscriptionId: sub.id }) }, t('subApprove'))
+                        ? btn({ variant: 'outline', disabled: saving, onClick: () => void runSubAction('resume', { subscriptionId: sub.id }) }, t('subApprove'))
                         : btn({ variant: 'outline', disabled: saving, onClick: () => void runSubAction(sub.status === 'active' ? 'pause' : 'resume', { subscriptionId: sub.id }) }, sub.status === 'active' ? t('schPause') : t('schResume')),
                       sub.source === 'webhook'
                         ? btn({ variant: 'outline', disabled: saving, onClick: () => void runSubAction('rotate_secret', { subscriptionId: sub.id }) }, t('subWhRotate'))
@@ -3531,7 +3533,7 @@ window.__ModuleLoader__.load({
                             isActive
                               ? btn({ variant: 'outline', disabled: saving, onClick: () => void runPrWatchAction('pause', { watchId: w.id }) }, t('schPause'))
                               : (isPaused && ghBridgeAvail
-                                  ? btn({ variant: 'primary', disabled: saving, onClick: () => void runPrWatchAction('resume', { watchId: w.id }) }, t('schResume'))
+                                  ? btn({ variant: 'outline', disabled: saving, onClick: () => void runPrWatchAction('resume', { watchId: w.id }) }, t('schResume'))
                                   : null),
                             isActive && ghBridgeAvail
                               ? btn({ variant: 'ghost', disabled: saving, onClick: () => void runPrWatchAction('poll_now', { watchId: w.id }) }, t('prwPollNow'))

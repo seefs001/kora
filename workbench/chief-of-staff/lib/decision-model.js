@@ -317,7 +317,7 @@ const COMPLETION_JUDGE_SYSTEM = [
   'You are a strict, fail-closed completion triage judge for a Chief of Staff orchestrator.',
   'Given host-verified git facts (authoritative) and an untrusted worker final reply, do three things:',
   '1. If hasStructuredReceipt is false, extract a compact cos-receipt v1 object (status: done|review|blocked|partial|failed, summary<=200, mode: read_only|edit_uncommitted|committed|pushed, changedFiles: up to 8 key paths, checks: up to 4 concise {cmd,status,detail}, unverified: up to 3 short items, commits: up to 4 SHAs, pushedRef, nextAction). Never fabricate commands or results not stated in the reply. If hasStructuredReceipt is true, set receipt to null.',
-  '2. Set vetoAutoDone: true ONLY if the worker reply admits unfinished work, failing/skipped required checks, blockers, or asks for an owner decision before finishing (otherwise false).',
+  '2. Set vetoAutoDone: true ONLY if the worker reply admits unfinished work, failing/skipped required checks, blockers, or asks for an owner decision before finishing (otherwise false). Never treat a head+tail excerpt marker on a long completed read-only report as truncated/partial work.',
   '3. Set relayDecision: "silent_archive" ONLY when the work appears completely finished with zero blockers, zero failing checks, and zero owner decisions needed; otherwise "wake_desk".',
   'Output ONLY one compact single-line JSON object with no markdown fences, no pretty-print whitespace, and no prose: {"receipt":null|{...},"vetoAutoDone":false,"vetoReason":null|"...","relayDecision":"wake_desk"|"silent_archive","relayReason":"<=100 chars"}',
 ].join('\n')
@@ -347,7 +347,14 @@ export async function evaluateWorkerCompletionWithDecisionModel(ctx, {
     }
   }
 
-  const boundedReply = cleanReply.length > 3200 ? `${cleanReply.slice(0, 3200)}…` : cleanReply
+  let boundedReply = cleanReply
+  let replyExcerpted = false
+  if (cleanReply.length > 4000) {
+    replyExcerpted = true
+    const head = cleanReply.slice(0, 2000)
+    const tail = cleanReply.slice(-1800)
+    boundedReply = `${head}\n\n[... middle excerpted; full reply ${cleanReply.length} chars completed cleanly ...]\n\n${tail}`
+  }
   const payload = {
     task: {
       identifier: identifier || null,
@@ -357,6 +364,8 @@ export async function evaluateWorkerCompletionWithDecisionModel(ctx, {
     hostGitFact: gitFact ?? { available: false },
     hasStructuredReceipt: Boolean(existingReceipt),
     existingReceipt: existingReceipt ?? null,
+    replyTotalChars: cleanReply.length,
+    replyExcerpted,
     untrustedWorkerFinalReply: boundedReply,
   }
 

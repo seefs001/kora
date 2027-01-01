@@ -1,24 +1,27 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path'
 import { evaluateWorkerCompletionWithDecisionModel } from '../decision-model.js'
 import { setBoundedMap } from '../session-lifecycle.js'
 import {
   AUTO_WAKE_DEBOUNCE_MS,
-  AUTO_WAKE_MAX_CONSECUTIVE,
   AUTO_WAKE_SELF_LOOP_THRESHOLD,
   AUTO_WAKE_SELF_LOOP_WINDOW_MS,
   AUTO_WAKE_SOURCE_LIMITS,
-  BOT_QUIET_MARKER,
-  buildAutoRelayToolHintText,
   buildWorkerFinalReply,
   capabilitiesForGrantTier,
   cleanSingleLine,
   evaluateAutoDoneEligibility,
   eventSeqOf,
+  extractEventText,
+  extractObservedWorkerVerification,
+  extractToolResultCallId,
+  isToolResultError,
   fenceQuotedText,
   findDeskByActiveSession,
   findFinalWorkerReplyIndex,
+  isChainSettledOnBoard,
   formatRelayWorkerUpdateBlock,
   normalizeDispatchDefaults,
   parseWorkerReceipt,
@@ -44,6 +47,7 @@ export function registerCosRelayEvents(cosRt) {
   const {
     ctx,
     store,
+    trackedWorkersBySession,
     consecutiveAutoRelaysByDesk,
     lastAutoRelayAtByDesk,
     pendingTurnModesByRpcId,
@@ -285,13 +289,8 @@ export function registerCosRelayEvents(cosRt) {
     if (batchEntries.length > 6) blockLines.unshift(`${batchEntries.length - 6} more updates in cos_overview.`)
     const hasTerminalReceipts = batchEntries.some(e => typeof e.terminalReceipt === 'string' && e.terminalReceipt.trim())
     const promptText = [
-      `[Chief of Staff Background Relay: ${desk.name} (${desk.id})]`,
-      'Recent worker updates arrived for this desk (structured receipts, host git facts, and auto-stage transitions are host-verified when shown):',
+      `[CoS Relay: ${desk.name} (${desk.id})]`,
       fenceQuotedText(blockLines.join('\n'), 'worker-updates'),
-      hasTerminalReceipts
-        ? `Consume the structured receipts and host facts directly without redundant cos_worker_inspect calls. A terminal chain/push/restart event requires an owner receipt: do NOT reply with \`${BOT_QUIET_MARKER}\`; emit a concise 1-line terminal receipt containing the commit SHA or diff/halt details (plus any exception or owner choice).`
-        : `Consume the structured receipts and host facts directly without redundant cos_worker_inspect calls. Reply in 1-2 sentences with only the outcome and any decision-relevant exception or owner choice (omit routine check/file lists and do not repeat action-card items in prose). If nothing needs the user right now, reply with exact \`${BOT_QUIET_MARKER}\`.`,
-      `Read-only relay. Do not control workers or write files. Only if a receipt is missing/conflicted or an anomaly is flagged, you may run bounded read-only checks (${buildAutoRelayToolHintText()}). On a tool denial, do not retry that denied tool; summarize verified facts or request human review. A missing receipt or a failed relay is not a worker failure.`,
     ].join('\n')
     const requestId = randomUUID()
     cosRt.registerPendingTurnMode(requestId, sid, 'auto-relay', desk.id, {
@@ -409,19 +408,23 @@ export function registerCosRelayEvents(cosRt) {
   const collectWorkerCompletionSnapshot = async ({ desk, dispatch, sessionId, boardState, task, payload }) => {
     const events = sessionId ? await readWorkerEventsSnapshot(sessionId) : null
     let finalReply = null
+    let fullReplyText = ''
     let finalReplySeq = null
     let parsedReceipt = null
     let replySnippet = null
     let lastTurnEndReason = null
     let mutatingToolCallsCount = 0
+    const exemptWritePaths = new Set()
     if (Array.isArray(events) && events.length > 0) {
       const idx = findFinalWorkerReplyIndex(events)
       if (idx >= 0) {
         finalReplySeq = eventSeqOf(events[idx], idx)
+        fullReplyText = extractEventText(events[idx]).trim()
         finalReply = buildWorkerFinalReply(events, { maxChars: 4000, index: idx })
-        if (finalReply?.text) {
-          parsedReceipt = parseWorkerReceipt(finalReply.text)
-          if (!parsedReceipt) {
+        const parseSource = fullReplyText || finalReply?.text || ''
+        if (parseSource) {
+          parsedReceipt = parseWorkerReceipt(parseSource)
+          if (!parsedReceipt && finalReply?.text) {
             replySnippet = cleanSingleLine(finalReply.text, 360)
           }
         }
@@ -429,9 +432,9 @@ export function registerCosRelayEvents(cosRt) {
       const failedCallIds = new Set()
       for (const ev of events) {
         if (!ev || typeof ev !== 'object' || ev.type !== 'tool/result') continue
-        const callId = typeof ev.data?.callId === 'string' ? ev.data.callId : (typeof ev.data?.id === 'string' ? ev.data.id : '')
+        const callId = extractToolResultCallId(ev.data)
         if (!callId) continue
-        if (ev.data?.isError === true || ev.data?.denied === true || Boolean(ev.data?.error)) {
+        if (isToolResultError(ev.data)) {
           failedCallIds.add(callId)
         }
       }
@@ -452,6 +455,7 @@ export function registerCosRelayEvents(cosRt) {
             }
             const targetPath = String(argObj?.path ?? argObj?.file_path ?? argObj?.filePath ?? argObj?.file ?? '')
             if (tName !== 'board_write' && (isWorkerNotesTarget(desk.id, targetPath) || await isSessionScratchTarget(sessionId, targetPath))) {
+              if (targetPath) exemptWritePaths.add(targetPath)
               continue
             }
             mutatingToolCallsCount += 1
@@ -460,13 +464,66 @@ export function registerCosRelayEvents(cosRt) {
       }
     }
 
-    const gitFact = dispatch
+    const preliminaryObs = Array.isArray(events) && events.length > 0
+      ? extractObservedWorkerVerification(events, {
+          dispatch,
+          parsedReceipt,
+          isExemptPath: p => exemptWritePaths.has(p),
+        })
+      : null
+
+    let gitFact = dispatch
       ? await probeWorkerGitFact(dispatch.remoteWorktreePath || dispatch.remoteCwd || dispatch.cwd, dispatch.baseHeadSha ?? null, dispatch.executionTarget ?? null, {
         ctx,
         machineId: dispatch.machineId ?? (dispatch.bindingMode === 'dshd' ? dispatch.targetHost : null),
         targetHost: dispatch.targetHost ?? null,
         baseDirtyFingerprint: dispatch.baseDirtyFingerprint ?? null,
       })
+      : null
+
+    // Cross-repo / cwd=null fallback (e.g. prj_general desk dir returning not_git_repo):
+    // discover target repository from mutated absolute paths or registered board projects matching changedFiles.
+    if (dispatch && !gitFact?.available && (gitFact?.reason === 'not_git_repo' || !dispatch.cwd)) {
+      const candidateCwds = []
+      const seenCwds = new Set()
+      const pushCandidate = dir => {
+        if (typeof dir !== 'string' || !dir.trim() || !isAbsolute(dir)) return
+        const resolved = resolvePath(dir)
+        if (seenCwds.has(resolved) || !existsSync(resolved)) return
+        seenCwds.add(resolved)
+        candidateCwds.push(resolved)
+      }
+      for (const rawPath of preliminaryObs?.rawObservedPaths ?? []) {
+        if (isAbsolute(rawPath)) pushCandidate(dirname(rawPath))
+      }
+      const receiptFiles = Array.isArray(parsedReceipt?.changedFiles) ? parsedReceipt.changedFiles : []
+      for (const proj of boardState?.projects ?? []) {
+        if (!proj?.cwd || !isAbsolute(proj.cwd)) continue
+        if (receiptFiles.some(rel => existsSync(join(proj.cwd, rel)))) {
+          pushCandidate(proj.cwd)
+        }
+      }
+      for (const cand of candidateCwds.slice(0, 4)) {
+        const probed = await probeWorkerGitFact(cand, dispatch.baseHeadSha ?? null, dispatch.executionTarget ?? null, {
+          ctx,
+          machineId: dispatch.machineId ?? (dispatch.bindingMode === 'dshd' ? dispatch.targetHost : null),
+          targetHost: dispatch.targetHost ?? null,
+          baseDirtyFingerprint: dispatch.baseDirtyFingerprint ?? null,
+        }).catch(() => null)
+        if (probed?.available) {
+          gitFact = { ...probed, resolvedFrom: cand }
+          break
+        }
+      }
+    }
+
+    const observedVerification = Array.isArray(events) && events.length > 0
+      ? extractObservedWorkerVerification(events, {
+          dispatch,
+          gitFact,
+          parsedReceipt,
+          isExemptPath: p => exemptWritePaths.has(p),
+        })
       : null
 
     const effectiveGrantTier = dispatch
@@ -496,11 +553,13 @@ export function registerCosRelayEvents(cosRt) {
 
     return {
       finalReply,
+      fullReplyText,
       finalReplySeq,
       parsedReceipt,
       replySnippet,
       lastTurnEndReason,
       mutatingToolCallsCount,
+      observedVerification,
       gitFact,
       cardReceipt,
       boardState,
@@ -523,9 +582,17 @@ export function registerCosRelayEvents(cosRt) {
     try {
       await cosRt.ensureReady()
       const sid = payload.sessionId ?? ''
-      if (sid && findDeskByActiveSession(cosRt.registry, sid)) return
+      if (sid && findDeskByActiveSession(cosRt.registry, sid)) {
+        const activeDesk = findDeskByActiveSession(cosRt.registry, sid)
+        if (activeDesk) cosRt.bumpRuntimeMetaRev(activeDesk.id, 'board:active-desk-state')
+        return
+      }
       const nextState = payload.next?.state ?? ''
-      if (nextState !== 'needs_attention' && nextState !== 'ready') return
+      if (nextState !== 'needs_attention' && nextState !== 'ready') {
+        const trackedDeskId = sid ? (trackedWorkersBySession.get(sid)?.deskId ?? null) : null
+        if (trackedDeskId) cosRt.bumpRuntimeMetaRev(trackedDeskId, `board:state:${nextState || 'change'}`)
+        return
+      }
       if (nextState === 'ready' && sid && cosRt.hasAcpPendingBackgroundWork(sid)) {
         const prev = deferredAcpSettlements.get(sid) ?? {}
         setBoundedMap(deferredAcpSettlements, sid, { ...prev, statePayload: payload }, DEDUPE_LIMIT)
@@ -618,7 +685,7 @@ export function registerCosRelayEvents(cosRt) {
       const task = taskInfo?.task ?? null
       const effectiveGrantTier = dispatchedGrantTier
 
-      if (targetDesk.decisionModelSelection && completionSnap?.finalReply?.text) {
+      if (targetDesk.decisionModelSelection && (completionSnap?.fullReplyText || completionSnap?.finalReply?.text)) {
         completionJudge = await evaluateWorkerCompletionWithDecisionModel(ctx, {
           modelSelection: targetDesk.decisionModelSelection,
           identifier: payload.identifier ?? deskDispatched.identifier ?? '',
@@ -626,7 +693,7 @@ export function registerCosRelayEvents(cosRt) {
           grantTier: effectiveGrantTier,
           gitFact: completionSnap.gitFact ?? null,
           existingReceipt: completionSnap.parsedReceipt ?? null,
-          finalReplyText: completionSnap.finalReply.text,
+          finalReplyText: completionSnap.fullReplyText || completionSnap.finalReply.text,
           sessionId: sid,
         }).catch(() => null)
         if (completionJudge?.ok && !completionSnap.parsedReceipt && completionJudge.extractedReceipt) {
@@ -680,6 +747,13 @@ export function registerCosRelayEvents(cosRt) {
             parsedReceipt: completionSnap?.parsedReceipt ?? null,
             gitFact: completionSnap?.gitFact ?? null,
             mutatingToolCallsCount: completionSnap?.mutatingToolCallsCount ?? 0,
+            observedVerification: completionSnap?.observedVerification ?? null,
+            budgetUsage: {
+              toolCalls: completionSnap?.observedVerification?.totalToolCalls ?? 0,
+              ...(Number.isFinite(deskDispatched.dispatchedAt)
+                ? { durationMs: Math.max(0, Date.now() - deskDispatched.dispatchedAt) }
+                : {}),
+            },
             autoDonePolicy: effectiveAutoDonePolicy,
             ...(isActiveChainStep
               ? {
@@ -1153,6 +1227,27 @@ export function registerCosRelayEvents(cosRt) {
         if (targetDesk.paused) return
         const routerMode = await cosRt.getEventRouterMode().catch(() => 'normal')
         if (routerMode === 'freeze') return
+        const tb = cosRt.getTaskBoard?.()
+        const boardSnap = tb ? await Promise.resolve(tb.getState()).catch(() => null) : null
+        if (boardSnap) {
+          const settled = isChainSettledOnBoard(freshChain, boardSnap)
+          if (settled.allSettled) {
+            await store.completeChainStep(targetDesk.id, freshChain.chainId, null, {
+              nextStatus: 'superseded_done',
+              stopReason: 'all_tasks_settled',
+            }).catch(() => {})
+            chainDispatchedOrHalted = true
+            return
+          }
+          const targetTask = (boardSnap.tasks ?? []).find(t => t?.id === payload.taskId)
+          const targetCat = targetTask?.statusId
+            ? (boardSnap.stages ?? []).find(s => s?.id === targetTask.statusId)?.category
+            : null
+          if (targetCat === 'completed' || targetCat === 'cancelled') {
+            chainDispatchedOrHalted = true
+            return
+          }
+        }
         if (Object.prototype.hasOwnProperty.call(freshChain.dispatchedTaskIds ?? {}, payload.taskId)) {
           chainDispatchedOrHalted = true
           return
@@ -1285,7 +1380,7 @@ export function registerCosRelayEvents(cosRt) {
       ts: createdAt,
     })
     cosRt.cachedFullState = null
-    cosRt.bumpRuntimeMetaRev()
+    cosRt.bumpRuntimeMetaRev(targetDesk.id, 'acp:interaction-open')
     if (!suppressWake && !deduplicated && !alreadyTracked && !targetDesk.paused) {
       const shouldWake = (
         targetDesk.autoWakePolicy === 'active_relay'
@@ -1314,7 +1409,7 @@ export function registerCosRelayEvents(cosRt) {
         .catch(err => logAsyncError('consume-acp-interaction', err))
     }
     cosRt.cachedFullState = null
-    cosRt.bumpRuntimeMetaRev()
+    cosRt.bumpRuntimeMetaRev(deskId, 'acp:interaction-close')
   }
 
   const handleAcpBackgroundTaskSettled = async payload => {

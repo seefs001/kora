@@ -1,8 +1,15 @@
+import { randomUUID } from 'node:crypto'
 import { resolve as resolvePath } from 'node:path'
-import { extractRecentOwnerMessages, judgeComboGrantAuthorization, triageWorkerNotesForSynthesis } from '../decision-model.js'
-import { PR_AUTO_HEAL_MODES } from '../pr-watch.js'
 import {
-  AUTO_DONE_POLICIES,
+  buildCosProposeParametersSchema,
+  COS_MANAGE_DOMAINS,
+} from '../../../_shared/cos-action-contract.js'
+import {
+  evaluateCapabilityLeaseBoundary,
+  normalizeCapabilityLease,
+} from '../../../_shared/orchestration-contract.js'
+import { extractRecentOwnerMessages, judgeComboGrantAuthorization, triageWorkerNotesForSynthesis } from '../decision-model.js'
+import {
   AUTO_RELAY_DENIED_TOOLS,
   AUTO_RELAY_MAX_DENIALS_PER_TOOL,
   AUTO_RELAY_MAX_VERIFY_CALLS,
@@ -11,13 +18,10 @@ import {
   CHAIN_WORKSPACE_STRATEGIES,
   CONSULT_SENSITIVE_PATH_RE,
   CONSULT_SIDECHAT_ALLOWED_TOOLS,
-  DEFAULT_INSPECT_EVENTS,
-  DEFAULT_INSPECT_MAX_CHARS,
   DESK_MAIL_BODY_MAX,
   DESK_MAIL_DELIVERIES,
   DESK_MAIL_KINDS,
   DESK_MAIL_SUBJECT_MAX,
-  DESK_SCOPES,
   DISPATCH_GRANT_TIERS,
   evaluateAutoRelayToolPolicy,
   evaluateLoopToolPolicy,
@@ -36,8 +40,16 @@ import {
   READ_ONLY_WORKER_DENIED_TOOLS,
   WORKER_TIERS,
 } from '../state.js'
-import { SUBSCRIPTION_ACTIONS, SUBSCRIPTION_SOURCES } from '../subscriptions.js'
-import { COS_TOOLS, CosHttpError, DISPATCH_PRIORITIES, MAX_DISPATCH_DEPENDS_ON, OFFLINE_POLICIES, parseDispatchIntentOrThrow, WATCH_VALUES } from './parsers.js'
+import {
+  cleanOptStr,
+  cosActionDetailsSchema,
+  COS_TOOLS,
+  CosHttpError,
+  DISPATCH_PRIORITIES,
+  MAX_DISPATCH_DEPENDS_ON,
+  parseDispatchIntentOrThrow,
+  WATCH_VALUES,
+} from './parsers.js'
 
 export function registerCosTools(cosRt) {
   const { ctx, trackedWorkersBySession, pendingConsultBySession, store } = cosRt
@@ -279,17 +291,21 @@ export function registerCosTools(cosRt) {
       return () => {
         try { offCreated?.() } catch {}
         try { offDisposed?.() } catch {}
-        for (const dispose of cosRt.cosToolRestrictions.values()) {
-          try { dispose() } catch {}
+        if (typeof cosRt.clearAllCosToolRestrictions === 'function') {
+          cosRt.clearAllCosToolRestrictions()
+        } else {
+          for (const dispose of cosRt.cosToolRestrictions.values()) {
+            try { dispose() } catch {}
+          }
+          cosRt.cosToolRestrictions.clear()
         }
-        cosRt.cosToolRestrictions.clear()
       }
     }, 'chief-of-staff: scope cos_* tools to active desk sessions')
 
     toolCtx.effect(() => toolCtx.tools.register({
       name: 'cos_overview',
       host: 'independent',
-      description: 'Read live radar scoped strictly to the current Chief of Staff desk: needs-attention items, unblocked todo tasks, running workers, idle-started tasks, ready items, unconsumed inbox delta, availableEngines (DSH and ACP CLI providers), peer desks (peers[]), associated host schedules (schedules[]), declarative loops (loops[] with playbook & mode & autoShift), due routines, retro candidates, and desk Wiki index.',
+      description: 'Read live desk radar: active/blocked tasks, workers, inbox, availableEngines, dispatchDefaults, loops, schedules, peers, and Wiki index.',
       isConcurrencySafe: () => true,
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       output: {
@@ -306,108 +322,37 @@ export function registerCosTools(cosRt) {
     toolCtx.effect(() => toolCtx.tools.register({
       name: 'cos_dispatch',
       host: 'independent',
-      description: 'Dispatch a task-bound Kanban worker for deliverable changes, verifications, fault/bug root-cause analysis, repo source research, UI/interaction/architecture design, or cross-tool/multi-config/host resource inventory from the current Chief of Staff desk (routed to project or desk cwd with logical desk ownership across shifts). Never substitute dsh_agents (spawn_agent) for these workloads; when an external CLI engine is needed, pass engine directly to cos_dispatch (see availableEngines in cos_overview). Pass concise context pointers in brief rather than pasting full docs.',
+      description: 'Dispatch a task-bound Kanban worker from the current desk. Pass engine (from cos_overview) for ACP CLIs; pass concise pointers in brief.',
       parameters: {
         type: 'object',
         properties: {
-          taskId: { type: 'string', description: 'Existing task id or identifier (e.g. NA-12).' },
-          title: { type: 'string', description: 'Create a new task with this title when taskId is omitted.' },
-          description: { type: 'string', description: 'Spec body when creating a new task.' },
-          project: { type: 'string', description: 'Project id, key, or name (defaults to desk defaultProjectId).' },
+          taskId: { type: 'string', description: 'Existing task id/identifier.' },
+          title: { type: 'string', description: 'New task title when taskId omitted.' },
+          description: { type: 'string', description: 'New task spec.' },
+          project: { type: 'string' },
           priority: { type: 'string', enum: DISPATCH_PRIORITIES },
-          dependsOn: {
-            type: 'array',
-            maxItems: MAX_DISPATCH_DEPENDS_ON,
-            items: { type: 'string', maxLength: 128 },
-            description: 'Prerequisite task IDs or identifiers when creating a new task (max 16).',
-          },
-          parentTaskId: {
-            type: 'string',
-            maxLength: 128,
-            description: 'Optional parent task ID or identifier when creating a new subtask.',
-          },
-          brief: { type: 'string', description: 'Concise kickoff prompt with context pointers (wiki paths, files, goal, ruled-out items).' },
-          readPaths: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 256 }, description: 'Planned input paths relative to the project (e.g. ["packages/chief-of-staff"]). In-project absolute paths are normalized; put cross-repo or external paths in brief. Does not grant access.' },
-          writePaths: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 256 }, description: 'Planned edit paths relative to the project (e.g. ["src/app.js"]). Use [] for read-only work; put external paths in brief. Does not grant access.' },
-          skills: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'Optional kebab-case skill names to prepend as /<name> on line 1 of brief (omit to inherit desk skillsHint; pass [] to skip skill injection).',
-          },
-          watch: { type: 'string', enum: WATCH_VALUES, description: 'Inherits dispatchDefaults.watch (default notify). Notify requests a single read-only desk relay on completion; inbox tracks it passively. Desk wake policy still applies.' },
-          roleId: { type: 'string', description: 'Optional role id to assign to the worker session.' },
-          useWorktree: { type: 'boolean', description: 'Launch worker in an isolated git worktree (defaults to desk dispatchDefaults.useWorktree).' },
-          branchName: { type: 'string', description: 'Optional branch name when useWorktree is true (defaults to desk dispatchDefaults.branchPrefix if configured).' },
-          baseRef: { type: 'string', description: 'Optional git base ref when useWorktree is true (defaults to desk dispatchDefaults.baseRef).' },
-          executionTarget: {
-            type: 'string',
-            enum: EXECUTION_TARGET_VALUES,
-            description: 'Optional execution target: local_worktree, local_direct, compute_cloud (when dsh-compute is active), or herdr_ssh (when dsh-herdr has SSH machines).',
-          },
-          targetHost: { type: 'string', maxLength: 120, description: 'Optional remote host id/label when executionTarget is compute_cloud or herdr_ssh.' },
-          targetMachineId: { type: 'string', maxLength: 128, description: 'Optional remote dshd machineId override.' },
-          targetMachineTags: { type: 'array', maxItems: 16, items: { type: 'string', maxLength: 64 }, description: 'Optional remote dshd machine tags selector.' },
-          machineSelector: {
-            type: 'object',
-            properties: {
-              machineId: { type: 'string', maxLength: 128 },
-              tags: { type: 'array', maxItems: 16, items: { type: 'string', maxLength: 64 } },
-              offlinePolicy: { type: 'string', enum: OFFLINE_POLICIES },
-            },
-            additionalProperties: false,
-            description: 'Optional remote daemon machine selector and offline queuing policy.',
-          },
-          offlinePolicy: {
-            type: 'string',
-            enum: OFFLINE_POLICIES,
-            description: 'Remote daemon offline handling: fail_fast (default) or queue_until_online (creates task card and persists full dispatch intent until machine reconnects).',
-          },
-          force: { type: 'boolean', description: 'Override unmet prerequisite dependencies (unmet_dependencies) and dispatch anyway.' },
-          allowDuplicate: { type: 'boolean', description: 'Allow dispatching another worker even when this task already has an active worker.' },
-          idempotencyKey: { type: 'string', maxLength: 160, description: 'Optional desk-scoped retry key (60s window). Reuse only for the same task and parameters. Use a new key for intentional repeat work.' },
-          workerTier: {
-            type: 'string',
-            enum: WORKER_TIERS,
-            description: 'Optional worker tier override. Otherwise use the recommendation: workerTierReason risk (high risk or broad scope), unclear (unclear scope or acceptance) and control (comparison group) use default; local (bounded, verifiable edit) uses fast with default fallback. Explicit modelSelection takes precedence.',
-          },
-          engine: {
-            type: 'string',
-            maxLength: MAX_ENGINE_LEN,
-            description: 'Optional execution engine: "dsh" or an ACP provider id/route from availableEngines in cos_overview (e.g. "claude-code", "codex", "grok-build", "pi"). Explicit modelSelection takes precedence.',
-          },
-          acpModeId: {
-            type: 'string',
-            maxLength: MAX_ACP_MODE_LEN,
-            description: 'Optional ACP execution mode override (e.g. "plan", "accept-edits", "default"). Implicit bypass/yolo is blocked unless desk dispatchDefaults.allowAcpBypass is enabled.',
-          },
-          grantTier: {
-            type: 'string',
-            enum: DISPATCH_GRANT_TIERS,
-            description: 'Optional dispatch capability tier: read_only (writePaths: [], auto-closes to Done when verified clean), edit_verify (default, uncommitted edits + checks), edit_commit (owner combo grant adding local commit), edit_commit_push (owner combo grant adding non-force push, auto-closes to Done when cleanly pushed).',
-          },
-          allowedBranch: {
-            type: 'string',
-            maxLength: 128,
-            description: 'Authorized target git branch for edit_commit_push (required when useWorktree is false).',
-          },
-          grantReason: {
-            type: 'string',
-            maxLength: 320,
-            description: 'Concise citation of the owner authorization in this turn (<= 320 chars; required when invoking edit_commit or edit_commit_push outside an Action Card).',
-          },
-          autoDonePolicy: {
-            type: 'string',
-            enum: AUTO_DONE_POLICIES,
-            description: 'Optional host auto-close policy override: auto (default), review_only, or off.',
-          },
-          allowCardReceipt: {
-            type: 'boolean',
-            description: 'Optional override for whether the worker is authorized to post a task-board card receipt.',
-          },
-          allowServiceRestart: {
-            type: 'boolean',
-            description: 'Owner combo grant flag allowing local service/plugin restart verification.',
-          },
+          dependsOn: { type: 'array', maxItems: MAX_DISPATCH_DEPENDS_ON, items: { type: 'string', maxLength: 128 } },
+          parentTaskId: { type: 'string', maxLength: 128 },
+          brief: { type: 'string', description: 'Kickoff prompt with file/wiki pointers and goal.' },
+          readPaths: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 256 } },
+          writePaths: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 256 }, description: 'Planned edit paths ([] for read_only).' },
+          skills: { type: 'array', items: { type: 'string' } },
+          watch: { type: 'string', enum: WATCH_VALUES },
+          useWorktree: { type: 'boolean' },
+          branchName: { type: 'string' },
+          baseRef: { type: 'string' },
+          executionTarget: { type: 'string', enum: EXECUTION_TARGET_VALUES },
+          targetHost: { type: 'string', maxLength: 120 },
+          force: { type: 'boolean' },
+          allowDuplicate: { type: 'boolean' },
+          idempotencyKey: { type: 'string', maxLength: 160 },
+          workerTier: { type: 'string', enum: WORKER_TIERS },
+          engine: { type: 'string', maxLength: MAX_ENGINE_LEN },
+          acpModeId: { type: 'string', maxLength: MAX_ACP_MODE_LEN },
+          grantTier: { type: 'string', enum: DISPATCH_GRANT_TIERS },
+          allowedBranch: { type: 'string', maxLength: 128 },
+          grantReason: { type: 'string', maxLength: 320 },
+          allowServiceRestart: { type: 'boolean' },
           modelSelection: {
             type: 'object',
             properties: {
@@ -457,18 +402,14 @@ export function registerCosTools(cosRt) {
     toolCtx.effect(() => toolCtx.tools.register({
       name: 'cos_steer',
       host: 'independent',
-      description: 'Steer, follow up with, or immediately interrupt a dispatched worker session whitelisted in the current Chief of Staff desk (behavior: followup, steer, or interrupt; omit message with interrupt for pure abort).',
+      description: 'Follow up with, steer, or interrupt a dispatched worker in this desk (omit message with interrupt for pure abort).',
       parameters: {
         type: 'object',
         properties: {
-          taskId: { type: 'string', description: 'Task id or identifier dispatched by this desk.' },
-          sessionId: { type: 'string', description: 'Explicit whitelisted worker session id.' },
-          message: { type: 'string', description: 'Instruction for the worker (required for followup/steer; optional for interrupt, omit for pure emergency stop).' },
-          behavior: {
-            type: 'string',
-            enum: ['followup', 'steer', 'interrupt'],
-            description: 'Delivery mode: followup (default, queue for next turn), steer (inject into running turn when supported), or interrupt (cancel active turn and clear pending queue, optionally queue message immediately).',
-          },
+          taskId: { type: 'string' },
+          sessionId: { type: 'string' },
+          message: { type: 'string' },
+          behavior: { type: 'string', enum: ['followup', 'steer', 'interrupt'] },
         },
         additionalProperties: false,
       },
@@ -514,14 +455,13 @@ export function registerCosTools(cosRt) {
     toolCtx.effect(() => toolCtx.tools.register({
       name: 'cos_shift',
       host: 'independent',
-      description: 'Rotate the current Chief of Staff desk to a fresh clean session while handing over all in-flight dispatched workers and carrying concise desk digest + Wiki index pointer.',
+      description: 'Rotate this desk to a fresh session while preserving active workers and Wiki digest.',
       parameters: {
         type: 'object',
         properties: {
-          handoffNote: { type: 'string', description: 'Short handoff note for the incoming shift.' },
+          handoffNote: { type: 'string' },
           modelSelection: {
             type: 'object',
-            description: 'Optional model override for the incoming shift session (overrides desk default and previous shift model).',
             properties: {
               provider: { type: 'string' },
               model: { type: 'string' },
@@ -550,28 +490,28 @@ export function registerCosTools(cosRt) {
     toolCtx.effect(() => toolCtx.tools.register({
       name: 'cos_wiki',
       host: 'independent',
-      description: 'Read, ingest dated/commit-cited claims, apply host-validated tidy-up plans, forget retired facts, or inspect/undo external Wiki history in the current desk isolated Wiki.',
+      description: 'Read, ingest, lint, tidy, forget, or harvest worker notes in the current desk Wiki.',
       parameters: {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['index', 'read', 'ingest', 'lint_preview', 'apply_tidy_up', 'forget', 'history', 'undo', 'notes', 'synthesize_notes'] },
-          page: { type: 'string', description: 'Relative markdown path under desk wiki/ (e.g. decisions/architecture.md).' },
+          page: { type: 'string' },
           title: { type: 'string' },
           claim: { type: 'string' },
-          date: { type: 'string', description: 'YYYY-MM-DD' },
-          commitRef: { type: 'string', description: 'e.g. dsh-plugins@abc1234' },
+          date: { type: 'string' },
+          commitRef: { type: 'string' },
           keep: { type: 'boolean' },
           summaryForIndex: { type: 'string' },
-          dismissRetroSessionId: { type: 'string', description: 'Optional worker sessionId whose retro_candidate entry should be dismissed when ingesting into retros/.' },
+          dismissRetroSessionId: { type: 'string' },
           expectedRev: { type: 'string' },
           ops: { type: 'array', items: { type: 'object' } },
-          line: { type: 'integer', description: '1-based line number for action=forget.' },
-          hash: { type: 'string', description: 'Line short hash from numbered index for action=forget.' },
-          fact: { type: 'string', description: 'Unique exact substring locator for action=forget.' },
-          reason: { type: 'string', description: 'Reason for forgetting a fact (required for action=forget).' },
-          limit: { type: 'integer', description: 'Max records for action=history (default 20, max 50).' },
-          historyId: { type: 'string', description: 'History record id for action=undo.' },
-          fileNames: { type: 'array', items: { type: 'string' }, description: 'Worker note filenames to archive after synthesizing into wiki (for action=synthesize_notes).' },
+          line: { type: 'integer' },
+          hash: { type: 'string' },
+          fact: { type: 'string' },
+          reason: { type: 'string' },
+          limit: { type: 'integer' },
+          historyId: { type: 'string' },
+          fileNames: { type: 'array', items: { type: 'string' } },
         },
         required: ['action'],
         additionalProperties: false,
@@ -686,20 +626,20 @@ export function registerCosTools(cosRt) {
     toolCtx.effect(() => toolCtx.tools.register({
       name: 'cos_worker_inspect',
       host: 'independent',
-      description: 'Read-only inspection of a dispatched worker session in the current Chief of Staff desk (whitelisted by dispatches.json, including cross-repo workers): returns recent DSH event summaries, phase/tool call counts, runtime state, ACP diagnostics, and optionally the redacted final assistant reply (includeFinalReply: true) or a specific event by seq (with optional before/after neighbors), all secret-redacted and length-capped.',
+      description: 'Read-only inspection of a dispatched worker in this desk: events, state, optional redacted finalReply, git facts, or seq detail.',
       isConcurrencySafe: () => true,
       parameters: {
         type: 'object',
         properties: {
-          sessionId: { type: 'string', description: 'Dispatched worker sessionId.' },
-          taskId: { type: 'string', description: 'Task id or identifier (e.g. DP-96) dispatched by this desk.' },
-          limit: { type: 'integer', minimum: 1, maximum: MAX_INSPECT_EVENTS, description: `Number of recent events to summarize (default ${DEFAULT_INSPECT_EVENTS}, max ${MAX_INSPECT_EVENTS}).` },
-          includeFinalReply: { type: 'boolean', description: 'When true, include the worker redacted final assistant reply text bounded by maxChars.' },
-          includeGitFact: { type: 'boolean', description: 'When true, include host-probed git status/HEAD/upstream/ahead facts for the worker local cwd (zero shell).' },
-          seq: { type: 'integer', minimum: 0, description: 'Optional specific event sequence number (matching recentEvents[].seq or finalReplySeq) to read in redacted detail.' },
-          before: { type: 'integer', minimum: 0, maximum: MAX_INSPECT_NEIGHBORS, description: `Optional count of neighboring event summaries before seq (requires seq, default 0, max ${MAX_INSPECT_NEIGHBORS}).` },
-          after: { type: 'integer', minimum: 0, maximum: MAX_INSPECT_NEIGHBORS, description: `Optional count of neighboring event summaries after seq (requires seq, default 0, max ${MAX_INSPECT_NEIGHBORS}).` },
-          maxChars: { type: 'integer', minimum: MIN_INSPECT_MAX_CHARS, maximum: MAX_INSPECT_MAX_CHARS, description: `Maximum characters for finalReply text and seq event detail (default ${DEFAULT_INSPECT_MAX_CHARS}, max ${MAX_INSPECT_MAX_CHARS}).` },
+          sessionId: { type: 'string' },
+          taskId: { type: 'string' },
+          limit: { type: 'integer', minimum: 1, maximum: MAX_INSPECT_EVENTS },
+          includeFinalReply: { type: 'boolean' },
+          includeGitFact: { type: 'boolean' },
+          seq: { type: 'integer', minimum: 0 },
+          before: { type: 'integer', minimum: 0, maximum: MAX_INSPECT_NEIGHBORS },
+          after: { type: 'integer', minimum: 0, maximum: MAX_INSPECT_NEIGHBORS },
+          maxChars: { type: 'integer', minimum: MIN_INSPECT_MAX_CHARS, maximum: MAX_INSPECT_MAX_CHARS },
         },
         additionalProperties: false,
       },
@@ -759,14 +699,14 @@ export function registerCosTools(cosRt) {
     toolCtx.effect(() => toolCtx.tools.register({
       name: 'cos_desk_send',
       host: 'independent',
-      description: 'Send a controlled cross-desk message to a peer Chief of Staff desk (handoff, consult, reply, escalation, or fyi) with server-derived sender identity, hop <= 2 cap, untrusted ~~~text cos-desk-mail fencing, pair wake quota, and silent-by-default delivery.',
+      description: 'Send structured mail/handoff/consult to a peer desk (see peers[] in cos_overview).',
       parameters: {
         type: 'object',
         properties: {
-          toDeskId: { type: 'string', description: 'Target peer desk id (from peers[] in cos_overview).' },
-          kind: { type: 'string', enum: DESK_MAIL_KINDS, description: 'Message intent: handoff, consult, reply, escalation, or fyi.' },
-          subject: { type: 'string', maxLength: DESK_MAIL_SUBJECT_MAX, description: 'Concise subject line (<= 120 chars).' },
-          body: { type: 'string', maxLength: DESK_MAIL_BODY_MAX, description: 'Structured body (<= 4000 chars); wrapped in ~~~text cos-desk-mail on recipient.' },
+          toDeskId: { type: 'string' },
+          kind: { type: 'string', enum: DESK_MAIL_KINDS },
+          subject: { type: 'string', maxLength: DESK_MAIL_SUBJECT_MAX },
+          body: { type: 'string', maxLength: DESK_MAIL_BODY_MAX },
           refs: {
             type: 'object',
             properties: {
@@ -776,9 +716,9 @@ export function registerCosTools(cosRt) {
             },
             additionalProperties: false,
           },
-          delivery: { type: 'string', enum: DESK_MAIL_DELIVERIES, description: 'Default inbox. wake_once is permitted only for hop=1 handoff/consult; reply and other kinds force downgrade to silent inbox.' },
-          replyToId: { type: 'string', description: 'Optional inbox mail id being replied to (sets hop = parent.hop + 1; > 2 rejected with DESK_MAIL_HOP_LIMIT).' },
-          dedupeKey: { type: 'string', description: 'Optional sliding-window deduplication key.' },
+          delivery: { type: 'string', enum: DESK_MAIL_DELIVERIES },
+          replyToId: { type: 'string' },
+          dedupeKey: { type: 'string' },
         },
         required: ['toDeskId', 'kind', 'subject', 'body'],
         additionalProperties: false,
@@ -807,59 +747,66 @@ export function registerCosTools(cosRt) {
     }), 'chief-of-staff: cos_desk_send tool')
 
     toolCtx.effect(() => toolCtx.tools.register({
-      name: 'cos_subscribe',
+      name: 'cos_propose',
       host: 'independent',
-      description: 'List, propose, pause, or remove event subscriptions (GitHub PR/CI/Issue, inbound webhook, router event, Paseo trigger) for the current Chief of Staff desk. Newly proposed subscriptions wait in Needs You for owner approval before activating.',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: { type: 'string', enum: ['list', 'propose', 'pause', 'remove'] },
-          subscriptionId: { type: 'string' },
-          name: { type: 'string', maxLength: 100 },
-          source: { type: 'string', enum: SUBSCRIPTION_SOURCES },
-          deliveryAction: { type: 'string', enum: SUBSCRIPTION_ACTIONS },
-          filter: {
-            type: 'object',
-            properties: {
-              repo: { type: 'string' },
-              branch: { type: 'string' },
-              triggerName: { type: 'string' },
-              eventTypes: { type: 'array', items: { type: 'string' } },
-              labels: { type: 'array', items: { type: 'string' } },
-              containsText: { type: 'string' },
-              onlyFailing: { type: 'boolean' },
-            },
-            additionalProperties: false,
+      description: 'Propose an owner approval Action Card with 1-8 validated actions (single-source COS_ACTION_OPS including start_chain/stop_chain/resume_chain).',
+      parameters: buildCosProposeParametersSchema(),
+      output: {
+        schema: { type: 'object' },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+      },
+      async execute(args, exec) {
+        const sid = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
+        const title = cleanOptStr(args?.title, 120)
+        const brief = cleanOptStr(args?.brief, 600)
+        if (!title) throw new CosHttpError('cos_propose requires a non-empty title', 400, 'invalid_proposal')
+        if (!brief) throw new CosHttpError('cos_propose requires a non-empty brief', 400, 'invalid_proposal')
+        const parsed = cosActionDetailsSchema.safeParse({
+          ...(args?.deskId ? { deskId: args.deskId } : {}),
+          actions: args?.actions,
+        })
+        if (!parsed.success) {
+          throw new CosHttpError(parsed.error?.message || 'Invalid cos_propose action payload', 400, 'invalid_proposal')
+        }
+        const desk = cosRt.resolveTargetDesk({ deskId: parsed.data.deskId }, sid)
+        const cardId = `cos_prop_${randomUUID().slice(0, 12)}`
+        const proposal = {
+          action: 'cos_action',
+          title,
+          brief,
+          details: {
+            deskId: desk.id,
+            actions: parsed.data.actions,
           },
-          instruction: { type: 'string', maxLength: 1000 },
-        },
-        required: ['action'],
-        additionalProperties: false,
+        }
+        return {
+          ok: true,
+          proposed: true,
+          cardId,
+          deskId: desk.id,
+          title,
+          brief,
+          actions: parsed.data.actions,
+          actionCard: proposal,
+        }
       },
-      output: {
-        schema: { type: 'object' },
-        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
-      },
-      async execute(args, exec) {
-        const sid = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
-        return cosRt.extensions.manageSubscription(args ?? {}, sid, { ownerInitiated: false })
-      },
-    }), 'chief-of-staff: cos_subscribe tool')
+    }), 'chief-of-staff: cos_propose tool')
 
     toolCtx.effect(() => toolCtx.tools.register({
-      name: 'cos_adopt_session',
+      name: 'cos_manage',
       host: 'independent',
-      description: 'Adopt an existing standalone DSH conversation into the current Chief of Staff desk dispatches and task board without restarting context.',
+      description: 'Manage desk administration domains: subscribe (list/propose/pause/remove), adopt_session, pr_watch (list/watch/pause/resume/unwatch/poll_now), or propose_desk.',
       parameters: {
         type: 'object',
         properties: {
-          sessionId: { type: 'string', description: 'Existing DSH conversation session id to adopt.' },
-          taskId: { type: 'string', description: 'Optional existing task id or identifier to link.' },
-          title: { type: 'string', description: 'Optional task title when creating a board card.' },
-          projectId: { type: 'string' },
-          note: { type: 'string', maxLength: 1000 },
+          domain: { type: 'string', enum: [...COS_MANAGE_DOMAINS] },
+          action: { type: 'string', maxLength: 32 },
+          payload: {
+            type: 'object',
+            description: 'Domain params (subscriptionId/name/source/filter/instruction, sessionId/taskId/title/note, watchId/repo/number/url/autoHealMode, or desk name/scope/templateId/focusPrompt/reason).',
+          },
         },
-        required: ['sessionId'],
+        required: ['domain'],
         additionalProperties: false,
       },
       output: {
@@ -868,81 +815,37 @@ export function registerCosTools(cosRt) {
       },
       async execute(args, exec) {
         const sid = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
-        return cosRt.extensions.adoptSessionIntoDesk(args ?? {}, sid)
+        const domain = typeof args?.domain === 'string' ? args.domain.trim() : ''
+        const params = {
+          ...(args?.payload && typeof args.payload === 'object' && !Array.isArray(args.payload) ? args.payload : {}),
+          ...(args?.action !== undefined ? { action: args.action } : {}),
+        }
+        switch (domain) {
+          case 'subscribe':
+            return cosRt.extensions.manageSubscription(params, sid, { ownerInitiated: false })
+          case 'adopt_session':
+            return cosRt.extensions.adoptSessionIntoDesk(params, sid)
+          case 'pr_watch':
+            if (!cosRt.prWatchController) throw new CosHttpError('PR Watch is not initialized', 503, 'unavailable')
+            return cosRt.prWatchController.managePrWatch(params, sid, { ownerInitiated: false })
+          case 'propose_desk':
+            return cosRt.extensions.proposeDesk(params, sid)
+          default:
+            throw new CosHttpError(`Unknown cos_manage domain "${domain}"`, 400, 'invalid_domain')
+        }
       },
-    }), 'chief-of-staff: cos_adopt_session tool')
-
-    toolCtx.effect(() => toolCtx.tools.register({
-      name: 'cos_pr_watch',
-      host: 'independent',
-      description: 'Manage local 14-day GitHub PR watches (list, watch, pause, resume, unwatch, poll_now) with 3-round auto-heal circuit breaker, immediate pause on human push, and review-bot comment filtering. Agent watch requests start in report_only; stage_only or push_pr_branch submits a Needs You grant request for owner approval.',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: { type: 'string', enum: ['list', 'watch', 'pause', 'resume', 'unwatch', 'poll_now'] },
-          watchId: { type: 'string', maxLength: 80 },
-          host: { type: 'string', maxLength: 128 },
-          repo: { type: 'string', maxLength: 200, description: 'GitHub repository in "owner/repo" format.' },
-          number: { type: 'integer', minimum: 1, description: 'Pull request number.' },
-          url: { type: 'string', maxLength: 400, description: 'Optional full GitHub PR URL.' },
-          taskId: { type: 'string', maxLength: 128 },
-          identifier: { type: 'string', maxLength: 48 },
-          projectId: { type: 'string', maxLength: 128 },
-          autoHealMode: { type: 'string', enum: PR_AUTO_HEAL_MODES },
-          healEngine: { type: 'string', maxLength: 64 },
-          ignoredBotLogins: { type: 'array', items: { type: 'string', maxLength: 64 }, maxItems: 32 },
-        },
-        required: ['action'],
-        additionalProperties: false,
-      },
-      output: {
-        schema: { type: 'object' },
-        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
-      },
-      async execute(args, exec) {
-        const sid = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
-        if (!cosRt.prWatchController) throw new CosHttpError('PR Watch is not initialized', 503, 'unavailable')
-        return cosRt.prWatchController.managePrWatch(args ?? {}, sid, { ownerInitiated: false })
-      },
-    }), 'chief-of-staff: cos_pr_watch tool')
-
-    toolCtx.effect(() => toolCtx.tools.register({
-      name: 'cos_propose_desk',
-      host: 'independent',
-      description: 'Propose creating a new specialized Chief of Staff desk (optionally from a template) when recurring work warrants its own coordinator. Submits a grant_request card in Needs You for owner approval.',
-      parameters: {
-        type: 'object',
-        properties: {
-          name: { type: 'string', maxLength: 80 },
-          scope: { type: 'string', enum: DESK_SCOPES },
-          templateId: { type: 'string', maxLength: 48 },
-          focusPrompt: { type: 'string', maxLength: 4000 },
-          projectIds: { type: 'array', items: { type: 'string' } },
-          cwd: { type: 'string', maxLength: 240 },
-          reason: { type: 'string', maxLength: 600 },
-        },
-        required: ['name'],
-        additionalProperties: false,
-      },
-      output: {
-        schema: { type: 'object' },
-        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
-      },
-      async execute(args, exec) {
-        const sid = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
-        return cosRt.extensions.proposeDesk(args ?? {}, sid)
-      },
-    }), 'chief-of-staff: cos_propose_desk tool')
+    }), 'chief-of-staff: cos_manage tool')
 
     toolCtx.effect(() => toolCtx.tools.register({
       name: 'cos_chain',
       host: 'independent',
-      description: 'Inspect, stop, or start a deterministic host-managed ChainGrant (status, stop, create_and_start). create_and_start requires high-confidence explicit owner combo authorization (same gate as edit_commit) or returns chain_grant_requires_action_card so CoS emits a start_chain Action Card.',
+      description: 'Inspect, stop, resume, or start a host-managed ChainGrant (status, stop, resume, create_and_start).',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['status', 'stop', 'create_and_start'] },
+          action: { type: 'string', enum: ['status', 'stop', 'resume', 'create_and_start'] },
           chainId: { type: 'string', maxLength: 80 },
+          fromTaskId: { type: 'string', maxLength: 128 },
           reason: { type: 'string', maxLength: 180 },
           taskIds: {
             type: 'array',
@@ -965,6 +868,7 @@ export function registerCosTools(cosRt) {
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
       },
       async execute(args, exec) {
+        await cosRt.ensureReady()
         const sid = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
         const ownerDesk = sid ? findDeskByActiveSession(cosRt.registry, sid) : null
         if (!ownerDesk) {
@@ -989,6 +893,65 @@ export function registerCosTools(cosRt) {
           }
         }
         const callerMode = sid ? cosRt.getActiveTurnMode(sid) : null
+        if (action === 'resume') {
+          const targetChainId = typeof args?.chainId === 'string' ? args.chainId.trim() : ''
+          if (!targetChainId) {
+            return { ok: false, code: 'invalid_chain_id', error: 'cos_chain(resume) requires chainId.' }
+          }
+          const existingChain = await store.getChain(ownerDesk.id, targetChainId).catch(() => null)
+          if (!existingChain) {
+            return { ok: false, code: 'chain_not_found', error: `ChainGrant "${targetChainId}" not found on desk "${ownerDesk.id}".` }
+          }
+          if (callerMode?.mode === 'loop') {
+            return {
+              ok: false,
+              code: 'chain_grant_owner_only',
+              error: 'CHAIN_GRANT_OWNER_ONLY: cos_chain(resume) is prohibited in scheduled loop turns.',
+            }
+          }
+          if (callerMode?.mode === 'auto-relay') {
+            const chainLease = normalizeCapabilityLease({
+              grantTier: existingChain.maxGrantTier,
+              allowServiceRestart: Object.values(existingChain.stepSpecs ?? {}).some(s => s?.allowServiceRestart === true),
+              expiresAt: existingChain.expiresAt,
+            })
+            const validLease = Date.now() < existingChain.expiresAt
+            const ownerAuthorized = Boolean(existingChain.authorizedBy && existingChain.authorizedBy !== 'unverified')
+            if (!validLease || !ownerAuthorized || !chainLease.reversible) {
+              return {
+                ok: false,
+                code: 'chain_resume_requires_owner',
+                error: `CHAIN_RESUME_REQUIRES_OWNER: chain "${targetChainId}" cannot be auto-resumed in auto-relay (${!validLease ? 'expired' : (!chainLease.reversible ? 'irreversible_scope' : 'unverified_auth')}).`,
+              }
+            }
+            if (args?.fromTaskId) {
+              const cleanFrom = String(args.fromTaskId).trim()
+              const matched = existingChain.allowedTaskIds.includes(cleanFrom)
+                || Object.values(existingChain.dispatchedTaskIds ?? {}).some(d => d?.identifier === cleanFrom)
+              if (!matched) {
+                return {
+                  ok: false,
+                  code: 'chain_task_not_allowed',
+                  error: `CHAIN_TASK_NOT_ALLOWED: "${cleanFrom}" is not in authorized ChainGrant "${targetChainId}".`,
+                }
+              }
+            }
+          }
+          try {
+            return await cosRt.resumeChainGrant({
+              desk: ownerDesk,
+              chainId: targetChainId,
+              fromTaskId: args?.fromTaskId ?? null,
+              ttlMinutes: args?.ttlMinutes ?? null,
+              callerSessionId: sid,
+            })
+          } catch (err) {
+            if (err instanceof CosHttpError) {
+              return { ok: false, code: err.code, error: err.message, ...(err.extra ?? {}) }
+            }
+            throw err
+          }
+        }
         if (callerMode?.mode === 'auto-relay' || callerMode?.mode === 'loop') {
           return {
             ok: false,
@@ -1016,64 +979,80 @@ export function registerCosTools(cosRt) {
             ? args.maxGrantTier.trim()
             : 'edit_verify'
           const grantReason = typeof args?.grantReason === 'string' ? args.grantReason.trim() : ''
-          if (dispatchDefaults.comboGrantPolicy === 'action_card_only') {
-            return {
-              ok: false,
-              code: 'chain_grant_requires_action_card',
-              error: `CHAIN_GRANT_REQUIRES_ACTION_CARD: desk "${ownerDesk.id}" requires owner Action Card sign-off for ChainGrant.`,
-              hint: 'Emit a start_chain Action Card for 1-click owner approval.',
-            }
-          }
-          if (!ownerDesk.decisionModelSelection) {
-            return {
-              ok: false,
-              code: 'chain_grant_requires_action_card',
-              error: 'CHAIN_GRANT_REQUIRES_ACTION_CARD: no decisionModelSelection configured to verify explicit owner combo authorization in this turn.',
-              hint: 'Emit a start_chain Action Card for 1-click owner approval.',
-            }
-          }
-          const judgeSid = sid || ownerDesk.activeSessionId || null
-          const callerEvents = judgeSid ? await cosRt.readWorkerEventsSnapshot(judgeSid) : null
-          const ownerMessages = extractRecentOwnerMessages(callerEvents)
-          const judgeResult = await judgeComboGrantAuthorization(ctx, {
-            modelSelection: ownerDesk.decisionModelSelection,
-            ownerMessages,
+          const capabilityLease = normalizeCapabilityLease({
             grantTier: maxGrantTier,
             allowServiceRestart: args?.allowTerminalPushOrRestart === true,
-            taskTitle: `Chain (${Array.isArray(args?.taskIds) ? args.taskIds.join(', ') : ''})`,
-            grantReason,
-            sessionId: judgeSid,
+            reason: grantReason,
           })
-          if (judgeResult?.ok && judgeResult.decision === 'deny') {
-            return {
-              ok: false,
-              code: 'chain_grant_judge_denied',
-              error: `CHAIN_GRANT_JUDGE_DENIED: decision model rejected ChainGrant (${judgeResult.reason}).`,
-              decisionJudge: judgeResult,
+          const boundary = evaluateCapabilityLeaseBoundary(capabilityLease, {
+            ownerTurn: true,
+            ownerInitiated: false,
+            comboGrantPolicy: dispatchDefaults.comboGrantPolicy,
+            hasDecisionModel: Boolean(ownerDesk.decisionModelSelection),
+            backgroundMode: callerMode?.mode ?? null,
+          })
+          let authorizedBy = 'owner_turn_reversible'
+          let effectiveGrantReason = grantReason
+          if (boundary.decision === 'allow') {
+            authorizedBy = 'owner_turn_reversible'
+            effectiveGrantReason = grantReason || `Owner authorized reversible ${maxGrantTier} chain in turn`
+          } else if (boundary.decision === 'require_judge') {
+            const judgeSid = sid || ownerDesk.activeSessionId || null
+            const callerEvents = judgeSid ? await cosRt.readWorkerEventsSnapshot(judgeSid) : null
+            const ownerMessages = extractRecentOwnerMessages(callerEvents)
+            const judgeResult = await judgeComboGrantAuthorization(ctx, {
+              modelSelection: ownerDesk.decisionModelSelection,
+              ownerMessages,
+              grantTier: maxGrantTier,
+              allowServiceRestart: args?.allowTerminalPushOrRestart === true,
+              taskTitle: `Chain (${Array.isArray(args?.taskIds) ? args.taskIds.join(', ') : ''})`,
+              grantReason,
+              sessionId: judgeSid,
+            })
+            if (judgeResult?.ok && judgeResult.decision === 'deny') {
+              return {
+                ok: false,
+                code: 'chain_grant_judge_denied',
+                error: `CHAIN_GRANT_JUDGE_DENIED: decision model rejected irreversible ChainGrant (${judgeResult.reason}).`,
+                decisionJudge: judgeResult,
+                capabilityLease,
+              }
             }
-          }
-          if (!judgeResult?.ok || judgeResult.decision !== 'allow' || judgeResult.confidence !== 'high') {
+            if (!judgeResult?.ok || judgeResult.decision !== 'allow' || judgeResult.confidence !== 'high') {
+              return {
+                ok: false,
+                code: 'chain_grant_requires_action_card',
+                error: `CHAIN_GRANT_REQUIRES_ACTION_CARD: irreversible scope (${capabilityLease.irreversibleScopes.join(', ')}) requires explicit owner confirmation (${judgeResult?.reason || 'low_confidence'}).`,
+                hint: 'Emit a start_chain Action Card for 1-click owner approval.',
+                decisionJudge: judgeResult,
+                capabilityLease,
+              }
+            }
+            authorizedBy = 'owner_turn_judged'
+            effectiveGrantReason = grantReason || judgeResult.reason || 'Owner approved irreversible chain in turn'
+          } else {
             return {
               ok: false,
               code: 'chain_grant_requires_action_card',
-              error: `CHAIN_GRANT_REQUIRES_ACTION_CARD: decision model could not confirm high-confidence explicit owner authorization (${judgeResult?.reason || 'low_confidence'}).`,
+              error: `CHAIN_GRANT_REQUIRES_ACTION_CARD: irreversible scope (${capabilityLease.irreversibleScopes.join(', ') || maxGrantTier}) requires owner Action Card sign-off.`,
               hint: 'Emit a start_chain Action Card for 1-click owner approval.',
-              decisionJudge: judgeResult,
+              capabilityLease,
             }
           }
           try {
-            return await cosRt.startChainGrant({
+            const started = await cosRt.startChainGrant({
               desk: ownerDesk,
               taskIds: args?.taskIds,
               maxGrantTier,
               workspaceStrategy: args?.workspaceStrategy ?? null,
               ttlMinutes: args?.ttlMinutes ?? null,
               stepOverrides: args?.stepOverrides ?? null,
-              grantReason: grantReason || judgeResult.reason || 'Owner approved chain in turn',
-              authorizedBy: 'owner_turn_judged',
+              grantReason: effectiveGrantReason,
+              authorizedBy,
               allowTerminalPushOrRestart: args?.allowTerminalPushOrRestart === true,
               callerSessionId: sid,
             })
+            return { ...started, capabilityLease }
           } catch (err) {
             if (err instanceof CosHttpError) {
               return { ok: false, code: err.code, error: err.message, ...(err.extra ?? {}) }

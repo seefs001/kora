@@ -198,7 +198,7 @@ window.__ModuleLoader__.load({
     function createEvidenceViews(api) {
       const {
         t: tCore, relTime, fetchJson, isComp, toastOk,
-        useLocaleRev, useSlice, refresh,
+        useLocaleRev, useSlice, refresh, syncAfterMutation,
         openArtifact, openBoardTask, openSession,
         registerEvidenceLocale, bindEvidenceLocale,
       } = api
@@ -536,7 +536,7 @@ window.__ModuleLoader__.load({
             }
             const res = await fetchJson('/chief-of-staff/pr-action', { method: 'POST', body: payload })
             toastOk(op === 'pr_fix_ci' ? et('prFixDispatched') : et('prSuccess'))
-            void refresh()
+            void (syncAfterMutation ? syncAfterMutation(deskId) : refresh())
             onSuccess?.(res)
             if (op === 'pr_fix_ci' && res?.sessionId) {
               openSession?.(res.sessionId, deskId)
@@ -563,8 +563,9 @@ window.__ModuleLoader__.load({
           h(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: onClose }, et('prCancel')),
           h(Button, {
             size: 'sm',
-            variant: 'primary',
+            variant: (op === 'pr_merge' || op === 'pr_approve' || op === 'pr_comment') ? 'outline' : 'primary',
             className: op === 'pr_merge' ? 'cos-ev-danger-btn' : undefined,
+            'data-cos-danger': (op === 'pr_merge' || op === 'pr_approve' || op === 'pr_comment') ? op : undefined,
             disabled: submitDisabled,
             onClick: () => void submit(),
           }, confirmLabel))

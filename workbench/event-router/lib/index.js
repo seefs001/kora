@@ -1033,6 +1033,13 @@ export async function apply(ctx, config = {}) {
       modeReason: res.state.reason,
     })
     if (res.changed) {
+      ctx.emit?.('event-router/mode-changed', {
+        prevMode: res.prevMode,
+        mode: res.mode,
+        updatedAt: res.state.updatedAt,
+        updatedBy: res.state.updatedBy,
+        reason: res.state.reason,
+      })
       ingestEnvelope(createEnvelope({
         type: 'router.mode.changed',
         source: 'event-router',

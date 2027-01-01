@@ -27,10 +27,13 @@ import {
   ACTIVATE_PATH,
   ADOPT_PATH,
   ARTIFACT_PATH,
+  CHAIN_PATH,
   CONSULT_CHATS_PATH,
   CONSUME_INBOX_PATH,
+  DESK_VIEW_PATH,
   DESKS_PATH,
   DISPATCH_PATH,
+  EVENTS_PATH,
   LOOPS_PATH,
   NEEDS_YOU_PATH,
   PR_ACTION_PATH,
@@ -79,6 +82,11 @@ export function registerCosRoutes(cosRt) {
       if (req.method !== 'GET') return sendJson(res, 405, { ok: false, message: 'GET only' }, { allow: 'GET' })
       try {
         const url = new URL(req.url || STATE_PATH, 'http://localhost')
+        if (url.searchParams.get('summary') === '1' || url.searchParams.get('mode') === 'summary') {
+          const summary = await cosRt.buildSummaryState()
+          sendJson(res, 200, { ok: true, ...summary })
+          return
+        }
         const deskId = url.searchParams.get('deskId') || null
         const fp = await cosRt.computeStateFingerprint(deskId)
         if (matchesEtag(req.headers?.['if-none-match'], fp.etag)) {
@@ -104,6 +112,96 @@ export function registerCosRoutes(cosRt) {
       }
     },
   }), `chief-of-staff: GET ${STATE_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: EVENTS_PATH,
+    handler: async (req, res, peer) => {
+      if (!requireOwner(res, peer)) return
+      if (req.method !== 'GET') return sendJson(res, 405, { ok: false, message: 'GET only' }, { allow: 'GET' })
+      try {
+        const url = new URL(req.url || EVENTS_PATH, 'http://localhost')
+        const deskId = url.searchParams.get('deskId')?.trim() || null
+        await cosRt.registerSseClient(res, { deskId })
+      } catch (err) {
+        if (!res.headersSent) sendError(res, err, err?.status || 500)
+      }
+    },
+  }), `chief-of-staff: GET ${EVENTS_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: DESK_VIEW_PATH,
+    handler: async (req, res, peer) => {
+      if (!requireOwner(res, peer)) return
+      if (req.method !== 'GET') return sendJson(res, 405, { ok: false, message: 'GET only' }, { allow: 'GET' })
+      try {
+        const url = new URL(req.url || DESK_VIEW_PATH, 'http://localhost')
+        await cosRt.ensureReady()
+        const deskId = url.searchParams.get('deskId')?.trim() || cosRt.registry.defaultDeskId
+        const includeWiki = url.searchParams.get('includeWiki') !== '0'
+        const detail = await cosRt.buildDeskDetail(deskId, { includeWiki })
+        sendJson(res, 200, detail)
+      } catch (err) {
+        sendError(res, err, err?.status || 400)
+      }
+    },
+  }), `chief-of-staff: GET ${DESK_VIEW_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: CHAIN_PATH,
+    handler: async (req, res, peer) => {
+      if (!requireOwner(res, peer)) return
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, message: 'POST only' }, { allow: 'POST' })
+      const body = await readJsonBody(req, res)
+      if (!body) return
+      try {
+        await cosRt.ensureReady()
+        const targetDesk = cosRt.resolveTargetDesk(body, null)
+        const action = typeof body.action === 'string' ? body.action.trim() : ''
+        if (action === 'stop_chain' || action === 'stop') {
+          const out = await cosRt.stopChainGrant({
+            deskId: targetDesk.id,
+            chainId: body.chainId,
+            reason: cleanOptStr(body.reason, 180) || 'owner_stopped',
+          })
+          const detail = await cosRt.buildDeskDetail(targetDesk.id, { includeWiki: true })
+          return sendJson(res, 200, { ...out, deskId: targetDesk.id, desk: detail.desk })
+        }
+        if (action === 'resume_chain' || action === 'resume') {
+          const out = await cosRt.resumeChainGrant({
+            desk: targetDesk,
+            deskId: targetDesk.id,
+            chainId: body.chainId,
+            fromTaskId: body.fromTaskId ?? null,
+            ttlMinutes: body.ttlMinutes ?? null,
+            callerSessionId: targetDesk.activeSessionId ?? null,
+          })
+          const detail = await cosRt.buildDeskDetail(targetDesk.id, { includeWiki: true })
+          return sendJson(res, 200, { ...out, deskId: targetDesk.id, desk: detail.desk })
+        }
+        if (action === 'clear_ended' || action === 'archive_ended' || action === 'archive_chain') {
+          const chainIds = Array.isArray(body.chainIds)
+            ? body.chainIds
+            : (typeof body.chainId === 'string' && body.chainId.trim() ? [body.chainId.trim()] : null)
+          const out = await cosRt.archiveEndedChains({
+            deskId: targetDesk.id,
+            chainIds,
+          })
+          const detail = await cosRt.buildDeskDetail(targetDesk.id, { includeWiki: true })
+          return sendJson(res, 200, { ...out, deskId: targetDesk.id, desk: detail.desk })
+        }
+        if (action === 'status') {
+          const detail = await cosRt.buildDeskDetail(targetDesk.id, { includeWiki: false })
+          return sendJson(res, 200, { ok: true, deskId: targetDesk.id, chains: detail.desk?.chains ?? [] })
+        }
+        throw new CosHttpError(`Unsupported chain action "${action}"`, 400, 'invalid_action')
+      } catch (err) {
+        sendError(res, err, err?.status || 400)
+      }
+    },
+  }), `chief-of-staff: POST ${CHAIN_PATH}`)
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
@@ -291,7 +389,7 @@ export function registerCosRoutes(cosRt) {
           })
           if (out?.ok !== false) {
             cosRt.cachedFullState = null
-            cosRt.bumpRuntimeMetaRev()
+            cosRt.bumpRuntimeMetaRev(targetDesk.id, 'wiki:ingest')
           }
         } else if (body.action === 'lint_preview') out = await cosRt.runReplyOnlyWikiLint(targetDesk)
         else if (body.action === 'apply_tidy_up') {
@@ -305,7 +403,7 @@ export function registerCosRoutes(cosRt) {
           })
           if (out?.ok !== false && out?.changed !== false) {
             cosRt.cachedFullState = null
-            cosRt.bumpRuntimeMetaRev()
+            cosRt.bumpRuntimeMetaRev(targetDesk.id, 'wiki:tidy-up')
           }
         } else if (body.action === 'forget') {
           out = await store.forgetWikiEntry(targetDesk.id, {
@@ -320,7 +418,7 @@ export function registerCosRoutes(cosRt) {
           })
           if (out?.ok !== false) {
             cosRt.cachedFullState = null
-            cosRt.bumpRuntimeMetaRev()
+            cosRt.bumpRuntimeMetaRev(targetDesk.id, 'wiki:forget')
           }
         } else if (body.action === 'history') {
           out = {
@@ -334,7 +432,7 @@ export function registerCosRoutes(cosRt) {
           })
           if (out?.ok !== false) {
             cosRt.cachedFullState = null
-            cosRt.bumpRuntimeMetaRev()
+            cosRt.bumpRuntimeMetaRev(targetDesk.id, 'wiki:undo')
           }
         } else if (body.action === 'notes') {
           const notes = await store.getWorkerNotes(targetDesk.id, { limit: body.limit ?? 20 })
@@ -349,7 +447,7 @@ export function registerCosRoutes(cosRt) {
             ...(await store.archiveWorkerNotes(targetDesk.id, Array.isArray(body.fileNames) ? body.fileNames : [])),
           }
           cosRt.cachedFullState = null
-          cosRt.bumpRuntimeMetaRev()
+          cosRt.bumpRuntimeMetaRev(targetDesk.id, 'wiki:synthesize-notes')
         } else throw new CosHttpError(`Unsupported wiki action "${body.action ?? ''}"`, 400, 'unsupported_action')
         sendJson(res, out?.ok === false ? 409 : 200, { ok: out?.ok !== false, deskId: targetDesk.id, ...out })
       } catch (err) {
@@ -554,7 +652,7 @@ export function registerCosRoutes(cosRt) {
             overwrite: true,
           })
           cosRt.cachedFullState = null
-          cosRt.bumpRuntimeMetaRev()
+          cosRt.bumpRuntimeMetaRev(targetDesk.id, 'loops:playbook')
           return sendJson(res, 200, out)
         }
         throw new CosHttpError(`Unsupported loops action "${action}"`, 400, 'unsupported_action')

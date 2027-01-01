@@ -282,6 +282,10 @@ export function apply(ctx) {
     managePrWatch: (opts = {}, callerSessionId = null, flags = {}) => cosRt.prWatchController.managePrWatch(opts, callerSessionId, flags),
     executeOwnerPrAction: (opts = {}, callerSessionId = null, flags = {}) => cosRt.executeOwnerPrAction(opts, callerSessionId, flags),
     getTaskEvidence: (opts = {}) => cosRt.getTaskEvidence(opts),
+    getProjectionMetrics: () => ({
+      rebuildCounts: Object.fromEntries(cosRt.deskRebuildCounts),
+      sseClients: cosRt.sseClients.size,
+    }),
     async gcRemoteWorktrees(opts = {}) {
       await cosRt.ensureReady()
       if (opts?.dispatch) {
@@ -356,6 +360,7 @@ export function apply(ctx) {
   ctx.effect(() => () => {
     cosRt.closed = true
     cosRt.cachedFullState = null
+    cosRt.closeSseStreams?.()
     if (cosRt.githubPollTimer) {
       clearInterval(cosRt.githubPollTimer)
       cosRt.githubPollTimer = null

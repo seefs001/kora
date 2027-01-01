@@ -1,21 +1,23 @@
 import { createHash } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import { basename, dirname, join, resolve as resolvePath } from 'node:path'
+import { COS_ALL_TOOL_NAMES, COS_SEAT_HIDDEN_TOOLS } from '../../../_shared/cos-action-contract.js'
 import { GITHUB_PANEL_BRIDGE_KEY } from '../pr-watch.js'
 import { setBoundedMap } from '../session-lifecycle.js'
 import {
-  AUTO_WAKE_MAX_CONSECUTIVE,
   collectOverviewBucketsForDesk,
   DEFAULT_DESK_ID,
   DEFAULT_PROJECT_ID,
   findDeskByActiveSession,
   findDeskById,
+  projectDeskChainsView,
   relayTimings,
   resolveBoardProjectByRef,
   resolveDeskForProject,
   resolveEffectiveGrantTier,
   sanitizeDispatchGrant,
   shortHash,
+  taskBelongsToDesk,
   TURN_MODE_TTL_MS,
 } from '../state.js'
 import {
@@ -59,9 +61,82 @@ export function registerCosViews(cosRt) {
     sessionComboGrants,
   } = cosRt
 
-  const bumpRuntimeMetaRev = () => {
-    cosRt.runtimeMetaRev += 1
+  const deskViewCache = new Map()
+  const deskMetaRevs = new Map()
+  const deskRebuildCounts = new Map()
+  let globalMetaRev = 0
+  let projectionRev = 0
+  const sseClients = new Map()
+  const dirtySseDesks = new Set()
+  let dirtySseGlobal = false
+  let dirtySseRouterMode = false
+  let sseFlushTimer = null
+  let sseFlushRunning = false
+
+  const writeSseEvent = (res, eventName, payload) => {
+    if (!res || res.destroyed || res.writableEnded) return false
+    try {
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`)
+      return true
+    } catch {
+      return false
+    }
   }
+
+  const removeSseClient = res => {
+    const entry = sseClients.get(res)
+    if (!entry) return
+    clearInterval(entry.heartbeat)
+    sseClients.delete(res)
+  }
+
+  const notifyCosChange = ({ deskId = null, global = false, routerModeChanged = false } = {}) => {
+    if (cosRt.closed) return
+    if (routerModeChanged) dirtySseRouterMode = true
+    if (global) {
+      dirtySseGlobal = true
+    } else if (typeof deskId === 'string' && deskId.trim()) {
+      dirtySseDesks.add(deskId.trim())
+    } else if (!routerModeChanged) {
+      dirtySseGlobal = true
+    }
+    if (sseClients.size === 0) return
+    if (sseFlushTimer || sseFlushRunning) return
+    sseFlushTimer = setTimeout(() => {
+      sseFlushTimer = null
+      void flushSseUpdates()
+    }, 20)
+    sseFlushTimer.unref?.()
+  }
+
+  const bumpRuntimeMetaRev = (deskId = null, reason = 'meta') => {
+    cosRt.runtimeMetaRev += 1
+    cosRt.cachedFullState = null
+    const cleanDesk = typeof deskId === 'string' && deskId.trim() ? deskId.trim() : null
+    if (cleanDesk) {
+      deskMetaRevs.set(cleanDesk, (deskMetaRevs.get(cleanDesk) ?? 0) + 1)
+      notifyCosChange({ deskId: cleanDesk, reason })
+    } else {
+      globalMetaRev += 1
+      notifyCosChange({ global: true, reason })
+    }
+  }
+
+  const unsubStoreChanges = typeof store.subscribe === 'function'
+    ? store.subscribe(evt => {
+        cosRt.cachedFullState = null
+        if (!evt?.deskId || evt.kind === 'registry') {
+          notifyCosChange({ global: true, reason: `store:${evt?.kind ?? 'change'}` })
+        } else {
+          notifyCosChange({ deskId: evt.deskId, reason: `store:${evt.kind}` })
+        }
+      })
+    : () => {}
+
+  ctx.on?.('event-router/mode-changed', () => {
+    cosRt.cachedFullState = null
+    notifyCosChange({ routerModeChanged: true, reason: 'event-router:mode' })
+  })
 
   const withWorktreeCreateLock = async (repoKey, fn) => {
     const key = repoKey || 'default'
@@ -556,34 +631,43 @@ export function registerCosViews(cosRt) {
     }
   }
 
-  const COS_DESK_TOOL_NAMES = [
-    'cos_overview',
-    'cos_dispatch',
-    'cos_steer',
-    'cos_shift',
-    'cos_wiki',
-    'cos_worker_inspect',
-    'cos_artifact',
-    'cos_desk_send',
-    'cos_subscribe',
-    'cos_adopt_session',
-    'cos_pr_watch',
-    'cos_propose_desk',
-  ]
+  const COS_DESK_TOOL_NAMES = COS_ALL_TOOL_NAMES
 
   const cosToolRestrictions = new Map()
+  const cosSeatHiddenToolRestrictions = new Map()
+
+  const releaseCosSeatHiddenRestriction = agent => {
+    const dispose = cosSeatHiddenToolRestrictions.get(agent)
+    if (!dispose) return
+    cosSeatHiddenToolRestrictions.delete(agent)
+    try { dispose() } catch {}
+  }
 
   const releaseCosToolRestriction = agent => {
     const dispose = cosToolRestrictions.get(agent)
-    if (!dispose) return
-    cosToolRestrictions.delete(agent)
-    try { dispose() } catch {}
+    if (dispose) {
+      cosToolRestrictions.delete(agent)
+      try { dispose() } catch {}
+    }
+    releaseCosSeatHiddenRestriction(agent)
+  }
+
+  const clearAllCosToolRestrictions = () => {
+    for (const dispose of cosToolRestrictions.values()) {
+      try { dispose() } catch {}
+    }
+    cosToolRestrictions.clear()
+    for (const dispose of cosSeatHiddenToolRestrictions.values()) {
+      try { dispose() } catch {}
+    }
+    cosSeatHiddenToolRestrictions.clear()
   }
 
   const syncCosToolScopeForAgent = agent => {
     if (!agent || cosRt.closed) return
     const isSubagent = agent.session?.header?.origin === 'subagent'
     if (isSubagent) {
+      releaseCosSeatHiddenRestriction(agent)
       if (!cosToolRestrictions.has(agent) && typeof agent.ctx?.tools?.restrict === 'function') {
         try {
           cosToolRestrictions.set(agent, agent.ctx.tools.restrict({ deny: COS_DESK_TOOL_NAMES }))
@@ -593,19 +677,33 @@ export function registerCosViews(cosRt) {
     }
     if (!cosRt.registryLoaded) return
     const sid = agent.session?.id ?? ''
+    const isActiveDeskSeat = Boolean(sid && findDeskByActiveSession(cosRt.registry, sid))
     const isDeskSession = Boolean(
-      sid && (
-        findDeskByActiveSession(cosRt.registry, sid)
-        || getActiveTurnMode(sid)?.mode === 'consult-sidechat'
+      isActiveDeskSeat
+      || (sid && (
+        getActiveTurnMode(sid)?.mode === 'consult-sidechat'
         || pendingConsultBySession.has(sid)
-      ),
+      )),
     )
     if (isDeskSession) {
-      releaseCosToolRestriction(agent)
+      const disposeNonDesk = cosToolRestrictions.get(agent)
+      if (disposeNonDesk) {
+        cosToolRestrictions.delete(agent)
+        try { disposeNonDesk() } catch {}
+      }
     } else if (!cosToolRestrictions.has(agent) && typeof agent.ctx?.tools?.restrict === 'function') {
       try {
         cosToolRestrictions.set(agent, agent.ctx.tools.restrict({ deny: COS_DESK_TOOL_NAMES }))
       } catch {}
+    }
+    if (isActiveDeskSeat) {
+      if (!cosSeatHiddenToolRestrictions.has(agent) && typeof agent.ctx?.tools?.restrict === 'function') {
+        try {
+          cosSeatHiddenToolRestrictions.set(agent, agent.ctx.tools.restrict({ deny: COS_SEAT_HIDDEN_TOOLS }))
+        } catch {}
+      }
+    } else {
+      releaseCosSeatHiddenRestriction(agent)
     }
   }
 
@@ -717,6 +815,7 @@ export function registerCosViews(cosRt) {
     const all = await store.getAllDispatches(cosRt.registry).catch(() => [])
     const unsettled = all.filter(item => !item.settledAt)
     cosRt.hydratedBoardRef = tb
+    await cosRt.reconcileSettledChains?.().catch(err => cosRt.logAsyncError('reconcile-settled-chains', err))
     if (unsettled.length === 0) return 0
     return tb.hydrateDispatchedMeta(unsettled)
   }
@@ -761,6 +860,7 @@ export function registerCosViews(cosRt) {
       const allDispatches = await store.getAllDispatches(loaded).catch(() => [])
       syncTrackedWorkersFromList(allDispatches)
       await hydrateBoardDispatches()
+      await cosRt.reconcileSettledChains?.().catch(err => cosRt.logAsyncError('reconcile-settled-chains', err))
       await cosRt.reconcileAcpPendingInteractions().catch(err => cosRt.logAsyncError('reconcile-acp-interactions', err))
       for (const desk of loaded.desks) {
         if (!desk.activeSessionId || desk.paused || desk.autoWakePolicy === 'passive_only') continue
@@ -830,7 +930,8 @@ export function registerCosViews(cosRt) {
   }
 
   const buildDeskView = async (desk, boardState, runtimeSnap, allDispatches, { includeWiki = true, hostSchedules = null } = {}) => {
-    const [inbox, wikiIndex, deskSched, subscriptions, prWatches, workerNotes, consultChats] = await Promise.all([
+    deskRebuildCounts.set(desk.id, (deskRebuildCounts.get(desk.id) ?? 0) + 1)
+    const [inbox, wikiIndex, deskSched, subscriptions, prWatches, workerNotes, consultChats, rawChains] = await Promise.all([
       store.getInbox(desk.id),
       includeWiki ? store.readWikiIndex(desk.id, desk.name) : Promise.resolve(null),
       cosRt.collectDeskSchedules(desk, hostSchedules),
@@ -838,10 +939,12 @@ export function registerCosViews(cosRt) {
       store.getPrWatches(desk.id).catch(() => []),
       store.getWorkerNotes(desk.id, { limit: 12 }).catch(() => []),
       cosRt.extensions ? cosRt.extensions.listConsultChatsForDesk(desk.id).catch(() => []) : Promise.resolve([]),
+      store.getChains(desk.id).catch(() => []),
     ])
     syncTrackedWorkersFromList(allDispatches)
     const visible = visibleWorkerInbox(desk.id, inbox, allDispatches)
     const effectiveRuntime = augmentRuntimeSnapshotWithAcp(runtimeSnap, allDispatches)
+    const chains = projectDeskChainsView(rawChains, boardState, effectiveRuntime, allDispatches)
     const buckets = collectOverviewBucketsForDesk(
       desk,
       cosRt.registry,
@@ -910,6 +1013,7 @@ export function registerCosViews(cosRt) {
       needsYou,
       workerNotes,
       consultChats,
+      chains,
       loops: loopsView,
       autoShift: desk.autoShift,
       wiki: wikiIndex
@@ -932,7 +1036,6 @@ export function registerCosViews(cosRt) {
         policy: desk.autoWakePolicy,
         paused: desk.paused,
         consecutiveAutoRelays: consecutiveAutoRelaysByDesk.get(desk.id) ?? 0,
-        maxConsecutive: AUTO_WAKE_MAX_CONSECUTIVE,
         lastAutoRelayAt: lastAutoRelayAtByDesk.get(desk.id) ?? null,
         lastQuietAt: lastQuietAtByDesk.get(desk.id) ?? null,
         pendingDebounce: autoRelayTimersByDesk.has(desk.id),
@@ -978,27 +1081,121 @@ export function registerCosViews(cosRt) {
     }
   }
 
+  const computeDeskViewSignature = (desk, boardState, runtimeSnap, allDispatches, { includeWiki = true, hostSchedules = null } = {}) => {
+    const deskDispatches = Array.isArray(allDispatches)
+      ? allDispatches.filter(d => d && d.deskId === desk.id)
+      : []
+    const sessionIds = new Set()
+    if (desk.activeSessionId) sessionIds.add(desk.activeSessionId)
+    for (const d of deskDispatches) {
+      if (d.sessionId) sessionIds.add(d.sessionId)
+    }
+    const boardTasks = Array.isArray(boardState?.tasks)
+      ? boardState.tasks
+          .filter(t => taskBelongsToDesk(t, desk, cosRt.registry))
+          .map(t => {
+            if (Array.isArray(t.sessionIds)) {
+              for (const sid of t.sessionIds) if (sid) sessionIds.add(sid)
+            }
+            if (t.primarySessionId) sessionIds.add(t.primarySessionId)
+            return [t.id, t.rev ?? 0, t.statusId ?? '', t.updatedAt ?? 0, t.title ?? '', t.priority ?? '', (t.sessionIds ?? []).join(',')]
+          })
+      : []
+    const boardStages = Array.isArray(boardState?.stages)
+      ? boardState.stages.map(s => [s.id, s.category, s.name, s.position ?? 0])
+      : []
+    const rtSessions = runtimeSnap?.sessions && typeof runtimeSnap.sessions === 'object' ? runtimeSnap.sessions : {}
+    const deskRt = {}
+    for (const sid of [...sessionIds].toSorted()) {
+      if (rtSessions[sid]) deskRt[sid] = rtSessions[sid]
+    }
+    const acpSig = [...sessionIds]
+      .toSorted()
+      .map(sid => {
+        const m = activeAcpInteractionsBySession.get(sid)
+        return m && m.size > 0 ? `${sid}:${[...m.keys()].toSorted().join(',')}` : ''
+      })
+      .filter(Boolean)
+      .join(';')
+    const schedSig = Array.isArray(hostSchedules)
+      ? hostSchedules
+          .filter(s => s && (s.deskId === desk.id || (Array.isArray(desk.loops) && desk.loops.some(l => l.scheduleId === s.id))))
+          .map(s => [s.id, s.active, s.cron, s.nextRunAt ?? 0, s.updatedAt ?? 0])
+      : []
+    const activeMode = desk.activeSessionId ? getActiveTurnMode(desk.activeSessionId) : null
+    const combo = desk.activeSessionId ? sessionComboGrants.get(desk.activeSessionId) : null
+    const stallSnap = cosRt.stallMonitor ? cosRt.stallMonitor.getSnapshot() : null
+    const deskStall = stallSnap && typeof stallSnap === 'object'
+      ? Object.fromEntries([...sessionIds].filter(sid => stallSnap[sid]).map(sid => [sid, stallSnap[sid]]))
+      : null
+    return shortHash(JSON.stringify([
+      desk,
+      store.getDeskRevision ? store.getDeskRevision(desk.id) : store.getRevisions().stateRev,
+      deskMetaRevs.get(desk.id) ?? 0,
+      includeWiki ? 1 : 0,
+      consecutiveAutoRelaysByDesk.get(desk.id) ?? 0,
+      lastAutoRelayAtByDesk.get(desk.id) ?? 0,
+      lastQuietAtByDesk.get(desk.id) ?? 0,
+      autoRelayTimersByDesk.has(desk.id) ? 1 : 0,
+      activeMode ? [activeMode.mode, activeMode.loopMode ?? '', Boolean(activeMode.dispatchGrant), activeMode.expiresAt ?? 0] : null,
+      combo ? [combo.grantTier ?? '', combo.expiresAt ?? 0] : null,
+      deskDispatches.map(d => [d.dispatchId, d.taskId, d.sessionId, d.settledAt ?? 0, d.status ?? '', d.updatedAt ?? d.createdAt ?? 0]),
+      boardTasks,
+      boardStages,
+      deskRt,
+      Array.isArray(runtimeSnap?.idleTasks) ? runtimeSnap.idleTasks : null,
+      Array.isArray(runtimeSnap?.dueRoutines) ? runtimeSnap.dueRoutines : null,
+      acpSig,
+      schedSig,
+      deskStall,
+      cosRt.extensions?.getGithubOverviewsCacheAt?.() ?? 0,
+    ]))
+  }
+
+  const getOrBuildDeskView = async (desk, boardState, runtimeSnap, allDispatches, { includeWiki = true, hostSchedules = null, force = false } = {}) => {
+    const sig = computeDeskViewSignature(desk, boardState, runtimeSnap, allDispatches, { includeWiki, hostSchedules })
+    const cached = deskViewCache.get(desk.id)
+    if (!force && cached && cached.sig === sig && cached.includeWiki === includeWiki) {
+      return cached.view
+    }
+    const view = await buildDeskView(desk, boardState, runtimeSnap, allDispatches, { includeWiki, hostSchedules })
+    const postSig = computeDeskViewSignature(desk, boardState, runtimeSnap, allDispatches, { includeWiki, hostSchedules })
+    deskViewCache.set(desk.id, { sig: postSig, includeWiki, view })
+    return view
+  }
+
+  const computeDispatchedSessionsMap = (allDispatches, validDeskIds) => {
+    const dispatchedSessions = {}
+    if (Array.isArray(allDispatches) && allDispatches.length > 0) {
+      const rankedDispatches = allDispatches
+        .filter(r => r && typeof r.sessionId === 'string' && r.sessionId && typeof r.deskId === 'string' && validDeskIds.has(r.deskId))
+        .toSorted((a, b) => {
+          const aActive = !(a.settledAt && a.settledAt > 0)
+          const bActive = !(b.settledAt && b.settledAt > 0)
+          if (aActive !== bActive) return aActive ? -1 : 1
+          const aTs = typeof a.createdAt === 'number' ? a.createdAt : 0
+          const bTs = typeof b.createdAt === 'number' ? b.createdAt : 0
+          return bTs - aTs
+        })
+      let count = 0
+      for (const rec of rankedDispatches) {
+        if (Object.prototype.hasOwnProperty.call(dispatchedSessions, rec.sessionId)) continue
+        if (count >= MAX_DISPATCHED_SESSION_MAP) break
+        dispatchedSessions[rec.sessionId] = rec.deskId
+        count += 1
+      }
+    }
+    return dispatchedSessions
+  }
+
   const computeStateFingerprint = async (selectedDeskId = null) => {
     await ensureReady()
     const tb = getTaskBoard()
-    const now = Date.now()
-    const [runtimeSnap, rulesMeta, allNeedsYou] = await Promise.all([
+    const [runtimeSnap, rulesMeta, routerMode] = await Promise.all([
       tb ? tb.getRuntimeSnapshot().catch(() => null) : Promise.resolve(null),
       store.getSharedRulesMeta(),
-      Promise.all(cosRt.registry.desks.map(d => store.getNeedsYouItems(d.id).catch(() => []))),
+      getEventRouterMode(),
     ])
-    let earliestDueSnooze = 0
-    let dueSnoozeCount = 0
-    for (const items of allNeedsYou) {
-      for (const item of items) {
-        if (item.status === 'open' && item.snoozedUntil != null && item.snoozedUntil <= now) {
-          dueSnoozeCount += 1
-          if (earliestDueSnooze === 0 || item.snoozedUntil < earliestDueSnooze) {
-            earliestDueSnooze = item.snoozedUntil
-          }
-        }
-      }
-    }
     const githubCacheAt = cosRt.extensions?.getGithubOverviewsCacheAt?.() ?? 0
     const revs = store.getRevisions()
     const normDeskId = selectedDeskId || cosRt.registry.defaultDeskId
@@ -1028,21 +1225,42 @@ export function registerCosViews(cosRt) {
       revs.inboxRev,
       revs.dispatchesRev,
       revs.wikiRev,
+      revs.chainsRev ?? 0,
       rulesMeta.exists ? `${rulesMeta.mtimeMs}:${rulesMeta.size}` : '0',
       cosRt.runtimeMetaRev,
       rtDigest,
-      `${dueSnoozeCount}:${earliestDueSnooze}`,
+      routerMode,
       githubCacheAt,
       acpSig,
     ].join('|')
     return { etag: `"cos-${shortHash(raw)}"`, tb, runtimeSnap }
   }
 
+  const extractSummaryFields = full => ({
+    boardConnected: Boolean(full.boardConnected),
+    registry: full.registry,
+    defaultDeskId: full.defaultDeskId,
+    fleet: full.fleet,
+    templates: full.templates,
+    executionTargets: full.executionTargets,
+    availableEngines: full.availableEngines,
+    githubBridge: full.githubBridge,
+    webhookConfig: full.webhookConfig,
+    totalOwnerAlertCount: full.totalOwnerAlertCount,
+    allBoardProjects: full.allBoardProjects,
+    allBoardStages: full.allBoardStages,
+    projectClaimMap: full.projectClaimMap,
+    dispatchedSessions: full.dispatchedSessions,
+    sharedRulesPath: full.sharedRulesPath,
+    routerMode: full.routerMode ?? 'normal',
+    revision: full.revision ?? projectionRev,
+  })
+
   const buildFullState = async (selectedDeskId = null, preloaded = null) => {
     await ensureReady()
     const tb = preloaded ? preloaded.tb : getTaskBoard()
     const sched = ctx.get?.('schedule')
-    const [boardState, runtimeSnap, allDispatches, rules, hostSchedules] = await Promise.all([
+    const [boardState, runtimeSnap, allDispatches, rules, hostSchedules, routerMode] = await Promise.all([
       tb ? tb.getState().catch(() => null) : Promise.resolve(null),
       preloaded && 'runtimeSnap' in preloaded
         ? Promise.resolve(preloaded.runtimeSnap)
@@ -1050,12 +1268,17 @@ export function registerCosViews(cosRt) {
       store.getAllDispatches(cosRt.registry),
       store.readSharedRules(),
       sched ? cosRt.listHostSchedules(sched) : Promise.resolve([]),
+      getEventRouterMode(),
     ])
     cosRt.sharedRulesCache = rules
+    const validDeskIdSet = new Set(cosRt.registry.desks.map(d => d.id))
+    for (const cachedId of deskViewCache.keys()) {
+      if (!validDeskIdSet.has(cachedId)) deskViewCache.delete(cachedId)
+    }
     const deskViews = await Promise.all(
-      cosRt.registry.desks.map(d => buildDeskView(d, boardState, runtimeSnap, allDispatches, { hostSchedules })),
+      cosRt.registry.desks.map(d => getOrBuildDeskView(d, boardState, runtimeSnap, allDispatches, { hostSchedules })),
     )
-    const mail = deskViews.flatMap(view => view.inbox.filter(e => e.kind === 'desk_mail' && e.refs))
+    const mail = deskViews.flatMap(view => view.inbox.filter(e => e.kind === 'desk_mail' && e.refs && !e.refDisplays))
     if (mail.length) {
       const senders = new Map(cosRt.registry.desks.map(d => [d.id, d]))
       const indexes = await cosRt.readDisplaySources(
@@ -1100,26 +1323,7 @@ export function registerCosViews(cosRt) {
         projectClaimMap[d.defaultProjectId] = { deskId: d.id, deskName: d.name, deskColor: d.color }
       }
     }
-    const dispatchedSessions = {}
-    if (Array.isArray(allDispatches) && allDispatches.length > 0) {
-      const rankedDispatches = allDispatches
-        .filter(r => r && typeof r.sessionId === 'string' && r.sessionId && typeof r.deskId === 'string' && validDeskIds.has(r.deskId))
-        .toSorted((a, b) => {
-          const aActive = !(a.settledAt && a.settledAt > 0)
-          const bActive = !(b.settledAt && b.settledAt > 0)
-          if (aActive !== bActive) return aActive ? -1 : 1
-          const aTs = typeof a.createdAt === 'number' ? a.createdAt : 0
-          const bTs = typeof b.createdAt === 'number' ? b.createdAt : 0
-          return bTs - aTs
-        })
-      let count = 0
-      for (const rec of rankedDispatches) {
-        if (Object.prototype.hasOwnProperty.call(dispatchedSessions, rec.sessionId)) continue
-        if (count >= MAX_DISPATCHED_SESSION_MAP) break
-        dispatchedSessions[rec.sessionId] = rec.deskId
-        count += 1
-      }
-    }
+    const dispatchedSessions = computeDispatchedSessionsMap(allDispatches, validDeskIds)
     const picked = (selectedDeskId && deskViews.find(v => v.desk.id === selectedDeskId))
       ?? deskViews.find(v => v.desk.id === cosRt.registry.defaultDeskId)
       ?? deskViews[0]
@@ -1150,8 +1354,243 @@ export function registerCosViews(cosRt) {
       projectClaimMap,
       dispatchedSessions,
       sharedRulesPath: store.sharedRulesPath,
+      routerMode,
+      revision: projectionRev,
       ...picked,
     }
+  }
+
+  const buildSummaryState = async () => {
+    const full = await buildFullState(null)
+    return {
+      ...extractSummaryFields(full),
+      desks: full.desks.map(v => ({
+        desk: v.desk,
+        ownerAlertCount: v.ownerAlertCount,
+        runningCount: v.buckets?.running?.length ?? 0,
+        blockedCount: v.buckets?.needsAttention?.length ?? 0,
+        activeChainCount: Array.isArray(v.chains) ? v.chains.filter(c => c.lifecycle === 'active' || (c.status === 'active' && c.lifecycle !== 'ended')).length : 0,
+      })),
+    }
+  }
+
+  const buildDeskDetail = async (deskId, { includeWiki = true, force = false } = {}) => {
+    await ensureReady()
+    const desk = cosRt.registry.desks.find(d => d.id === deskId)
+    if (!desk) throw new CosHttpError(`Desk "${deskId}" not found`, 404, 'desk_not_found')
+    const tb = getTaskBoard()
+    const sched = ctx.get?.('schedule')
+    const [boardState, runtimeSnap, deskDispatches, hostSchedules, routerMode] = await Promise.all([
+      tb ? tb.getState().catch(() => null) : Promise.resolve(null),
+      tb ? tb.getRuntimeSnapshot().catch(() => null) : Promise.resolve(null),
+      store.getDispatches(desk.id),
+      sched ? cosRt.listHostSchedules(sched) : Promise.resolve([]),
+      getEventRouterMode(),
+    ])
+    const view = await getOrBuildDeskView(desk, boardState, runtimeSnap, deskDispatches, {
+      includeWiki,
+      hostSchedules,
+      force,
+    })
+    return {
+      ok: true,
+      deskId: desk.id,
+      desk: view,
+      routerMode,
+      revision: projectionRev,
+    }
+  }
+
+  const flushSseUpdates = async () => {
+    if (cosRt.closed || sseClients.size === 0 || sseFlushRunning) return
+    sseFlushRunning = true
+    try {
+      while (!cosRt.closed && sseClients.size > 0 && (dirtySseGlobal || dirtySseRouterMode || dirtySseDesks.size > 0)) {
+        const isGlobal = dirtySseGlobal
+        const routerChanged = dirtySseRouterMode
+        const targetDeskIds = [...dirtySseDesks]
+        dirtySseGlobal = false
+        dirtySseRouterMode = false
+        dirtySseDesks.clear()
+        projectionRev += 1
+        const rev = projectionRev
+
+        if (!isGlobal && targetDeskIds.length === 0 && routerChanged) {
+          const routerMode = await getEventRouterMode()
+          const payload = { type: 'router_mode', revision: rev, routerMode }
+          for (const res of [...sseClients.keys()]) {
+            if (!writeSseEvent(res, 'router_mode', payload)) removeSseClient(res)
+          }
+          continue
+        }
+
+        if (!isGlobal && targetDeskIds.length > 0) {
+          await ensureReady()
+          const tb = getTaskBoard()
+          const sched = ctx.get?.('schedule')
+          const [boardState, runtimeSnap, allDispatches, hostSchedules, routerMode] = await Promise.all([
+            tb ? tb.getState().catch(() => null) : Promise.resolve(null),
+            tb ? tb.getRuntimeSnapshot().catch(() => null) : Promise.resolve(null),
+            store.getAllDispatches(cosRt.registry),
+            sched ? cosRt.listHostSchedules(sched) : Promise.resolve([]),
+            getEventRouterMode(),
+          ])
+          const updatedById = new Map()
+          for (const tid of targetDeskIds) {
+            const deskObj = cosRt.registry.desks.find(d => d.id === tid)
+            if (!deskObj) continue
+            const view = await getOrBuildDeskView(deskObj, boardState, runtimeSnap, allDispatches, { hostSchedules })
+            updatedById.set(deskObj.id, view)
+          }
+          if (updatedById.size === 0 && !routerChanged) continue
+          const allKnownViews = cosRt.registry.desks
+            .map(d => updatedById.get(d.id) ?? deskViewCache.get(d.id)?.view ?? null)
+            .filter(Boolean)
+          const totalOwnerAlertCount = allKnownViews.reduce(
+            (acc, v) => acc + (v.desk.paused ? 0 : (Number(v.ownerAlertCount) || 0)),
+            0,
+          )
+          const fleet = cosRt.extensions && allKnownViews.length > 0
+            ? cosRt.extensions.buildFleetSummary(allKnownViews)
+            : []
+          const validDeskIds = new Set(cosRt.registry.desks.map(d => d.id))
+          const dispatchedSessions = computeDispatchedSessionsMap(allDispatches, validDeskIds)
+          const lightSummary = {
+            totalOwnerAlertCount,
+            fleet,
+            dispatchedSessions,
+            routerMode,
+            revision: rev,
+          }
+          for (const [res, meta] of [...sseClients.entries()]) {
+            if (meta.deskId) {
+              const matched = updatedById.get(meta.deskId)
+              if (matched) {
+                const payload = {
+                  type: 'desk_patch',
+                  revision: rev,
+                  deskId: meta.deskId,
+                  desk: matched,
+                  summary: lightSummary,
+                  routerMode,
+                }
+                if (!writeSseEvent(res, 'patch', payload)) removeSseClient(res)
+              } else if (routerChanged) {
+                if (!writeSseEvent(res, 'router_mode', { type: 'router_mode', revision: rev, routerMode })) {
+                  removeSseClient(res)
+                }
+              }
+            } else {
+              const payload = {
+                type: 'desk_patch',
+                revision: rev,
+                deskIds: [...updatedById.keys()],
+                desks: Object.fromEntries(updatedById),
+                summary: lightSummary,
+                routerMode,
+              }
+              if (!writeSseEvent(res, 'patch', payload)) removeSseClient(res)
+            }
+          }
+          continue
+        }
+
+        const full = await buildFullState(null)
+        const summary = extractSummaryFields(full)
+        for (const [res, meta] of [...sseClients.entries()]) {
+          if (meta.deskId) {
+            const deskView = full.desks.find(v => v.desk.id === meta.deskId) ?? null
+            const payload = {
+              type: 'snapshot',
+              revision: rev,
+              deskId: meta.deskId,
+              desk: deskView,
+              summary,
+              routerMode: full.routerMode,
+            }
+            if (!writeSseEvent(res, 'snapshot', payload)) removeSseClient(res)
+          } else {
+            const payload = {
+              type: 'snapshot',
+              revision: rev,
+              ...full,
+            }
+            if (!writeSseEvent(res, 'snapshot', payload)) removeSseClient(res)
+          }
+        }
+      }
+    } catch (err) {
+      ctx.logger?.warn?.(`chief-of-staff: SSE projection flush failed: ${err?.message ?? err}`)
+    } finally {
+      sseFlushRunning = false
+    }
+  }
+
+  const registerSseClient = async (res, { deskId = null } = {}) => {
+    await ensureReady()
+    const cleanDeskId = typeof deskId === 'string' && deskId.trim() ? deskId.trim() : null
+    if (cleanDeskId && !cosRt.registry.desks.some(d => d.id === cleanDeskId)) {
+      throw new CosHttpError(`Desk "${cleanDeskId}" not found`, 404, 'desk_not_found')
+    }
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-store',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    })
+    res.write('retry: 2000\n')
+    const heartbeat = setInterval(() => {
+      if (res.destroyed || res.writableEnded) {
+        removeSseClient(res)
+        return
+      }
+      try { res.write(': heartbeat\n\n') } catch { removeSseClient(res) }
+    }, 25_000)
+    heartbeat.unref?.()
+    sseClients.set(res, { deskId: cleanDeskId, heartbeat })
+    res.on?.('close', () => removeSseClient(res))
+
+    try {
+      if (cleanDeskId) {
+        const detail = await buildDeskDetail(cleanDeskId, { includeWiki: true })
+        const payload = {
+          type: 'snapshot',
+          revision: projectionRev,
+          deskId: cleanDeskId,
+          desk: detail.desk,
+          routerMode: detail.routerMode,
+          defaultDeskId: cosRt.registry.defaultDeskId,
+        }
+        if (!writeSseEvent(res, 'snapshot', payload)) removeSseClient(res)
+      } else {
+        const full = await buildFullState(null)
+        const payload = {
+          type: 'snapshot',
+          revision: projectionRev,
+          ...full,
+        }
+        if (!writeSseEvent(res, 'snapshot', payload)) removeSseClient(res)
+      }
+    } catch {
+      removeSseClient(res)
+    }
+  }
+
+  const closeSseStreams = () => {
+    unsubStoreChanges()
+    if (sseFlushTimer) {
+      clearTimeout(sseFlushTimer)
+      sseFlushTimer = null
+    }
+    dirtySseDesks.clear()
+    dirtySseGlobal = false
+    dirtySseRouterMode = false
+    for (const [res, meta] of [...sseClients.entries()]) {
+      clearInterval(meta.heartbeat)
+      try { res.end() } catch {}
+    }
+    sseClients.clear()
+    deskViewCache.clear()
   }
 
   const buildOverviewForDesk = async (deskId, { includeWiki = true } = {}) => {
@@ -1190,23 +1629,31 @@ export function registerCosViews(cosRt) {
 
   Object.assign(cosRt, {
     augmentRuntimeSnapshotWithAcp,
+    buildDeskDetail,
     buildFullState,
     buildOverviewForDesk,
+    buildSummaryState,
     bumpRuntimeMetaRev,
     cancelPendingConsultTurn,
     canonicalizeNearestPath,
     clearDeskAutoRelayTimer,
+    clearAllCosToolRestrictions,
     clearDeskRunDispatchCounts,
     clearSessionRunDispatchCounts,
+    closeSseStreams,
     completedTurns,
     computeStateFingerprint,
     consumePendingTurnMode,
+    cosSeatHiddenToolRestrictions,
     cosToolRestrictions,
+    deskRebuildCounts,
+    deskViewCache,
     dispatchFor,
     ensureReady,
     extractLastWorkspaceRootCwd,
     finalizeConsultSession,
     findActiveTitleDuplicate,
+    flushSseUpdates,
     getAcpWorkbenchBridge,
     getActiveTurnMode,
     getArtifactsBridge,
@@ -1214,6 +1661,7 @@ export function registerCosViews(cosRt) {
     getEventRouterMode,
     getGithubCapabilitiesSnapshot,
     getGithubPanelBridge,
+    getOrBuildDeskView,
     getTaskBoard,
     hasAcpPendingBackgroundWork,
     hasActiveAcpInteraction,
@@ -1221,6 +1669,7 @@ export function registerCosViews(cosRt) {
     isSessionAlive,
     isWorkerRunning,
     markConsultSettled,
+    notifyCosChange,
     pruneNewTaskIdempotencyCache,
     pruneRunDispatchCounts,
     readLiveSessionCwd,
@@ -1228,11 +1677,13 @@ export function registerCosViews(cosRt) {
     refreshTrackedWorkersIfStale,
     registerPendingConsultTurn,
     registerPendingTurnMode,
+    registerSseClient,
     releaseCosToolRestriction,
     resolveBoardTask,
     resolveTargetDesk,
     safeSessionSegment,
     setActiveTurnMode,
+    sseClients,
     syncCosToolScopeForAgent,
     syncCosToolScopes,
     trackSeenEvent,

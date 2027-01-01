@@ -135,7 +135,7 @@ export const BUILTIN_DESK_TEMPLATES = Object.freeze([
     maxDispatchDepth: 1,
     focusPrompt: [
       'You are the global fallback Chief of Staff handling unclaimed projects and cross-desk coordination.',
-      'Route domain-specific work to specialist desks via cos_desk_send, and propose creating a dedicated desk via cos_propose_desk when a domain grows recurring.',
+      'Route domain-specific work to specialist desks via cos_desk_send, and propose creating a dedicated desk via cos_manage(domain: "propose_desk") when a domain grows recurring.',
     ].join('\n'),
     skillsHint: [],
     dispatchDefaults: normalizeDispatchDefaults({

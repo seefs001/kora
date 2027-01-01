@@ -1,4 +1,7 @@
 export const STATE_PATH = '/chief-of-staff/state'
+export const EVENTS_PATH = '/chief-of-staff/events'
+export const DESK_VIEW_PATH = '/chief-of-staff/desk'
+export const CHAIN_PATH = '/chief-of-staff/chain'
 export const DESKS_PATH = '/chief-of-staff/desks'
 export const ACTIVATE_PATH = '/chief-of-staff/activate'
 export const SHIFT_PATH = '/chief-of-staff/shift'

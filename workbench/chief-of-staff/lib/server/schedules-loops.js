@@ -18,6 +18,7 @@ import {
   normalizeScheduleIds,
   sanitizeDispatchGrant,
   SCHEDULE_KEY_RE,
+  shortHash,
   slugifyDeskId,
   TURN_MODE_TTL_MS,
 } from '../state.js'
@@ -27,6 +28,7 @@ import {
   parseLoopAllowedEnginesStrict,
   parseLoopAllowedProjectsStrict,
   parseScheduleTimingInput,
+  probeWorkerGitFact,
   summarizeScheduleTiming,
 } from './parsers.js'
 
@@ -886,11 +888,15 @@ export function registerCosSchedulesLoops(cosRt) {
     if (!targetDesk.activeSessionId || current?.target?.sessionId !== targetDesk.activeSessionId) {
       throw new CosHttpError('Loop no longer targets the active desk session', 409, 'schedule_owner_changed')
     }
+    const manualKey = `${targetDesk.id}:${existing.id}`
+    manualLoopRunPending.add(manualKey)
     const runRes = await Promise.resolve(sched.run({ id: existing.scheduleId }))
     if (!runRes || runRes.code === 'schedule_not_found') {
+      manualLoopRunPending.delete(manualKey)
       throw new CosHttpError(`Bound schedule "${existing.scheduleId}" not found`, 404, 'schedule_not_found')
     }
     if (runRes.code === 'schedule_execution_pending') {
+      manualLoopRunPending.delete(manualKey)
       throw new CosHttpError(
         `Loop "${loopId}" is already executing or inside the host 60s delivery floor`,
         409,
@@ -1110,16 +1116,180 @@ export function registerCosSchedulesLoops(cosRt) {
     }
   }
 
+  const lastLoopFingerprintByKey = new Map()
+  const idleLoopSkipCountByKey = new Map()
+  const manualLoopRunPending = new Set()
+
+  const computeLoopStateFingerprint = async (desk, matchedLoops = []) => {
+    const tb = cosRt.getTaskBoard?.()
+    const [boardState, inbox, dispatches, chains] = await Promise.all([
+      tb ? Promise.resolve(tb.getState()).catch(() => null) : Promise.resolve(null),
+      store.getInbox(desk.id).catch(() => []),
+      store.getDispatches(desk.id).catch(() => []),
+      store.getChains(desk.id).catch(() => []),
+    ])
+
+    const deskProjectSet = desk.scope === 'projects' && Array.isArray(desk.projectIds) && desk.projectIds.length > 0
+      ? new Set(desk.projectIds)
+      : null
+
+    const taskDigest = (Array.isArray(boardState?.tasks) ? boardState.tasks : [])
+      .filter(t => t && (!deskProjectSet || deskProjectSet.has(t.projectId)))
+      .map(t => [
+        t.id,
+        t.statusId ?? '',
+        t.version ?? 0,
+        t.specRev ?? 0,
+        t.updatedAt ?? 0,
+        Array.isArray(t.notes) ? t.notes.length : 0,
+        Array.isArray(t.evidences) ? t.evidences.length : 0,
+      ])
+      .toSorted((a, b) => String(a[0]).localeCompare(String(b[0])))
+
+    const inboxDigest = (Array.isArray(inbox) ? inbox : [])
+      .filter(e => e && !e.consumedAt && !e.dismissedAt)
+      .map(e => [e.id, e.kind ?? '', e.ts ?? 0, e.taskId ?? ''])
+      .toSorted((a, b) => String(a[0]).localeCompare(String(b[0])))
+
+    const dispatchDigest = (Array.isArray(dispatches) ? dispatches : [])
+      .filter(d => d && !d.settledAt)
+      .map(d => [d.sessionId ?? d.dispatchId ?? '', d.taskId ?? '', d.dispatchedAt ?? 0])
+      .toSorted((a, b) => String(a[0]).localeCompare(String(b[0])))
+
+    const chainDigest = (Array.isArray(chains) ? chains : [])
+      .filter(c => c && (c.status === 'active' || c.status === 'paused'))
+      .map(c => [c.chainId, c.status, c.updatedAt ?? 0, c.budget?.hopCount ?? 0])
+      .toSorted((a, b) => String(a[0]).localeCompare(String(b[0])))
+
+    const repoRoots = []
+    const seenRoots = new Set()
+    const addRoot = raw => {
+      if (typeof raw !== 'string' || !raw.trim()) return
+      const clean = raw.trim()
+      if (seenRoots.has(clean)) return
+      seenRoots.add(clean)
+      repoRoots.push(clean)
+    }
+    if (desk.cwd) addRoot(desk.cwd)
+    for (const proj of Array.isArray(boardState?.projects) ? boardState.projects : []) {
+      if (!proj?.cwd) continue
+      if (deskProjectSet && !deskProjectSet.has(proj.id)) continue
+      addRoot(proj.cwd)
+      if (repoRoots.length >= 3) break
+    }
+    const repoDigest = []
+    for (const root of repoRoots.slice(0, 3)) {
+      const fact = await probeWorkerGitFact(root).catch(() => null)
+      if (fact?.available) {
+        repoDigest.push([root, fact.headSha ?? '', fact.branch ?? '', fact.dirtyFingerprint ?? '', fact.dirtyCount ?? 0])
+      }
+    }
+
+    const loopConfigDigest = (Array.isArray(matchedLoops) ? matchedLoops : [])
+      .map(l => [l.id, l.mode ?? '', l.updatedAt ?? 0])
+      .toSorted((a, b) => String(a[0]).localeCompare(String(b[0])))
+
+    const payload = JSON.stringify({
+      tasks: taskDigest,
+      inbox: inboxDigest,
+      dispatches: dispatchDigest,
+      chains: chainDigest,
+      repos: repoDigest,
+      loops: loopConfigDigest,
+    })
+    return shortHash(payload)
+  }
+
+  const evaluateLoopIdlePrecheck = async (desk, loopIds = []) => {
+    if (!desk || !Array.isArray(loopIds) || loopIds.length === 0) {
+      return { skip: false, reason: 'no_loops', fingerprint: null }
+    }
+    const loopIdSet = new Set(loopIds)
+    const matchedLoops = (desk.loops ?? []).filter(l => l && loopIdSet.has(l.id))
+    if (matchedLoops.length === 0) {
+      return { skip: false, reason: 'no_matched_loops', fingerprint: null }
+    }
+    const keys = matchedLoops.map(l => `${desk.id}:${l.id}`)
+    let manualForced = false
+    for (const k of keys) {
+      if (manualLoopRunPending.delete(k)) manualForced = true
+    }
+    const skipDisabled = matchedLoops.some(l => l.skipWhenIdle === false)
+    const fingerprint = await computeLoopStateFingerprint(desk, matchedLoops)
+    const now = Date.now()
+    if (manualForced || skipDisabled) {
+      for (const k of keys) lastLoopFingerprintByKey.set(k, { fingerprint, at: now })
+      return {
+        skip: false,
+        reason: manualForced ? 'manual_run' : 'skip_disabled',
+        fingerprint,
+      }
+    }
+    const allUnchanged = keys.every(k => lastLoopFingerprintByKey.get(k)?.fingerprint === fingerprint)
+    if (allUnchanged) {
+      let totalSkipped = 0
+      for (const k of keys) {
+        const next = (idleLoopSkipCountByKey.get(k) ?? 0) + 1
+        idleLoopSkipCountByKey.set(k, next)
+        totalSkipped = Math.max(totalSkipped, next)
+      }
+      return {
+        skip: true,
+        reason: 'idle_state_unchanged',
+        fingerprint,
+        skippedCount: totalSkipped,
+      }
+    }
+    const hadPrev = keys.some(k => lastLoopFingerprintByKey.has(k))
+    for (const k of keys) lastLoopFingerprintByKey.set(k, { fingerprint, at: now })
+    return {
+      skip: false,
+      reason: hadPrev ? 'state_changed' : 'initial_patrol',
+      fingerprint,
+    }
+  }
+
+  const getIdleLoopSkipStats = (deskId = null) => {
+    const out = {}
+    for (const [key, count] of idleLoopSkipCountByKey.entries()) {
+      if (deskId && !key.startsWith(`${deskId}:`)) continue
+      out[key] = count
+    }
+    return out
+  }
+
+  const resetLoopIdleFingerprints = (deskId = null) => {
+    if (!deskId) {
+      lastLoopFingerprintByKey.clear()
+      idleLoopSkipCountByKey.clear()
+      manualLoopRunPending.clear()
+      return
+    }
+    for (const key of [...lastLoopFingerprintByKey.keys()]) {
+      if (key.startsWith(`${deskId}:`)) lastLoopFingerprintByKey.delete(key)
+    }
+    for (const key of [...idleLoopSkipCountByKey.keys()]) {
+      if (key.startsWith(`${deskId}:`)) idleLoopSkipCountByKey.delete(key)
+    }
+    for (const key of [...manualLoopRunPending.values()]) {
+      if (key.startsWith(`${deskId}:`)) manualLoopRunPending.delete(key)
+    }
+  }
+
   Object.assign(cosRt, {
     collectDeskSchedules,
+    computeLoopStateFingerprint,
     countSessionEvents,
     deleteDeskLoop,
+    evaluateLoopIdlePrecheck,
     foreignSchedule,
+    getIdleLoopSkipStats,
     handleLoopTurnCompleted,
     listDeskLoops,
     listHostSchedules,
     pauseBeforeTakeover,
     rememberPausedSchedules,
+    resetLoopIdleFingerprints,
     resolveDeskCwd,
     resolveMatchedLoopTurnState,
     resolveScheduleTimeZone,

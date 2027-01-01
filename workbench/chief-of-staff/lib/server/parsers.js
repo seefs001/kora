@@ -3,6 +3,19 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { isAbsolute, relative, resolve as resolvePath, sep } from 'node:path'
 import { promisify } from 'node:util'
+import {
+  CHAIN_ACTION_OPS,
+  COS_ACTION_OPS as COS_ACTION_OP_LIST,
+  COS_ACTION_OP_SET,
+  COS_MAX_ACTION_CARD_ITEMS,
+  COS_PR_ACCOUNT_RE,
+  COS_PR_MERGE_METHODS,
+  COS_PR_SHA_40_RE,
+  HIGH_RISK_PR_OPS,
+  PR_ACTION_OPS,
+  PR_WRITE_ACTION_OPS,
+  validateChainActionFields,
+} from '../../../_shared/cos-action-contract.js'
 import { parsePrTargetInput } from '../pr-watch.js'
 import { probeRemoteGitFact, resolveDaemonRegistry } from './remote-daemon.js'
 import {
@@ -313,41 +326,24 @@ export class CosHttpError extends Error {
   }
 }
 
-const COS_ACTION_OPS = new Set([
-  'dispatch',
-  'mark_done',
-  'set_stage',
-  'steer',
-  'shift',
-  'run_routine',
-  'open_artifact',
-  'upsert_schedule',
-  'toggle_schedule',
-  'upsert_loop',
-  'toggle_loop',
-  'delete_loop',
-  'pr_comment',
-  'pr_approve',
-  'pr_merge',
-  'pr_fix_ci',
-  'start_chain',
-  'stop_chain',
-  'resume_chain',
-])
+const COS_ACTION_OPS = COS_ACTION_OP_SET
 
-export const HIGH_RISK_PR_OPS = new Set(['pr_approve', 'pr_merge'])
+export {
+  CHAIN_ACTION_OPS,
+  COS_ACTION_OP_LIST,
+  COS_ACTION_OP_SET,
+  HIGH_RISK_PR_OPS,
+  PR_ACTION_OPS,
+  PR_WRITE_ACTION_OPS,
+}
 
-export const PR_ACTION_OPS = new Set(['pr_comment', 'pr_approve', 'pr_merge', 'pr_fix_ci'])
+export const PR_SHA_40_RE = COS_PR_SHA_40_RE
 
-export const PR_WRITE_ACTION_OPS = new Set(['pr_comment', 'pr_approve', 'pr_merge'])
+const PR_ACCOUNT_RE = COS_PR_ACCOUNT_RE
 
-export const PR_SHA_40_RE = /^[0-9a-f]{40}$/i
+export const PR_MERGE_METHODS = COS_PR_MERGE_METHODS
 
-const PR_ACCOUNT_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?$/
-
-export const PR_MERGE_METHODS = new Set(['squash', 'merge', 'rebase'])
-
-const MAX_ACTION_CARD_ITEMS = 8
+const MAX_ACTION_CARD_ITEMS = COS_MAX_ACTION_CARD_ITEMS
 
 const SCHEDULE_TIMING_KINDS = new Set(['after', 'at', 'every', 'daily', 'weekly', 'cron', 'rrule'])
 
@@ -1087,80 +1083,14 @@ export function parseCosActionDetails(raw) {
           ...(brief ? { brief } : {}),
         })
       }
-    } else if (op === 'start_chain') {
-      if (!Array.isArray(item.taskIds) || item.taskIds.length < 1 || item.taskIds.length > CHAIN_MAX_TASKS) {
-        return { success: false, error: new Error(`start_chain requires taskIds array with 1..${CHAIN_MAX_TASKS} task IDs or identifiers`) }
-      }
-      const taskIds = []
-      for (const rawId of item.taskIds) {
-        const clean = cleanOptStr(rawId, 128)
-        if (!clean) return { success: false, error: new Error('start_chain taskIds must contain non-empty strings') }
-        if (!taskIds.includes(clean)) taskIds.push(clean)
-      }
-      const maxGrantTier = item.maxGrantTier !== undefined ? cleanOptStr(item.maxGrantTier, 32) : 'edit_verify'
-      if (!DISPATCH_GRANT_TIERS.includes(maxGrantTier)) {
-        return { success: false, error: new Error(`start_chain maxGrantTier must be one of ${DISPATCH_GRANT_TIERS.join(', ')}`) }
-      }
-      const workspaceStrategy = item.workspaceStrategy !== undefined ? cleanOptStr(item.workspaceStrategy, 32) : undefined
-      if (workspaceStrategy !== undefined && !CHAIN_WORKSPACE_STRATEGIES.includes(workspaceStrategy)) {
-        return { success: false, error: new Error(`start_chain workspaceStrategy must be one of ${CHAIN_WORKSPACE_STRATEGIES.join(', ')}`) }
-      }
-      let ttlMinutes
-      if (item.ttlMinutes !== undefined && item.ttlMinutes !== null) {
-        const n = Number(item.ttlMinutes)
-        if (!Number.isInteger(n) || n < 15 || n > 1440) {
-          return { success: false, error: new Error('start_chain ttlMinutes must be an integer between 15 and 1440') }
-        }
-        ttlMinutes = n
-      }
-      const grantReason = cleanOptStr(item.grantReason, 320)
-      let stepOverrides
-      if (item.stepOverrides !== undefined) {
-        if (!item.stepOverrides || typeof item.stepOverrides !== 'object' || Array.isArray(item.stepOverrides)) {
-          return { success: false, error: new Error('start_chain stepOverrides must be a plain object keyed by taskId') }
-        }
-        stepOverrides = item.stepOverrides
+    } else if (CHAIN_ACTION_OPS.has(op)) {
+      const parsedChain = validateChainActionFields(op, item, cleanOptStr)
+      if (!parsedChain.ok) {
+        return { success: false, error: new Error(parsedChain.error) }
       }
       actions.push({
         ...base,
-        taskIds,
-        maxGrantTier,
-        ...(workspaceStrategy ? { workspaceStrategy } : {}),
-        ...(ttlMinutes !== undefined ? { ttlMinutes } : {}),
-        ...(grantReason ? { grantReason } : {}),
-        ...(stepOverrides ? { stepOverrides } : {}),
-        ...(item.allowTerminalPushOrRestart === true ? { allowTerminalPushOrRestart: true } : {}),
-      })
-    } else if (op === 'stop_chain') {
-      const chainId = cleanOptStr(item.chainId, 80)
-      if (!chainId || !CHAIN_ID_RE.test(chainId)) {
-        return { success: false, error: new Error('stop_chain requires a valid chainId') }
-      }
-      const stopReason = cleanOptStr(item.reason, 180)
-      actions.push({
-        ...base,
-        chainId,
-        ...(stopReason ? { reason: stopReason } : {}),
-      })
-    } else if (op === 'resume_chain') {
-      const chainId = cleanOptStr(item.chainId, 80)
-      if (!chainId || !CHAIN_ID_RE.test(chainId)) {
-        return { success: false, error: new Error('resume_chain requires a valid chainId') }
-      }
-      const fromTaskId = cleanOptStr(item.fromTaskId, 128)
-      let ttlMinutes
-      if (item.ttlMinutes !== undefined && item.ttlMinutes !== null) {
-        const n = Number(item.ttlMinutes)
-        if (!Number.isInteger(n) || n < 15 || n > 1440) {
-          return { success: false, error: new Error('resume_chain ttlMinutes must be an integer between 15 and 1440') }
-        }
-        ttlMinutes = n
-      }
-      actions.push({
-        ...base,
-        chainId,
-        ...(fromTaskId ? { fromTaskId } : {}),
-        ...(ttlMinutes !== undefined ? { ttlMinutes } : {}),
+        ...parsedChain.fields,
       })
     }
   }

@@ -19,9 +19,6 @@ window.__ModuleLoader__.load({
     const SIDEBAR_DESK_LIMIT = 3
     const EMPTY_SB_SESS = Object.freeze({ currentDeskId: '', runningKey: '' })
     const MAX_JUMP_ORIGINS = 100
-    const POLL_MS = 30000
-    const PANEL_POLL_MS = 10000
-    const WAKE_THROTTLE_MS = 1000
     const TOAST_FADE_MS = 1000
     const TOAST_TTL_BUFFER_MS = 150
     const prefStore = () => globalThis.__DSH_CLIENT_PREFS_API__ ?? (typeof localStorage !== 'undefined' ? localStorage : null)
@@ -45,8 +42,8 @@ window.__ModuleLoader__.load({
 
     const COPY = {
       en: {
-        panel: 'Chief of Staff', radar: 'Desk Radar', attn: 'Needs Attention', run: 'Running', idle: 'Not Started',
-        ready: 'Awaiting Review', retQ: 'Retro Queue', due: 'Due Routines', settled: 'Recently Closed', wiki: 'Desk Wiki',
+        panel: 'Chief of Staff', radar: 'Current Progress', attn: 'Needs Attention', run: 'Running', idle: 'Not Started',
+        ready: 'To confirm', retQ: 'Retro Queue', due: 'Due Routines', settled: 'Recently Closed', wiki: 'Desk Wiki',
         adoptLbl: 'Adopt', adoptTitle: 'Adopt this conversation into a desk', adoptOk: 'Adopted into "{name}".',
         shift: 'New Shift', board: 'Task Board', desk: 'Desk Overview & Settings', newD: 'New Desk', delOk: 'Confirm Delete',
         pause: 'Pause Duty', resume: 'Resume Duty', paused: 'Paused', more: 'More actions',
@@ -56,7 +53,7 @@ window.__ModuleLoader__.load({
         syCmd: 'Send updates to "{name}"', syCmdD: 'Send unread updates to this desk chat',
         createdOnly: 'Task created, but could not start', alreadyAt: 'Already in {stage}',
         dkSy: 'Send to Desk', dkDmI: 'Dismiss update', rRun: 'Run Retro', rTag: 'Retro',
-        idleD: 'No session started', cadD: 'Every {n}d', stRd: 'Ready for review', stFn: 'Needs checking',
+        idleD: 'No session started', cadD: 'Every {n}d', stRd: 'Result check', stFn: 'Needs check',
         sg_todo: 'Todo', sg_prog: 'In Progress', sg_wait: 'Needs Me', sg_rev: 'Review', sg_done: 'Done', sg_canc: 'Cancelled',
         rr_error: 'After error', rr_interrupted: 'After interrupt', rr_stale_spec_block: 'Stale spec', rr_high_turns: 'Long session',
         rr_sample_1_in_5: 'Sampled retro', rr_owner_handoff: 'Handed to desk', rr_manual: 'Manual retro',
@@ -77,27 +74,39 @@ window.__ModuleLoader__.load({
         sbSec: 'Chief of Staff', sbGo: 'Open desk chat: {name}', sbPin: 'Pin desk', sbUnpin: 'Unpin desk',
         sbExp: 'Show more', sbCol: 'Show less', sbManage: 'Manage desks',
         rfGen: 'Generating receipt…', rfLd: 'Worker receipt', dcLd: 'Dispatch context',
+        chSec: 'Multi-step Tasks', chStop: 'Pause', chResume: 'Continue',
+        chStopOk: 'Task sequence paused.', chResumeOk: 'Task sequence resumed.', chClearOk: 'Ended records cleared.',
+        chEndedSec: 'Recently ended ({n})', chClear: 'Clear', chArchive: 'Dismiss',
+        chCurStep: 'Now', chNextStep: 'Next', chStepsShow: 'All {n} steps', chStepsHide: 'Hide steps',
+        chShowMore: 'Show {n} more', chWhy: 'Details', chWhyHide: 'Hide', chFolded: '+{n} earlier',
+        chFallbackTitle: 'Multi-step task ({n} steps)',
+        chRs_owner_stopped: 'Paused manually', chRs_manual_stage_override: 'Stage changed manually',
+        chRs_chain_expired: 'Time limit reached', chRs_all_tasks_settled: 'All tasks already completed',
+        chRs_worker_failed: 'Step interrupted', chRs_verification_failed: 'Checks did not pass',
+        chRs_budget_exceeded: 'Step budget reached', chRs_vetoed: 'Paused by guardrail', chRs_default: 'Stopped early',
+        chSt_queued: 'Queued', chSt_running: 'Running', chSt_verifying: 'Verifying',
+        chSt_waiting_owner: 'To confirm', chSt_done: 'Done', chSt_failed: 'Interrupted', chSt_cancelled: 'Paused',
       },
       zh: {
-        panel: '总控 AI', radar: '席位态势', attn: '待我处理', run: '执行中', idle: '未启动会话',
-        ready: '待验收', retQ: '待复盘', due: '到期巡检', settled: '近期已完成', wiki: '席位 Wiki',
+        panel: '总控工作台', radar: '当前进展', attn: '等你处理', run: '执行中', idle: '未开始',
+        ready: '待确认', retQ: '待总结', due: '定时任务到期', settled: '已完成', wiki: '席位 Wiki',
         adoptLbl: '归入总控', adoptTitle: '将当前会话纳管到总控席位', adoptOk: '已归入「{name}」。',
         shift: '换班', board: '任务看板', desk: '总控面板与设置', newD: '新建席位', delOk: '确认删除',
         pause: '暂停值班', resume: '恢复值班', paused: '已暂停', more: '更多操作',
-        take: '将当前对话设为「{name}」总控', takeD: '接入席位态势、独立 Wiki 与任务派发',
+        take: '将当前对话设为「{name}」总控', takeD: '接入当前进展、独立 Wiki 与任务派发',
         shCmd: '为「{name}」一键换班', shCmdD: '开启干净会话并交接全部在途任务',
         opCmd: '跳转到「{name}」总控对话', opCmdD: '直达该席位正在值班的总控会话',
         syCmd: '将「{name}」未读动态发给总控', syCmdD: '把待读动态发给总控汇总并清空提醒',
         createdOnly: '任务已创建，启动失败', alreadyAt: '已在「{stage}」',
-        dkSy: '发给总控', dkDmI: '忽略此动态', rRun: '发起复盘', rTag: '待复盘',
-        idleD: '尚未启动会话', cadD: '每 {n} 天', stRd: '可验收', stFn: '待核实',
-        sg_todo: '待办', sg_prog: '进行中', sg_wait: '待我处理', sg_rev: '待验收', sg_done: '已完成', sg_canc: '已取消',
+        dkSy: '发给总控', dkDmI: '忽略此动态', rRun: '发起总结', rTag: '待总结',
+        idleD: '未开始', cadD: '每 {n} 天', stRd: '结果确认', stFn: '疑问核对',
+        sg_todo: '待办', sg_prog: '进行中', sg_wait: '等你处理', sg_rev: '待确认', sg_done: '已完成', sg_canc: '已取消',
         rr_error: '出错复盘', rr_interrupted: '中断复盘', rr_stale_spec_block: '规格阻塞', rr_high_turns: '长对话复盘',
         rr_sample_1_in_5: '抽样复盘', rr_owner_handoff: '交由总控处理', rr_manual: '手动复盘',
         rs_approval: '等待审批', rs_question: '等待回复', rs_plan_review: '等待确认方案',
         rs_error: '执行出错', rs_interrupted: '已中断', rs_blocked: '已阻塞', rs_max_tokens: '达到上下文上限',
-        kd_needs_attention: '待处理', kd_turn_ready: '已完成本轮', kd_retro_candidate: '待复盘',
-        kd_routine_due: '到期巡检', kd_desk_mail: '跨席位消息',
+        kd_needs_attention: '等你处理', kd_turn_ready: '已完成本轮', kd_retro_candidate: '待总结',
+        kd_routine_due: '定时任务到期', kd_desk_mail: '跨席位消息',
         tmNow: '刚刚', tmM: '{n} 分钟前', tmH: '{n} 小时前', tmD: '{n} 天前',
         sub: '按项目或领域隔离上下文、知识库与任务派发。',
         wt_default: '主力', wt_fast: '轻量', wt_custom: '自定义',
@@ -105,12 +114,24 @@ window.__ModuleLoader__.load({
         cancel: '取消', loading: '加载中…', retryLoad: '重试',
         okTak: '已绑定为「{name}」总控。', okSh: '「{name}」已开启新班次。', okSy: '已发给「{name}」处理。',
         okDm: '已标为已读。', okRt: '已发起复盘。', okRDm: '已忽略复盘。', okPs: '已暂停值班。', okRs: '已恢复值班。',
-        err: '操作失败：{msg}', alTip: '总控席位有 {n} 项待处理', unTip: '总控席位有 {n} 条未读动态',
+        err: '操作失败：{msg}', alTip: '总控席位有 {n} 项等你处理', unTip: '总控席位有 {n} 条未读动态',
         rowTag: '总控', rowHdAct: '总控席位 · {name}（活跃班次）', rowHdHis: '总控席位 · {name}（历史班次）',
         hvRun: '运行 {n}', hvBlk: '阻塞 {n}', hvIdle: '当前空闲',
         sbSec: '总控席位', sbGo: '打开总控对话：{name}', sbPin: '置顶席位', sbUnpin: '取消置顶',
         sbExp: '展开', sbCol: '收起', sbManage: '管理席位',
         rfGen: '正在生成回执…', rfLd: '工作回执', dcLd: '派发上下文',
+        chSec: '连续任务', chStop: '暂停', chResume: '继续执行',
+        chStopOk: '已暂停连续任务。', chResumeOk: '已继续执行连续任务。', chClearOk: '已清除结束记录。',
+        chEndedSec: '最近已结束（{n}）', chClear: '清除', chArchive: '移出',
+        chCurStep: '当前', chNextStep: '下一步', chStepsShow: '查看全部 {n} 步', chStepsHide: '收起步骤',
+        chShowMore: '展开余下 {n} 项', chWhy: '查看原因', chWhyHide: '收起', chFolded: '另折叠 {n} 条旧记录',
+        chFallbackTitle: '连续任务（{n} 步）',
+        chRs_owner_stopped: '已手动暂停', chRs_manual_stage_override: '任务状态已手动调整，自动推进已停止',
+        chRs_chain_expired: '已超过自动执行时限', chRs_all_tasks_settled: '全部步骤已在看板完成',
+        chRs_worker_failed: '步骤执行中断，请查看详情', chRs_verification_failed: '步骤检查未通过',
+        chRs_budget_exceeded: '已达到最大步数限制', chRs_vetoed: '已触发安全保护暂停', chRs_default: '执行已中断',
+        chSt_queued: '排队中', chSt_running: '进行中', chSt_verifying: '核验中',
+        chSt_waiting_owner: '待确认', chSt_done: '已完成', chSt_failed: '已中断', chSt_cancelled: '已暂停',
       },
     }
 
@@ -387,14 +408,33 @@ window.__ModuleLoader__.load({
           sessionMap: new Map(), sidebarDesks: [], pinnedDeskIds: readPinnedDesks(),
           totalOwnerAlertCount: 0, allBoardProjects: [], allBoardStages: [],
           projectClaimMap: {}, dispatchedSessions: {}, jumpRev: 0,
+          routerMode: 'normal', revision: 0,
           selectedDeskId: 'default', pendingOpenModal: null, pendingOpenTab: null, pendingWikiPage: null, toast: null,
         }
         const listeners = new Set()
-        let pollTimer = null, pollIntervalMs = 0, activePanelCount = 0, lastStateEtag = null, lastWakeAt = 0, inflight = null, inflightSeq = 0, refreshQueued = false, disposed = false
+        const deskListeners = new Map()
+        let activePanelCount = 0, lastStateEtag = null, inflight = null, inflightSeq = 0, refreshQueued = false, disposed = false
+        let sseSource = null, sseConnected = false
 
-        const notify = () => {
+        const totalSubscriberCount = () => {
+          let total = listeners.size
+          for (const set of deskListeners.values()) total += set.size
+          return total
+        }
+
+        const notify = (changedDeskIds = null) => {
           for (const fn of listeners) { try { fn() } catch {} }
-          if (typeof window !== 'undefined') { try { window.dispatchEvent(new CustomEvent('dsh:cos')) } catch {} }
+          if (changedDeskIds instanceof Set && changedDeskIds.size > 0) {
+            for (const deskId of changedDeskIds) {
+              const set = deskListeners.get(deskId)
+              if (!set) continue
+              for (const fn of set) { try { fn() } catch {} }
+            }
+          } else {
+            for (const set of deskListeners.values()) {
+              for (const fn of set) { try { fn() } catch {} }
+            }
+          }
         }
 
         const sameSessionFact = (a, b) => Boolean(a && b) && a.deskId === b.deskId && a.deskName === b.deskName && a.color === b.color && a.paused === b.paused && a.role === b.role && a.runningCount === b.runningCount && a.blockedCount === b.blockedCount && a.alertCount === b.alertCount
@@ -431,7 +471,41 @@ window.__ModuleLoader__.load({
           return { sessionMap: nextMap, sidebarDesks: reuseSidebar ? prevSidebar : nextSidebar }
         }
 
-        const setSnap = patch => {
+        const deskViewSigCache = new WeakMap()
+        const deskViewSigOf = view => {
+          if (!view || typeof view !== 'object') return ''
+          let sig = deskViewSigCache.get(view)
+          if (sig === undefined) {
+            try { sig = JSON.stringify(view) } catch { sig = '' }
+            deskViewSigCache.set(view, sig)
+          }
+          return sig
+        }
+
+        const reconcileDeskViews = (prevDesks, nextDesks) => {
+          const prevList = Array.isArray(prevDesks) ? prevDesks : []
+          const nextList = Array.isArray(nextDesks) ? nextDesks : []
+          const prevById = new Map()
+          for (const v of prevList) {
+            if (v?.desk?.id) prevById.set(v.desk.id, v)
+          }
+          let anyChanged = prevList.length !== nextList.length
+          const changedIds = new Set()
+          const merged = nextList.map((v, i) => {
+            const id = v?.desk?.id
+            const prev = id ? prevById.get(id) : null
+            if (prev && deskViewSigOf(prev) === deskViewSigOf(v)) {
+              if (prevList[i] !== prev) anyChanged = true
+              return prev
+            }
+            anyChanged = true
+            if (id) changedIds.add(id)
+            return v
+          })
+          return { desks: anyChanged ? merged : prevList, changedIds }
+        }
+
+        const setSnap = (patch, changedDeskIds = null) => {
           const next = { ...snap, ...patch }
           if (patch && (Object.prototype.hasOwnProperty.call(patch, 'desks') || Object.prototype.hasOwnProperty.call(patch, 'defaultDeskId'))) {
             const idx = buildDeskIndexes(next.desks, snap.sessionMap, snap.sidebarDesks, next.defaultDeskId)
@@ -439,7 +513,7 @@ window.__ModuleLoader__.load({
             next.sidebarDesks = idx.sidebarDesks
           }
           snap = next
-          notify()
+          notify(changedDeskIds)
         }
 
         const togglePinDesk = deskId => {
@@ -510,6 +584,139 @@ window.__ModuleLoader__.load({
           setSnap({ desks, totalOwnerAlertCount })
         }
 
+        const applyFullStatePayload = data => {
+          if (!data || typeof data !== 'object' || disposed) return snap
+          const incomingDesks = Array.isArray(data.desks) ? data.desks : []
+          const { desks } = reconcileDeskViews(snap.desks, incomingDesks)
+          const defId = data.defaultDeskId || desks[0]?.desk?.id || 'default'
+          const curSelected = desks.some(v => v.desk?.id === snap.selectedDeskId) ? snap.selectedDeskId : defId
+          const nextRouterMode = data.routerMode === 'quiet' || data.routerMode === 'freeze' ? data.routerMode : 'normal'
+          setSnap({
+            loaded: true,
+            boardConnected: Boolean(data.boardConnected),
+            defaultDeskId: defId,
+            desks,
+            fleet: Array.isArray(data.fleet) ? data.fleet : [],
+            templates: Array.isArray(data.templates) ? data.templates : [],
+            executionTargets: Array.isArray(data.executionTargets) ? data.executionTargets : [],
+            availableEngines: data.availableEngines && typeof data.availableEngines === 'object'
+              ? {
+                  dshAvailable: data.availableEngines.dshAvailable !== false,
+                  acpAvailable: data.availableEngines.acpAvailable === true,
+                  acpProviders: Array.isArray(data.availableEngines.acpProviders) ? data.availableEngines.acpProviders : [],
+                }
+              : { dshAvailable: true, acpAvailable: false, acpProviders: [] },
+            githubBridge: data.githubBridge && typeof data.githubBridge === 'object'
+              ? {
+                  available: data.githubBridge.available === true,
+                  read: data.githubBridge.read === true,
+                  write: data.githubBridge.write === true,
+                  allowedHosts: Array.isArray(data.githubBridge.allowedHosts) ? data.githubBridge.allowedHosts : [],
+                  expectedAccountByHost: data.githubBridge.expectedAccountByHost && typeof data.githubBridge.expectedAccountByHost === 'object'
+                    ? data.githubBridge.expectedAccountByHost
+                    : {},
+                  authState: typeof data.githubBridge.authState === 'string' ? data.githubBridge.authState : 'unavailable',
+                }
+              : { available: false, read: false, write: false, allowedHosts: [], expectedAccountByHost: {}, authState: 'unavailable' },
+            webhookConfig: data.webhookConfig && typeof data.webhookConfig === 'object'
+              ? { enabled: data.webhookConfig.enabled === true, updatedAt: data.webhookConfig.updatedAt ?? null }
+              : { enabled: false, updatedAt: null },
+            totalOwnerAlertCount: Number(data.totalOwnerAlertCount) || 0,
+            allBoardProjects: Array.isArray(data.allBoardProjects) ? data.allBoardProjects : [],
+            allBoardStages: Array.isArray(data.allBoardStages) ? data.allBoardStages : [],
+            projectClaimMap: data.projectClaimMap && typeof data.projectClaimMap === 'object' ? data.projectClaimMap : {},
+            dispatchedSessions: data.dispatchedSessions && typeof data.dispatchedSessions === 'object' && !Array.isArray(data.dispatchedSessions)
+              ? data.dispatchedSessions
+              : {},
+            routerMode: nextRouterMode,
+            revision: Number(data.revision) || snap.revision,
+            selectedDeskId: curSelected,
+          })
+          return snap
+        }
+
+        const applyDeskPatchLocal = (deskId, nextView, summary = null) => {
+          if (disposed || !deskId || !nextView?.desk?.id) return
+          const prevList = Array.isArray(snap.desks) ? snap.desks : []
+          let found = false
+          let deskChanged = false
+          const nextDesks = prevList.map(v => {
+            if (v?.desk?.id !== deskId) return v
+            found = true
+            if (deskViewSigOf(v) === deskViewSigOf(nextView)) return v
+            deskChanged = true
+            return nextView
+          })
+          if (!found) {
+            nextDesks.push(nextView)
+            deskChanged = true
+          }
+          const patch = {}
+          if (deskChanged) patch.desks = nextDesks
+          if (summary && typeof summary === 'object') {
+            if (typeof summary.totalOwnerAlertCount === 'number') patch.totalOwnerAlertCount = summary.totalOwnerAlertCount
+            if (Array.isArray(summary.fleet)) patch.fleet = summary.fleet
+            if (summary.dispatchedSessions && typeof summary.dispatchedSessions === 'object') patch.dispatchedSessions = summary.dispatchedSessions
+            if (summary.routerMode === 'quiet' || summary.routerMode === 'freeze' || summary.routerMode === 'normal') {
+              patch.routerMode = summary.routerMode
+            }
+            if (typeof summary.revision === 'number') patch.revision = summary.revision
+          } else if (deskChanged) {
+            patch.totalOwnerAlertCount = nextDesks.reduce((acc, v) => acc + (v.desk?.paused ? 0 : (Number(v.ownerAlertCount) || 0)), 0)
+          }
+          if (Object.keys(patch).length > 0) {
+            setSnap(patch, new Set([deskId]))
+          }
+        }
+
+        const applyMultiDeskPatch = payload => {
+          if (disposed || !payload || typeof payload !== 'object') return
+          const summary = payload.summary && typeof payload.summary === 'object' ? payload.summary : null
+          const nextRouterMode = payload.routerMode ?? summary?.routerMode
+          if (payload.deskId && payload.desk) {
+            applyDeskPatchLocal(payload.deskId, payload.desk, {
+              ...(summary ?? {}),
+              ...(nextRouterMode ? { routerMode: nextRouterMode } : {}),
+              ...(typeof payload.revision === 'number' ? { revision: payload.revision } : {}),
+            })
+            return
+          }
+          const incomingMap = payload.desks && typeof payload.desks === 'object' ? payload.desks : null
+          if (!incomingMap) return
+          const changedIds = new Set()
+          const prevList = Array.isArray(snap.desks) ? snap.desks : []
+          const seen = new Set()
+          const nextDesks = prevList.map(v => {
+            const id = v?.desk?.id
+            if (!id || !Object.prototype.hasOwnProperty.call(incomingMap, id)) return v
+            seen.add(id)
+            const cand = incomingMap[id]
+            if (!cand || deskViewSigOf(v) === deskViewSigOf(cand)) return v
+            changedIds.add(id)
+            return cand
+          })
+          for (const [id, cand] of Object.entries(incomingMap)) {
+            if (!seen.has(id) && cand?.desk?.id) {
+              nextDesks.push(cand)
+              changedIds.add(id)
+            }
+          }
+          const patch = {}
+          if (changedIds.size > 0) patch.desks = nextDesks
+          if (summary) {
+            if (typeof summary.totalOwnerAlertCount === 'number') patch.totalOwnerAlertCount = summary.totalOwnerAlertCount
+            if (Array.isArray(summary.fleet)) patch.fleet = summary.fleet
+            if (summary.dispatchedSessions && typeof summary.dispatchedSessions === 'object') patch.dispatchedSessions = summary.dispatchedSessions
+          }
+          if (nextRouterMode === 'quiet' || nextRouterMode === 'freeze' || nextRouterMode === 'normal') {
+            patch.routerMode = nextRouterMode
+          }
+          if (typeof payload.revision === 'number') patch.revision = payload.revision
+          if (Object.keys(patch).length > 0) {
+            setSnap(patch, changedIds.size > 0 ? changedIds : null)
+          }
+        }
+
         const refresh = async () => {
           const fn = getFetch()
           if (disposed || !fn) return snap
@@ -531,47 +738,7 @@ window.__ModuleLoader__.load({
             if (!res.ok || data?.ok === false || disposed) return snap
             const etag = res.headers?.get?.('etag')
             if (etag) lastStateEtag = etag
-            const desks = Array.isArray(data.desks) ? data.desks : []
-            const defId = data.defaultDeskId || desks[0]?.desk?.id || 'default'
-            const curSelected = desks.some(v => v.desk?.id === snap.selectedDeskId) ? snap.selectedDeskId : defId
-            setSnap({
-              loaded: true,
-              boardConnected: Boolean(data.boardConnected),
-              defaultDeskId: defId,
-              desks,
-              fleet: Array.isArray(data.fleet) ? data.fleet : [],
-              templates: Array.isArray(data.templates) ? data.templates : [],
-              executionTargets: Array.isArray(data.executionTargets) ? data.executionTargets : [],
-              availableEngines: data.availableEngines && typeof data.availableEngines === 'object'
-                ? {
-                    dshAvailable: data.availableEngines.dshAvailable !== false,
-                    acpAvailable: data.availableEngines.acpAvailable === true,
-                    acpProviders: Array.isArray(data.availableEngines.acpProviders) ? data.availableEngines.acpProviders : [],
-                  }
-                : { dshAvailable: true, acpAvailable: false, acpProviders: [] },
-              githubBridge: data.githubBridge && typeof data.githubBridge === 'object'
-                ? {
-                    available: data.githubBridge.available === true,
-                    read: data.githubBridge.read === true,
-                    write: data.githubBridge.write === true,
-                    allowedHosts: Array.isArray(data.githubBridge.allowedHosts) ? data.githubBridge.allowedHosts : [],
-                    expectedAccountByHost: data.githubBridge.expectedAccountByHost && typeof data.githubBridge.expectedAccountByHost === 'object'
-                      ? data.githubBridge.expectedAccountByHost
-                      : {},
-                    authState: typeof data.githubBridge.authState === 'string' ? data.githubBridge.authState : 'unavailable',
-                  }
-                : { available: false, read: false, write: false, allowedHosts: [], expectedAccountByHost: {}, authState: 'unavailable' },
-              webhookConfig: data.webhookConfig && typeof data.webhookConfig === 'object'
-                ? { enabled: data.webhookConfig.enabled === true, updatedAt: data.webhookConfig.updatedAt ?? null }
-                : { enabled: false, updatedAt: null },
-              totalOwnerAlertCount: Number(data.totalOwnerAlertCount) || 0,
-              allBoardProjects: Array.isArray(data.allBoardProjects) ? data.allBoardProjects : [],
-              allBoardStages: Array.isArray(data.allBoardStages) ? data.allBoardStages : [],
-              projectClaimMap: data.projectClaimMap && typeof data.projectClaimMap === 'object' ? data.projectClaimMap : {},
-              dispatchedSessions: data.dispatchedSessions && typeof data.dispatchedSessions === 'object' && !Array.isArray(data.dispatchedSessions) ? data.dispatchedSessions : {},
-              selectedDeskId: curSelected,
-            })
-            return snap
+            return applyFullStatePayload(data)
           }).catch(() => snap).finally(() => {
             inflight = null
             if (!disposed && (refreshQueued || mutationSeq !== reqSeq)) {
@@ -582,44 +749,111 @@ window.__ModuleLoader__.load({
           return inflight
         }
 
-        const stopPolling = () => {
-          if (pollTimer) { clearInterval(pollTimer); pollTimer = null; pollIntervalMs = 0 }
+        const refreshDesk = async deskId => {
+          if (disposed || !deskId) return refresh()
+          const fn = getFetch()
+          if (!fn) return snap
+          try {
+            const res = await fn(`/chief-of-staff/desk?deskId=${encodeURIComponent(deskId)}`, { method: 'GET', cache: 'no-store' })
+            const data = await res.json().catch(() => ({}))
+            if (!res.ok || data?.ok === false || disposed || !data.desk) return snap
+            applyDeskPatchLocal(deskId, data.desk, {
+              ...(data.routerMode ? { routerMode: data.routerMode } : {}),
+              ...(typeof data.revision === 'number' ? { revision: data.revision } : {}),
+            })
+          } catch {}
+          return snap
         }
 
-        const syncPolling = () => {
-          if (disposed || listeners.size === 0 || (typeof document !== 'undefined' && document.hidden)) { stopPolling(); return }
-          if (typeof setInterval !== 'function') return
-          const targetMs = activePanelCount > 0 ? PANEL_POLL_MS : POLL_MS
-          if (pollTimer && pollIntervalMs === targetMs) return
-          stopPolling()
-          pollIntervalMs = targetMs
-          pollTimer = setInterval(() => { if (!(typeof document !== 'undefined' && document.hidden) && listeners.size > 0) void refresh() }, targetMs)
+        const syncAfterMutation = async (deskId = null) => {
+          if (disposed || sseConnected) return snap
+          return deskId ? refreshDesk(deskId) : refresh()
+        }
+
+        const disconnectSse = () => {
+          if (sseSource) {
+            try { sseSource.close() } catch {}
+            sseSource = null
+          }
+          sseConnected = false
+        }
+
+        const connectSse = () => {
+          if (disposed || totalSubscriberCount() === 0 || (typeof document !== 'undefined' && document.hidden)) {
+            disconnectSse()
+            return
+          }
+          if (typeof EventSource !== 'function') {
+            if (!snap.loaded) void refresh()
+            return
+          }
+          if (sseSource) return
+          const es = new EventSource('/chief-of-staff/events')
+          sseSource = es
+          es.onopen = () => {
+            if (sseSource === es) sseConnected = true
+          }
+          es.onerror = () => {
+            if (sseSource === es) sseConnected = false
+          }
+          es.addEventListener('snapshot', ev => {
+            if (disposed || sseSource !== es) return
+            sseConnected = true
+            try { applyFullStatePayload(JSON.parse(ev.data)) } catch {}
+          })
+          es.addEventListener('patch', ev => {
+            if (disposed || sseSource !== es) return
+            sseConnected = true
+            try { applyMultiDeskPatch(JSON.parse(ev.data)) } catch {}
+          })
+          es.addEventListener('router_mode', ev => {
+            if (disposed || sseSource !== es) return
+            sseConnected = true
+            try {
+              const data = JSON.parse(ev.data)
+              const nextMode = data?.routerMode === 'quiet' || data?.routerMode === 'freeze' ? data.routerMode : 'normal'
+              if (snap.routerMode !== nextMode) {
+                setSnap({ routerMode: nextMode, revision: Number(data?.revision) || snap.revision })
+              }
+            } catch {}
+          })
         }
 
         const enterActivePanel = () => {
           activePanelCount += 1
-          syncPolling()
-          return () => { activePanelCount = Math.max(0, activePanelCount - 1); syncPolling() }
+          connectSse()
+          return () => { activePanelCount = Math.max(0, activePanelCount - 1); connectSse() }
         }
 
-        const onWakeRefresh = () => {
+        const onWakeVisibility = () => {
           if (disposed) return
-          if (typeof document !== 'undefined' && document.hidden) { stopPolling(); return }
-          syncPolling()
-          const now = Date.now()
-          if (listeners.size === 0 || now - lastWakeAt < WAKE_THROTTLE_MS) return
-          lastWakeAt = now
-          void refresh()
+          if (typeof document !== 'undefined' && document.hidden) { disconnectSse(); return }
+          connectSse()
         }
 
-        if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onWakeRefresh)
-        if (typeof window !== 'undefined') window.addEventListener?.('focus', onWakeRefresh)
+        if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onWakeVisibility)
+        if (typeof window !== 'undefined') window.addEventListener?.('focus', onWakeVisibility)
 
         const subscribe = fn => {
           listeners.add(fn)
-          if (!snap.loaded && (typeof document === 'undefined' || !document.hidden)) void refresh()
-          syncPolling()
-          return () => { listeners.delete(fn); syncPolling() }
+          connectSse()
+          return () => { listeners.delete(fn); connectSse() }
+        }
+
+        const subscribeDesk = (deskId, fn) => {
+          if (!deskId || typeof fn !== 'function') return subscribe(fn)
+          let set = deskListeners.get(deskId)
+          if (!set) {
+            set = new Set()
+            deskListeners.set(deskId, set)
+          }
+          set.add(fn)
+          connectSse()
+          return () => {
+            set.delete(fn)
+            if (set.size === 0) deskListeners.delete(deskId)
+            connectSse()
+          }
         }
 
         const useLocaleRev = () => React.useSyncExternalStore(
@@ -642,6 +876,22 @@ window.__ModuleLoader__.load({
             return next
           }
           return React.useSyncExternalStore(subscribe, getSelection, getSelection)
+        }
+
+        const useDeskSlice = (deskId, selector) => {
+          useLocaleRev()
+          const cacheRef = React.useRef({ has: false, val: undefined })
+          const sub = React.useCallback(cb => (deskId ? subscribeDesk(deskId, cb) : subscribe(cb)), [deskId])
+          const getSelection = () => {
+            const view = deskId ? (snap.desks.find(v => v?.desk?.id === deskId) ?? null) : null
+            const next = selector(view, snap)
+            const c = cacheRef.current
+            if (c.has && shallowEq(c.val, next)) return c.val
+            c.has = true
+            c.val = next
+            return next
+          }
+          return React.useSyncExternalStore(sub, getSelection, getSelection)
         }
 
         const jumpedFromDesk = new Map()
@@ -794,7 +1044,7 @@ window.__ModuleLoader__.load({
 
         const activateSession = (opts = {}) => runBusy(async () => {
           const res = await fetchJson('/chief-of-staff/activate', { method: 'POST', body: opts })
-          await refresh()
+          await syncAfterMutation(res?.deskId || opts.deskId || null)
           if (res.sessionId && opts.open !== false) openSession(res.sessionId)
           return res
         })
@@ -813,16 +1063,17 @@ window.__ModuleLoader__.load({
                   : {}),
               }
             : undefined
+          const targetDeskId = view?.desk?.id ?? deskId
           const res = await fetchJson('/chief-of-staff/shift', {
             method: 'POST',
             body: {
-              deskId: view?.desk?.id,
+              deskId: targetDeskId,
               handoffNote,
               sendKickoff: extra.sendKickoff !== false,
               ...(modelSelection ? { modelSelection } : {}),
             },
           })
-          await refresh()
+          await syncAfterMutation(targetDeskId)
           if (res.sessionId) openSession(res.sessionId)
           toastOk(tf(t, 'okSh', { name: res.desk?.name || view?.desk?.name || '' }))
           return res
@@ -833,7 +1084,7 @@ window.__ModuleLoader__.load({
           const body = { deskId, dismiss, sendToDesk: !dismiss, ...(Array.isArray(ids) && ids.length > 0 ? { ids } : { all: true }) }
           const res = await fetchJson('/chief-of-staff/consume-inbox', { method: 'POST', body })
           if (Array.isArray(res.inbox)) applyDeskInboxLocal(deskId, res.inbox)
-          await refresh()
+          await syncAfterMutation(deskId)
           if (dismiss) toastOk(t('okDm'))
           else if (res.sent !== false) {
             const targetView = findViewById(snap, res.deskId || deskId) || view
@@ -848,7 +1099,7 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: { deskId, action: 'trigger', id: item.id, taskId: item.taskId, identifier: item.identifier, sessionId: item.sessionId },
           })
-          await refresh()
+          await syncAfterMutation(deskId)
           if (res.sessionId) openSession(res.sessionId)
           toastOk(t('okRt'))
           return res
@@ -857,25 +1108,62 @@ window.__ModuleLoader__.load({
         const dismissRetro = (deskId, id) => (id ? runBusy(async () => {
           const res = await fetchJson('/chief-of-staff/retro', { method: 'POST', body: { deskId, action: 'dismiss', id } })
           if (Array.isArray(res.inbox)) applyDeskInboxLocal(deskId, res.inbox)
-          await refresh()
+          await syncAfterMutation(deskId)
           toastOk(t('okRDm'))
           return res
         }) : null)
 
         const togglePauseDesk = desk => runBusy(async () => {
           const res = await fetchJson('/chief-of-staff/desks', { method: 'POST', body: { action: 'pause', deskId: desk.id, paused: !desk.paused } })
-          await refresh()
+          await syncAfterMutation(desk.id)
           toastOk(res.desk?.paused ? t('okPs') : t('okRs'))
           return res
         })
 
         const runTaskAction = (body, okMsg) => runBusy(async () => {
           const res = await fetchJson('/chief-of-staff/task-action', { method: 'POST', body })
-          await refresh()
+          await syncAfterMutation(body?.deskId || null)
           if (okMsg) {
             const status = res.alreadyAtTarget ? tf(t, 'alreadyAt', { stage: stageLabel(t, res.stage) }) : okMsg
             pushToast([res.taskTitle || res.title, res.identifier, res.autoStartError ? t('createdOnly') : status].filter(Boolean).join(' · '), res.autoStartError ? 'error' : 'success')
           }
+          return res
+        })
+
+        const stopChain = (deskId, chainId, reason = 'owner_stopped') => runBusy(async () => {
+          const res = await fetchJson('/chief-of-staff/chain', {
+            method: 'POST',
+            body: { deskId, action: 'stop_chain', chainId, reason },
+          })
+          if (res?.desk) applyDeskPatchLocal(deskId, res.desk)
+          else await syncAfterMutation(deskId)
+          toastOk(t('chStopOk'))
+          return res
+        })
+
+        const resumeChain = (deskId, chainId, fromTaskId = null) => runBusy(async () => {
+          const res = await fetchJson('/chief-of-staff/chain', {
+            method: 'POST',
+            body: { deskId, action: 'resume_chain', chainId, ...(fromTaskId ? { fromTaskId } : {}) },
+          })
+          if (res?.desk) applyDeskPatchLocal(deskId, res.desk)
+          else await syncAfterMutation(deskId)
+          toastOk(t('chResumeOk'))
+          return res
+        })
+
+        const clearEndedChains = (deskId, chainIds = null) => runBusy(async () => {
+          const res = await fetchJson('/chief-of-staff/chain', {
+            method: 'POST',
+            body: {
+              deskId,
+              action: 'clear_ended',
+              ...(Array.isArray(chainIds) && chainIds.length > 0 ? { chainIds } : {}),
+            },
+          })
+          if (res?.desk) applyDeskPatchLocal(deskId, res.desk)
+          else await syncAfterMutation(deskId)
+          toastOk(t('chClearOk'))
           return res
         })
 
@@ -912,7 +1200,7 @@ window.__ModuleLoader__.load({
               reason: 'owner_handoff',
             },
           }).catch(() => {})
-          await refresh()
+          await syncAfterMutation(res?.deskId ?? targetId)
           openSession(sid)
         }
 
@@ -941,18 +1229,132 @@ window.__ModuleLoader__.load({
           return cachedBusSnapshot
         }
 
+        const isNoticeHandledByActiveSeat = (sid, notice) => {
+          if (!sid || !notice || typeof notice !== 'object') return false
+          const view = findViewBySession(snap, sid)
+          if (!view) return false
+          const ref = notice.entityRef && typeof notice.entityRef === 'object' ? notice.entityRef : {}
+          const deskId = view.desk?.id || ''
+          if (deskId && ref.deskId && ref.deskId !== deskId) return false
+          if (deskId && ref.kind === 'desk' && ref.id && ref.id !== deskId) return false
+          const noticeType = typeof notice.type === 'string' ? notice.type : ''
+          const noticeIds = new Set(
+            [
+              notice.id, notice.key, notice.noticeKey, notice.dedupeKey, notice.eventId,
+              ref.id, ref.taskId, ref.sessionId, ref.artifactId, ref.identifier, ref.chainId, ref.proposalId,
+            ].filter(v => typeof v === 'string' && v.trim()).map(v => v.trim()),
+          )
+          const compositeKeys = [notice.dedupeKey, notice.noticeKey]
+            .filter(v => typeof v === 'string' && v.trim())
+            .map(v => v.trim())
+          const matchesToken = token => {
+            if (typeof token !== 'string') return false
+            const trimmed = token.trim()
+            if (!trimmed) return false
+            if (noticeIds.has(trimmed)) return true
+            for (const key of compositeKeys) {
+              if (key === trimmed) return true
+              const idx = key.indexOf(trimmed)
+              if (idx < 0) continue
+              const before = idx === 0 ? '' : key[idx - 1]
+              const after = idx + trimmed.length >= key.length ? '' : key[idx + trimmed.length]
+              const leftOk = !before || before === ':' || before === '/' || before === ' '
+              const rightOk = !after || after === ':' || after === '/' || after === ' '
+              if (leftOk && rightOk) return true
+            }
+            return false
+          }
+          const matchesAny = (...vals) => vals.some(matchesToken)
+          let surfacedInSeat = false
+          const activeNy = Array.isArray(view.needsYou?.active) ? view.needsYou.active : EMPTY_LIST
+          for (const it of activeNy) {
+            if (!it) continue
+            if (matchesAny(it.id, it.refs?.taskId, it.refs?.sessionId, it.refs?.artifactId, it.refs?.identifier, it.refs?.chainId, it.refs?.proposalId)) {
+              surfacedInSeat = true
+              break
+            }
+          }
+          if (!surfacedInSeat) {
+            const surfacedBuckets = [
+              ...(Array.isArray(view.buckets?.needsAttention) ? view.buckets.needsAttention : EMPTY_LIST),
+              ...(Array.isArray(view.buckets?.ready) ? view.buckets.ready : EMPTY_LIST),
+              ...(Array.isArray(view.buckets?.awaitingReview) ? view.buckets.awaitingReview : EMPTY_LIST),
+            ]
+            for (const r of surfacedBuckets) {
+              if (r && matchesAny(r.taskId, r.sessionId, r.identifier, r.artifactId)) {
+                surfacedInSeat = true
+                break
+              }
+            }
+          }
+          if (!surfacedInSeat) {
+            const chains = Array.isArray(view.chains) ? view.chains : EMPTY_LIST
+            for (const ch of chains) {
+              if (!ch) continue
+              if (matchesAny(ch.chainId, ch.activeStepTaskId)) {
+                surfacedInSeat = true
+                break
+              }
+              if (ch.status === 'active' && Array.isArray(ch.steps)) {
+                for (const step of ch.steps) {
+                  if (step && matchesAny(step.taskId, step.identifier, step.sessionId)) {
+                    surfacedInSeat = true
+                    break
+                  }
+                }
+                if (surfacedInSeat) break
+              }
+            }
+          }
+          if (!surfacedInSeat) {
+            const unconsumed = Array.isArray(view.unconsumedInbox) ? view.unconsumedInbox : EMPTY_LIST
+            for (const ev of unconsumed) {
+              if (ev && matchesAny(ev.id, ev.taskId, ev.sessionId, ev.identifier)) {
+                surfacedInSeat = true
+                break
+              }
+            }
+          }
+          // Cross-session critical alerts (e.g. approval/router errors from other sessions) must never be silenced
+          // unless they explicitly refer to this active CoS seat session itself.
+          const isCrossSessionCritical = notice.severity === 'critical' && (
+            (Boolean(ref.sessionId) && ref.sessionId !== sid)
+            || noticeType === 'grok.act.approval_required'
+            || noticeType.startsWith('router.')
+          )
+          if (isCrossSessionCritical && ref.sessionId !== sid) return false
+          if (surfacedInSeat) return true
+          if (ref.sessionId && ref.sessionId === sid) return true
+          if (deskId && ref.kind === 'desk' && ref.id === deskId) return true
+          if (notice.source === 'chief-of-staff' && (!ref.deskId || ref.deskId === deskId)) return true
+          return false
+        }
+
         const bus = {
-          version: 4,
+          version: 6,
           subscribe,
+          subscribeDesk,
           isActiveSession: sid => Boolean(findViewBySession(snap, sid)),
+          getActiveDeskId: sid => findViewBySession(snap, sid)?.desk?.id ?? null,
+          isNoticeHandledByActiveSeat,
           getActiveSessionId: deskId => findViewById(snap, deskId)?.desk?.activeSessionId ?? null,
           getSnapshot: getBusSnapshot,
           refresh: () => refresh(),
+          refreshDesk: deskId => refreshDesk(deskId),
           openDesk: opts => void openDeskChat(opts),
           openDeskPanel: (deskId, modalMode, tab, wikiPage) => openDeskPanel(deskId, modalMode, tab, wikiPage),
           handTaskToCoS: info => void handTaskToCoS(info),
         }
-        if (typeof window !== 'undefined') { window.__DSH_COS__ = bus; notify() }
+        if (typeof window !== 'undefined') {
+          window.__DSH_COS__ = bus
+          const hooks = globalThis.__DSH_COS_READY_HOOKS__
+          if (hooks instanceof Set) {
+            for (const fn of Array.from(hooks)) {
+              try { fn(bus) } catch {}
+            }
+          }
+          notify()
+        }
 
         function CosToastHost() {
           const toast = useSlice(s => s.toast)
@@ -1168,40 +1570,77 @@ window.__ModuleLoader__.load({
                 : null))
         }
 
+        const isActiveChainRun = ch => Boolean(
+          ch
+          && ch.lifecycle !== 'ended'
+          && ch.lifecycle !== 'archived'
+          && ch.status !== 'completed'
+          && ch.status !== 'superseded_done'
+          && ch.status !== 'archived'
+          && (ch.lifecycle === 'active' || ch.runProgress === 'queued' || ch.runProgress === 'running' || ch.runProgress === 'verifying'),
+        )
+        const safeDockChainTitle = (ch, tr) => {
+          if (!ch || typeof ch !== 'object') return ''
+          if (typeof ch.title === 'string' && ch.title.trim() && !/^chn_|^tsk_/i.test(ch.title.trim())) return ch.title.trim()
+          const reason = typeof ch.grantReason === 'string' ? ch.grantReason.trim() : ''
+          if (reason && reason.length <= 48 && !/^(?:Owner|User)\s+/i.test(reason) && !/\b(?:tsk|chn)_[A-Za-z0-9_-]+\b/i.test(reason)) return reason
+          return tf(tr, 'chFallbackTitle', { n: Number(ch.totalSteps) || ch.steps?.length || 0 })
+        }
+
         function ComposerDock({ sessionId, t: stT }) {
           const tr = stT ?? t
           const slice = useSlice(s => {
             const view = findViewBySession(s, sessionId)
             if (!view) return null
+            const running = Array.isArray(view.buckets?.running) ? view.buckets.running : EMPTY_LIST
+            const activeChains = Array.isArray(view.chains) ? view.chains.filter(isActiveChainRun) : EMPTY_LIST
+            if (running.length === 0 && activeChains.length === 0) return null
             return {
               deskId: view.desk.id,
-              items: view.unconsumedInbox ?? EMPTY_LIST,
-              subscriptions: view.subscriptions ?? EMPTY_LIST,
+              running,
+              activeChains,
               busy: s.busy,
             }
           })
-          const hasDockContent = Boolean(slice && (slice.items.length > 0 || slice.subscriptions.length > 0))
-          const views = useChatViews(hasDockContent)
-          if (!hasDockContent) return null
+          const hasActiveRun = Boolean(slice)
+          const views = useChatViews(hasActiveRun)
+          if (!hasActiveRun) return null
           if (views?.ComposerDockBody) {
             return h(views.ComposerDockBody, {
               sessionId,
               deskId: slice.deskId,
-              items: slice.items,
-              subscriptions: slice.subscriptions,
+              running: slice.running,
+              activeChains: slice.activeChains,
               busy: slice.busy,
               t: tr,
             })
           }
-          if (slice.items.length <= 0) return null
-          const first = sortInboxItems(slice.items)[0]
-          return h('section', { className: 'cos-dk', 'data-cos-dock': slice.deskId },
-            h('div', { className: 'cos-dk-c' },
-              h('div', { className: 'cos-dk-h' },
-                h('button', {
-                  type: 'button', className: 'cos-dk-l',
-                  onClick: () => openItemTarget(first, slice.deskId, sessionId),
-                }, clippedText('cos-dk-t', inboxTitle(tr, first))))))
+          const primaryChain = slice.activeChains[0] ?? null
+          const primaryRun = slice.running[0] ?? null
+          const label = primaryChain
+            ? safeDockChainTitle(primaryChain, tr)
+            : (primaryRun?.title || primaryRun?.identifier || tf(tr, 'hvRun', { n: slice.running.length }))
+          const metaText = primaryChain
+            ? `${primaryChain.completedSteps ?? 0}/${primaryChain.totalSteps ?? (primaryChain.steps?.length || 0)}`
+            : (primaryRun?.identifier || String(slice.running.length))
+          return h('div', {
+            className: 'cos-dk-bar',
+            role: 'status',
+            'data-cos-dock': slice.deskId,
+            'data-cos-dock-mode': primaryChain ? 'chain' : 'run',
+            'data-input-dock-id': 'chief-of-staff',
+            'data-input-dock-priority': '60',
+            'data-input-dock-label': label,
+            'data-input-dock-count': metaText,
+            'data-input-dock-tone': 'accent',
+          },
+          h('button', {
+            type: 'button',
+            className: 'cos-dk-bar-main',
+            onClick: () => (primaryRun?.sessionId ? openSession(primaryRun.sessionId, slice.deskId) : openDeskPanel(slice.deskId)),
+          },
+          h(StateDot, { state: 'ongoing', size: 8 }),
+          clippedText('cos-dk-bar-ttl', label)))
         }
 
         function RadarPanelActions(props) {
@@ -1238,7 +1677,7 @@ window.__ModuleLoader__.load({
         }
         const evApi = {
           t, relTime, fetchJson, isComp, toastOk,
-          useLocaleRev, useSlice, refresh,
+          useLocaleRev, useSlice, refresh, syncAfterMutation,
           openArtifact, openBoardTask, openSession,
           registerEvidenceLocale(ns, copy) {
             offEvLocale?.()
@@ -1305,9 +1744,9 @@ window.__ModuleLoader__.load({
           sortInboxItems, inboxTitle, inboxDetail, inboxIcon, syncInbox, openItemTarget, toastOk, toastErr,
           IconCompass, IconShift, IconBoardMini,
           IconChevronUpOutlineRegular, IconCloseOutlineRegular,
-          useLocaleRev, useSlice, getSnap: () => snap,
+          useLocaleRev, useSlice, useDeskSlice, getSnap: () => snap,
           findViewBySession, findViewById,
-          refresh, loadModelCatalog, openSession, openArtifact, openBoard, openBoardTask, openBoardRoutine, openDeskPanel,
+          refresh, refreshDesk, syncAfterMutation, stopChain, resumeChain, clearEndedChains, loadModelCatalog, openSession, openArtifact, openBoard, openBoardTask, openBoardRoutine, openDeskPanel,
           openDeskChat, triggerShift, triggerRetro, dismissRetro, togglePauseDesk, runTaskAction,
           registerChatLocale(ns, copy) {
             offChatLocale?.()
@@ -1319,24 +1758,47 @@ window.__ModuleLoader__.load({
           },
         }
 
-        const initChat = mod => {
+        let chainsModCache = null
+        const initChat = (mod, copyMod = null, blocksMod = null, chainsMod = null) => {
+          if (chainsMod) chainsModCache = chainsMod
           if (!chatViews && typeof mod?.createChatViews === 'function') {
-            chatViews = mod.createChatViews(chatApi)
+            chatViews = mod.createChatViews({
+              ...chatApi,
+              ...(copyMod?.CHAT_COPY ? { chatCopy: copyMod.CHAT_COPY } : {}),
+              ...(blocksMod ? { chatBlocks: blocksMod } : {}),
+              ...(chainsModCache ? { chainsMod: chainsModCache } : {}),
+            })
           }
           return chatViews
         }
 
+        const loadChatSync = () => {
+          if (chatViews) return chatViews
+          if (typeof require.syncChunk !== 'function') return null
+          try {
+            const copyMod = require.syncChunk('./client.chat-copy.js')
+            const blocksMod = require.syncChunk('./client.chat-blocks.js')
+            let chainsMod = null
+            try { chainsMod = require.syncChunk('./client.chains.js') } catch {}
+            const mod = require.syncChunk('./client.chat.js')
+            return initChat(mod, copyMod, blocksMod, chainsMod)
+          } catch {
+            return null
+          }
+        }
+
         const loadChat = () => {
           if (chatViews) return Promise.resolve(chatViews)
-          if (typeof require.syncChunk === 'function') {
-            try {
-              const built = initChat(require.syncChunk('./client.chat.js'))
-              if (built) return Promise.resolve(built)
-            } catch {}
-          }
+          const synced = loadChatSync()
+          if (synced) return Promise.resolve(synced)
           if (!chatPromise && typeof require.async === 'function') {
-            chatPromise = require.async('./client.chat.js').then(mod => {
-              const built = initChat(mod)
+            chatPromise = Promise.all([
+              require.async('./client.chat-copy.js').catch(() => null),
+              require.async('./client.chat-blocks.js').catch(() => null),
+              require.async('./client.chains.js').catch(() => null),
+              require.async('./client.chat.js'),
+            ]).then(([copyMod, blocksMod, chainsMod, mod]) => {
+              const built = initChat(mod, copyMod, blocksMod, chainsMod)
               for (const fn of chatListeners) fn()
               return built
             }, err => {
@@ -1350,9 +1812,7 @@ window.__ModuleLoader__.load({
         const useChatViews = needed => {
           const [views, setViews] = React.useState(() => {
             if (chatViews) return chatViews
-            if (needed && typeof require.syncChunk === 'function') {
-              try { initChat(require.syncChunk('./client.chat.js')) } catch {}
-            }
+            if (needed) loadChatSync()
             return chatViews
           })
           React.useEffect(() => {
@@ -1417,7 +1877,7 @@ window.__ModuleLoader__.load({
                 try {
                   await fetchJson('/chief-of-staff/adopt', { method: 'POST', body: { deskId: targetId, sessionId } })
                   toastOk?.(tf(tr, 'adoptOk', { name: target?.desk?.name || targetId }))
-                  await refresh()
+                  await syncAfterMutation(targetId)
                 } catch (err) {
                   toastErr?.(err)
                 } finally {
@@ -1902,8 +2362,8 @@ window.__ModuleLoader__.load({
           IconCheckOutlineRegular, IconChevronRightOutlineRegular, IconChevronUpOutlineRegular,
           IconCopyOutlineRegular, IconFolderOpenOutlineRegular, IconPauseOutlineRegular,
           IconPlayOutlineRegular, IconRightUpOutlineRegular,
-          useLocaleRev, useSlice, useRowContextMenu: useLazyRowContextMenu, findViewById, deskBoardTarget,
-          setSnap, refresh, fetchJson, loadModelCatalog, enterActivePanel, toastOk, toastErr,
+          useLocaleRev, useSlice, useDeskSlice, useRowContextMenu: useLazyRowContextMenu, findViewById, deskBoardTarget,
+          setSnap, refresh, refreshDesk, syncAfterMutation, stopChain, resumeChain, clearEndedChains, fetchJson, loadModelCatalog, enterActivePanel, toastOk, toastErr,
           openSession, openArtifact, navigatePanel, openBoard, openBoardTask, openBoardRoutine, openItemTarget,
           openDeskChat, triggerShift, syncInbox, triggerRetro, togglePauseDesk,
           registerPageLocale(ns, copy) {
@@ -1916,9 +2376,13 @@ window.__ModuleLoader__.load({
           },
         }
 
-        const initPage = mod => {
+        const initPage = (mod, chainsMod = null) => {
+          if (chainsMod) chainsModCache = chainsMod
           if (!pageComp && typeof mod?.createDeskMainPage === 'function') {
-            pageComp = mod.createDeskMainPage(pageApi)
+            pageComp = mod.createDeskMainPage({
+              ...pageApi,
+              ...(chainsModCache ? { chainsMod: chainsModCache } : {}),
+            })
           }
           return pageComp
         }
@@ -1926,8 +2390,12 @@ window.__ModuleLoader__.load({
         const loadPage = () => {
           if (pageComp) return Promise.resolve(pageComp)
           if (!pagePromise && typeof require.async === 'function') {
-            pagePromise = Promise.all([loadChat().catch(() => null), require.async('./client.page.js')]).then(([, mod]) => {
-              const built = initPage(mod)
+            pagePromise = Promise.all([
+              loadChat().catch(() => null),
+              require.async('./client.chains.js').catch(() => null),
+              require.async('./client.page.js'),
+            ]).then(([, chainsMod, mod]) => {
+              const built = initPage(mod, chainsMod)
               for (const fn of pageListeners) fn()
               return built
             }, err => {
@@ -1940,8 +2408,12 @@ window.__ModuleLoader__.load({
 
         const LazyDeskMainPage = typeof require.syncChunk === 'function'
           ? function SyncDeskMainPage(props) {
-            try { initChat(require.syncChunk('./client.chat.js')) } catch {}
-            const Comp = initPage(require.syncChunk('./client.page.js'))
+            loadChatSync()
+            let chainsMod = chainsModCache
+            if (!chainsMod) {
+              try { chainsMod = require.syncChunk('./client.chains.js') } catch {}
+            }
+            const Comp = initPage(require.syncChunk('./client.page.js'), chainsMod)
             return Comp ? Comp(props) : null
           }
           : function AsyncDeskMainPage(props) {
@@ -1965,7 +2437,7 @@ window.__ModuleLoader__.load({
           }
 
         const regSlot = (slotName, opts, comp) => ctx.slots.inject(slotName, () => ctx.slots.register({ name: slotName, ...opts }, comp))
-        regSlot('sidebar.panellist', { id: PANEL_ID, order: 34, locale: NS, label: () => t('panel') }, ({ size }) => h(IconCompass, { size: size ?? 16 }))
+        regSlot('sidebar.panellist', { id: PANEL_ID, order: 34, tier: 'primary', locale: NS, label: () => t('panel') }, ({ size }) => h(IconCompass, { size: size ?? 16 }))
         regSlot('sidebar.panellist.trailing', { id: PANEL_ID, locale: NS }, SidebarBadge)
         regSlot('sidebar.sections', { id: 'chief-of-staff-desks', order: 5, locale: NS }, SidebarDesksSection)
         regSlot('sidebar.session.row.trailing', { id: 'chief-of-staff-row-trailing', order: 20, locale: NS }, SessionRowTrailing)
@@ -1981,7 +2453,7 @@ window.__ModuleLoader__.load({
         regSlot('conversation.session.header.utilities', { id: `${PANEL_ID}-back-to-desk`, order: 5, locale: NS }, BackToDeskSlot)
         regSlot(TRAIL_SLOT, { id: `${PANEL_ID}-mobile-context`, order: 10, locale: NS }, MobileViewsTrailingSlot)
         regSlot('conversation.input.dock', { id: PANEL_ID, order: 10, locale: NS }, ComposerDock)
-        for (const toolKey of ['cos_dispatch', 'cos_overview', 'cos_steer', 'cos_shift', 'cos_wiki', 'cos_artifact', 'cos_worker_inspect', 'cos_desk_send', 'cos_subscribe', 'cos_adopt_session', 'cos_propose_desk', 'cos_pr_watch']) {
+        for (const toolKey of ['cos_dispatch', 'cos_overview', 'cos_steer', 'cos_shift', 'cos_wiki', 'cos_artifact', 'cos_worker_inspect', 'cos_desk_send', 'cos_chain', 'cos_propose', 'cos_manage', 'cos_subscribe', 'cos_adopt_session', 'cos_propose_desk', 'cos_pr_watch']) {
           regSlot('tool.call.toolview', { key: toolKey, locale: NS, priority: -10 }, CosToolRow)
         }
         regSlot('conversation.chat.event-notice', {
@@ -2047,7 +2519,7 @@ window.__ModuleLoader__.load({
               kind: 'popupSelect',
               async options(session) {
                 const sid = session?.sessionId ?? ''
-                await refresh()
+                if (!snap.loaded) await refresh()
                 const active = findViewBySession(snap, sid)
                 const opts = []
                 if (active) {
@@ -2094,13 +2566,14 @@ window.__ModuleLoader__.load({
 
         ctx.effect(() => () => {
           disposed = true
-          stopPolling()
+          disconnectSse()
           clearToastTimer()
           snap = { ...snap, toast: null }
-          if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', onWakeRefresh)
-          if (typeof window !== 'undefined') window.removeEventListener?.('focus', onWakeRefresh)
+          if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', onWakeVisibility)
+          if (typeof window !== 'undefined') window.removeEventListener?.('focus', onWakeVisibility)
           evReq = null
           listeners.clear()
+          deskListeners.clear()
           pageListeners.clear()
           chatListeners.clear()
           evListeners.clear()

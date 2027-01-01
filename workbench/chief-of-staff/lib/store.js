@@ -224,13 +224,39 @@ export function createCosStore({ dshHome } = {}) {
   let inboxRev = 0
   let dispatchesRev = 0
   let wikiRev = 0
+  let chainsRev = 0
+  let globalRev = 0
+  const deskRevs = new Map()
+  const changeListeners = new Set()
 
-  const bumpRev = kind => {
+  const bumpRev = (kind, deskId = null) => {
     stateRev += 1
     if (kind === 'registry') registryRev += 1
     else if (kind === 'inbox') inboxRev += 1
     else if (kind === 'dispatches') dispatchesRev += 1
     else if (kind === 'wiki') wikiRev += 1
+    else if (kind === 'chains') {
+      chainsRev += 1
+      dispatchesRev += 1
+    }
+    const cleanDesk = typeof deskId === 'string' && deskId.trim() ? safeDeskId(deskId) : null
+    if (cleanDesk) {
+      deskRevs.set(cleanDesk, (deskRevs.get(cleanDesk) ?? 0) + 1)
+    } else {
+      globalRev += 1
+    }
+    if (changeListeners.size > 0) {
+      const evt = {
+        kind,
+        deskId: cleanDesk,
+        stateRev,
+        globalRev,
+        deskRev: cleanDesk ? (deskRevs.get(cleanDesk) ?? 0) : null,
+      }
+      for (const fn of [...changeListeners]) {
+        try { fn(evt) } catch {}
+      }
+    }
   }
 
   async function statSharedRules() {
@@ -510,14 +536,14 @@ export function createCosStore({ dshHome } = {}) {
       const initialIdx = defaultWikiIndex(deskName || (id === DEFAULT_DESK_ID ? 'Chief of Staff' : id))
       await writeFileAtomic(idxPath, initialIdx)
       await recordWikiIndexBaseline(id, idxPath, initialIdx)
-      bumpRev('wiki')
+      bumpRev('wiki', id)
     }
     const frictionPath = join(wikiDir, 'friction.md')
     try {
       await stat(frictionPath)
     } catch {
       await writeFileAtomic(frictionPath, DEFAULT_FRICTION_MD)
-      bumpRev('wiki')
+      bumpRev('wiki', id)
     }
     ensuredDeskDirs.add(id)
   }
@@ -569,7 +595,7 @@ export function createCosStore({ dshHome } = {}) {
     const body = trimmed.length ? `${trimmed.map(e => JSON.stringify(e)).join('\n')}\n` : ''
     await writeFileAtomic(deskInboxPathOf(id), body)
     inboxCache.set(id, structuredClone(trimmed))
-    bumpRev('inbox')
+    bumpRev('inbox', id)
     return trimmed
   }
 
@@ -593,7 +619,7 @@ export function createCosStore({ dshHome } = {}) {
     const trimmed = records.slice(-MAX_DISPATCH_RECORDS)
     await writeFileAtomic(deskDispatchesPathOf(id), `${JSON.stringify(trimmed, null, 2)}\n`)
     dispatchesCache.set(id, structuredClone(trimmed))
-    bumpRev('dispatches')
+    bumpRev('dispatches', id)
     return trimmed
   }
 
@@ -855,7 +881,17 @@ export function createCosStore({ dshHome } = {}) {
     },
 
     getRevisions() {
-      return { stateRev, registryRev, inboxRev, dispatchesRev, wikiRev }
+      return { stateRev, registryRev, inboxRev, dispatchesRev, wikiRev, chainsRev, globalRev }
+    },
+
+    getDeskRevision(deskId) {
+      return deskRevs.get(safeDeskId(deskId)) ?? 0
+    },
+
+    subscribe(fn) {
+      if (typeof fn !== 'function') return () => {}
+      changeListeners.add(fn)
+      return () => { changeListeners.delete(fn) }
     },
 
     async readSharedRules() {
@@ -1353,7 +1389,7 @@ export function createCosStore({ dshHome } = {}) {
           const next = pending.map(e => e.dispatchId === record.dispatchId ? { ...e, record: norm } : e)
           if (next.some(e => e.record === norm)) {
             dispatchPendingCache.set(id, next)
-            bumpRev('dispatches')
+            bumpRev('dispatches', id)
             await writePendingRaw(id, next).catch(() => {})
             const recovered = await recoverDispatches(id)
             return recovered.find(r => r.sessionId === norm.sessionId)
@@ -1541,7 +1577,7 @@ export function createCosStore({ dshHome } = {}) {
             : defaultLoopPlaybookMarkdown({ loopId: cleanLoop, name, mode, allowedProjects, cron })
           await writeFileAtomic(resolved.full, nextContent)
           wikiIndexCache.delete(id)
-          bumpRev('wiki')
+          bumpRev('wiki', id)
         } else if (overwrite && hasProvided) {
           const trimmed = content.trimEnd().slice(0, MAX_LOOP_PLAYBOOK_CHARS)
           nextContent = trimmed ? `${trimmed}\n` : ''
@@ -1549,7 +1585,7 @@ export function createCosStore({ dshHome } = {}) {
             updated = true
             await writeFileAtomic(resolved.full, nextContent)
             wikiIndexCache.delete(id)
-            bumpRev('wiki')
+            bumpRev('wiki', id)
           }
         }
         try {
@@ -1570,7 +1606,7 @@ export function createCosStore({ dshHome } = {}) {
             await writeFileAtomic(idxPath, nextIndex)
             await recordWikiIndexBaseline(id, idxPath, nextIndex)
             wikiIndexCache.delete(id)
-            bumpRev('wiki')
+            bumpRev('wiki', id)
           }
         } catch {}
         return {
@@ -1646,7 +1682,7 @@ export function createCosStore({ dshHome } = {}) {
           await recordWikiIndexBaseline(id, idxPath, nextPage)
         }
         wikiIndexCache.delete(id)
-        bumpRev('wiki')
+        bumpRev('wiki', id)
 
         if (resolved.rel !== 'index.md') {
           const indexText = await readFile(idxPath, 'utf8')
@@ -1739,7 +1775,7 @@ export function createCosStore({ dshHome } = {}) {
         await writeFileAtomic(idxPath, outcome.nextContent)
         await recordWikiIndexBaseline(id, idxPath, outcome.nextContent)
         wikiIndexCache.delete(id)
-        bumpRev('wiki')
+        bumpRev('wiki', id)
 
         const historyId = `wh_${randomUUID().slice(0, 12)}`
         let affectedFactKeys = []
@@ -1876,7 +1912,7 @@ export function createCosStore({ dshHome } = {}) {
           undoable: true,
         })
         wikiIndexCache.delete(id)
-        bumpRev('wiki')
+        bumpRev('wiki', id)
         return {
           ok: true,
           deskId: id,
@@ -1985,7 +2021,7 @@ export function createCosStore({ dshHome } = {}) {
         records.push(undoRec)
         await writeWikiHistoryRaw(id, records)
         wikiIndexCache.delete(id)
-        bumpRev('wiki')
+        bumpRev('wiki', id)
         return {
           ok: true,
           deskId: id,
@@ -2043,7 +2079,7 @@ export function createCosStore({ dshHome } = {}) {
           await writeFileAtomic(idxPath, repaired)
           await recordWikiIndexBaseline(id, idxPath, repaired)
           wikiIndexCache.delete(id)
-          bumpRev('wiki')
+          bumpRev('wiki', id)
           const histRec = await appendWikiHistoryRecord(id, {
             action: 'drift_repaired',
             actor: 'tidy-up',
@@ -2067,7 +2103,7 @@ export function createCosStore({ dshHome } = {}) {
         if (missingBullets.length > 0) {
           await recordWikiIndexBaseline(id, idxPath, cur)
           wikiIndexCache.delete(id)
-          bumpRev('wiki')
+          bumpRev('wiki', id)
           const histRec = await appendWikiHistoryRecord(id, {
             action: 'external_drift_detected',
             actor: 'tidy-up',
@@ -2141,7 +2177,7 @@ export function createCosStore({ dshHome } = {}) {
         await ensureDeskDirs(id)
         const res = await archiveSynthesizedWorkerNotes(deskWorkerNotesDirOf(id), fileNames)
         workerNotesCache.delete(id)
-        if (res.moved.length > 0) bumpRev('wiki')
+        if (res.moved.length > 0) bumpRev('wiki', id)
         return res
       })
     },
@@ -2181,7 +2217,7 @@ export function createCosStore({ dshHome } = {}) {
         }
         await writeFileAtomic(deskSubscriptionsPathOf(id), `${JSON.stringify(cur, null, 2)}\n`)
         subscriptionsCache.set(id, structuredClone(cur))
-        bumpRev('extra')
+        bumpRev('extra', id)
         return cur.find(s => s.id === norm.id)
       })
     },
@@ -2199,7 +2235,7 @@ export function createCosStore({ dshHome } = {}) {
         cur[idx] = nextItem
         await writeFileAtomic(deskSubscriptionsPathOf(id), `${JSON.stringify(cur, null, 2)}\n`)
         subscriptionsCache.set(id, structuredClone(cur))
-        bumpRev('extra')
+        bumpRev('extra', id)
         return nextItem
       })
     },
@@ -2212,7 +2248,7 @@ export function createCosStore({ dshHome } = {}) {
         if (next.length === cur.length) return false
         await writeFileAtomic(deskSubscriptionsPathOf(id), `${JSON.stringify(next, null, 2)}\n`)
         subscriptionsCache.set(id, structuredClone(next))
-        bumpRev('extra')
+        bumpRev('extra', id)
         return true
       })
     },
@@ -2250,7 +2286,7 @@ export function createCosStore({ dshHome } = {}) {
         const trimmed = cur.slice(-MAX_NEEDS_YOU_ITEMS)
         await writeFileAtomic(deskNeedsYouPathOf(id), `${JSON.stringify(trimmed, null, 2)}\n`)
         needsYouCache.set(id, structuredClone(trimmed))
-        bumpRev('extra')
+        bumpRev('extra', id)
         return trimmed.find(it => it.id === (idx >= 0 ? cur[idx].id : norm.id))
       })
     },
@@ -2274,7 +2310,7 @@ export function createCosStore({ dshHome } = {}) {
         cur[idx] = nextItem
         await writeFileAtomic(deskNeedsYouPathOf(id), `${JSON.stringify(cur, null, 2)}\n`)
         needsYouCache.set(id, structuredClone(cur))
-        bumpRev('extra')
+        bumpRev('extra', id)
         return nextItem
       })
     },
@@ -2314,7 +2350,7 @@ export function createCosStore({ dshHome } = {}) {
         }
         await writeFileAtomic(deskPrWatchesPathOf(id), `${JSON.stringify(cur, null, 2)}\n`)
         prWatchesCache.set(id, structuredClone(cur))
-        bumpRev('extra')
+        bumpRev('extra', id)
         return structuredClone(cur.find(w => w.id === norm.id))
       })
     },
@@ -2335,7 +2371,7 @@ export function createCosStore({ dshHome } = {}) {
         cur[idx] = { ...existing, ...norm, id: existing.id, createdAt: existing.createdAt }
         await writeFileAtomic(deskPrWatchesPathOf(id), `${JSON.stringify(cur, null, 2)}\n`)
         prWatchesCache.set(id, structuredClone(cur))
-        bumpRev('extra')
+        bumpRev('extra', id)
         return { ok: true, watch: structuredClone(cur[idx]) }
       })
     },
@@ -2348,7 +2384,7 @@ export function createCosStore({ dshHome } = {}) {
         if (next.length === cur.length) return false
         await writeFileAtomic(deskPrWatchesPathOf(id), `${JSON.stringify(next, null, 2)}\n`)
         prWatchesCache.set(id, structuredClone(next))
-        bumpRev('extra')
+        bumpRev('extra', id)
         return true
       })
     },
@@ -2402,7 +2438,7 @@ export function createCosStore({ dshHome } = {}) {
         const trimmed = cur.slice(-60)
         await writeFileAtomic(deskConsultChatsPathOf(id), `${JSON.stringify(trimmed, null, 2)}\n`)
         consultChatsCache.set(id, structuredClone(trimmed))
-        bumpRev('extra')
+        bumpRev('extra', id)
         return clean
       })
     },
@@ -2416,7 +2452,7 @@ export function createCosStore({ dshHome } = {}) {
         cur[idx] = { ...cur[idx], archived: true, updatedAt: Date.now() }
         await writeFileAtomic(deskConsultChatsPathOf(id), `${JSON.stringify(cur, null, 2)}\n`)
         consultChatsCache.set(id, structuredClone(cur))
-        bumpRev('extra')
+        bumpRev('extra', id)
         return cur[idx]
       })
     },
@@ -2624,7 +2660,7 @@ export function createCosStore({ dshHome } = {}) {
         .slice(-MAX_CHAINS_PER_DESK)
       await writeFileAtomic(deskChainsPathOf(id), `${JSON.stringify(trimmed, null, 2)}\n`)
       chainsCache.set(id, structuredClone(trimmed))
-      bumpRev('dispatches')
+      bumpRev('chains', id)
       return trimmed
     },
 
@@ -2784,6 +2820,50 @@ export function createCosStore({ dshHome } = {}) {
         if (nextStatus) chain.status = nextStatus
         if (stopReason !== undefined && stopReason !== null) chain.stopReason = stopReason
         if (stopDetail !== undefined && stopDetail !== null) chain.stopDetail = stopDetail
+        return chain
+      })
+    },
+
+    reconcileChains(deskId, updater) {
+      return serialize(async () => {
+        const id = safeDeskId(deskId)
+        if (typeof updater !== 'function') return { changed: false, updatedIds: [], chains: [] }
+        const list = await this._readChainsRaw(id)
+        if (list.length === 0) return { changed: false, updatedIds: [], chains: [] }
+        let changed = false
+        const updatedIds = []
+        const now = Date.now()
+        const nextList = []
+        for (const item of list) {
+          const draft = structuredClone(item)
+          const res = await updater(draft, now)
+          if (res && res !== item) {
+            const normalized = normalizeChainGrant({ ...res, chainId: item.chainId, deskId: id, updatedAt: res.updatedAt ?? now }, id)
+            if (normalized) {
+              nextList.push(normalized)
+              changed = true
+              updatedIds.push(item.chainId)
+              continue
+            }
+          }
+          nextList.push(item)
+        }
+        if (changed) {
+          const written = await this._writeChainsRaw(id, nextList)
+          return { changed: true, updatedIds, chains: structuredClone(written) }
+        }
+        return { changed: false, updatedIds: [], chains: structuredClone(list) }
+      })
+    },
+
+    archiveChains(deskId, predicate) {
+      return this.reconcileChains(deskId, (chain, now) => {
+        if (chain.status === 'archived') return null
+        if (typeof predicate === 'function' && !predicate(chain)) return null
+        chain.status = 'archived'
+        chain.archivedAt = now
+        chain.activeStepTaskId = null
+        chain.updatedAt = now
         return chain
       })
     },

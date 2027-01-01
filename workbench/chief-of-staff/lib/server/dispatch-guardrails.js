@@ -1,4 +1,11 @@
 import {
+  detectWritePathsConflict,
+  evaluateCapabilityLeaseBoundary,
+  evaluateLeaseBudget,
+  normalizeCapabilityLease,
+  normalizeLeaseBudget,
+} from '../../../_shared/orchestration-contract.js'
+import {
   computeEffectiveL2DispatchCap,
   grantTierRank,
   isAcpBypassModeId,
@@ -315,17 +322,99 @@ export function registerCosDispatchGuardrails(cosRt) {
         message: `CHAIN_SHARED_WORKTREE_MISSING: chain "${cleanChain.chainId}" requires a pre-created sharedWorktree path.`,
       }
     }
+    const capabilityLease = normalizeCapabilityLease({
+      grantTier: stepTier,
+      allowServiceRestart: effectiveSpec.allowServiceRestart === true,
+      writePaths: effectiveSpec.writePaths,
+      allowTestEdits: effectiveSpec.allowTestEdits,
+      budget: effectiveSpec.budget ?? cleanChain.budget,
+      issuedBy: cleanChain.authorizedBy || 'chain_grant',
+      reason: cleanChain.grantReason,
+      expiresAt: cleanChain.expiresAt,
+    })
+    const stepBudget = normalizeLeaseBudget(effectiveSpec.budget)
+    if (stepBudget && !allowAlreadyWriteAhead) {
+      const budgetCheck = evaluateLeaseBudget(stepBudget, { hops: cleanChain.budget.hopCount })
+      if (!budgetCheck.ok) {
+        return {
+          ok: false,
+          status: 429,
+          code: 'chain_budget_exceeded',
+          message: `CHAIN_BUDGET_EXCEEDED: chain "${cleanChain.chainId}" exceeded ${budgetCheck.exceededField} (${budgetCheck.actual}/${budgetCheck.limit}).`,
+        }
+      }
+    }
     return {
       ok: true,
       chain: cleanChain,
       stepSpec: effectiveSpec,
       stepTier,
       isTerminal,
+      capabilityLease,
     }
   }
 
+  const buildDispatchCapabilityLease = ({
+    grantTier = 'edit_verify',
+    allowServiceRestart = false,
+    allowExternalWrite = false,
+    writePaths = undefined,
+    allowTestEdits = undefined,
+    budget = null,
+    issuedBy = null,
+    grantReason = null,
+    expiresAt = null,
+  } = {}) => normalizeCapabilityLease({
+    grantTier,
+    allowServiceRestart,
+    allowExternalWrite,
+    writePaths,
+    allowTestEdits,
+    budget,
+    issuedBy,
+    reason: grantReason,
+    expiresAt,
+  })
+
+  const checkParallelWritePathsConflict = (activeWriteEntries = [], targetWritePaths = []) => {
+    if (!Array.isArray(targetWritePaths) || targetWritePaths.length === 0) {
+      return { conflict: false, conflicts: [], overlappingPaths: [] }
+    }
+    const conflicts = []
+    const overlappingPaths = []
+    const seenPaths = new Set()
+    for (const entry of activeWriteEntries) {
+      const otherPaths = Array.isArray(entry?.writePaths) ? entry.writePaths : []
+      if (otherPaths.length === 0) continue
+      const res = detectWritePathsConflict(targetWritePaths, otherPaths)
+      if (!res.conflict) continue
+      conflicts.push({
+        sessionId: entry.sessionId ?? null,
+        taskId: entry.taskId ?? null,
+        identifier: entry.identifier ?? null,
+        overlapping: res.overlapping,
+      })
+      for (const pair of res.overlapping) {
+        if (!seenPaths.has(pair.left)) {
+          seenPaths.add(pair.left)
+          overlappingPaths.push(pair.left)
+        }
+      }
+    }
+    return {
+      conflict: conflicts.length > 0,
+      conflicts,
+      overlappingPaths,
+    }
+  }
+
+  const evaluateDispatchAutonomyBoundary = (leaseInput, opts = {}) => evaluateCapabilityLeaseBoundary(leaseInput, opts)
+
   Object.assign(cosRt, {
     acquireDispatchSlot,
+    buildDispatchCapabilityLease,
+    checkParallelWritePathsConflict,
+    evaluateDispatchAutonomyBoundary,
     validateChainDispatchGuardrails,
     validateL2DispatchGuardrails,
   })

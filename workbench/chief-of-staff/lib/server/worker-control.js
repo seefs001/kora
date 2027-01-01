@@ -10,6 +10,7 @@ import {
   DESK_ID_RE,
   DESK_SCOPES,
   eventSeqOf,
+  extractEventText,
   findDeskById,
   findFinalWorkerReplyIndex,
   formatWorkerInspectEvent,
@@ -534,7 +535,10 @@ export function registerCosWorkerControl(cosRt) {
         baseDirtyFingerprint: match.baseDirtyFingerprint ?? null,
       })
       : undefined
-    const parsedFinalReceipt = finalReply?.text ? parseWorkerReceipt(finalReply.text) : null
+    const fullFinalReplyText = finalReplyIdx >= 0 ? extractEventText(allEvents[finalReplyIdx]).trim() : ''
+    const parsedFinalReceipt = (fullFinalReplyText || finalReply?.text)
+      ? parseWorkerReceipt(fullFinalReplyText || finalReply.text)
+      : null
 
     return {
       ok: true,

@@ -1,6 +1,12 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  buildCosProposeParametersSchema,
+  COS_ACTION_OPS,
+  COS_CANONICAL_TOOL_NAMES,
+  COS_LEGACY_TOOL_NAMES,
+} from '../_shared/cos-action-contract.js'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const PRIMITIVES_ENTRY = resolve(REPO_ROOT, 'packages/client/ui-primitives/src/client/index.ts')
@@ -394,14 +400,121 @@ export function checkCordisPatchRetiredTools(repoRoot = REPO_ROOT) {
   return violations
 }
 
+export function checkCosActionContract(repoRoot = REPO_ROOT) {
+  const violations = []
+  const canonicalOps = [...COS_ACTION_OPS]
+  const canonicalSet = new Set(canonicalOps)
+
+  const parsersRel = 'workbench/chief-of-staff/lib/server/parsers.js'
+  const actionCardsRel = 'workbench/chief-of-staff/lib/server/action-cards.js'
+  const toolsRel = 'workbench/chief-of-staff/lib/server/tools.js'
+  const clientChatRel = 'workbench/chief-of-staff/src/client.chat.js'
+  const clientRel = 'workbench/chief-of-staff/src/client.js'
+
+  const parsersSrc = readFileSync(join(repoRoot, parsersRel), 'utf8')
+  const actionCardsSrc = readFileSync(join(repoRoot, actionCardsRel), 'utf8')
+  const toolsSrc = readFileSync(join(repoRoot, toolsRel), 'utf8')
+  const clientChatSrc = readFileSync(join(repoRoot, clientChatRel), 'utf8')
+  const clientSrc = readFileSync(join(repoRoot, clientRel), 'utf8')
+
+  if (!parsersSrc.includes('cos-action-contract.js')) {
+    violations.push(`${parsersRel}: must import COS_ACTION_OPS contract from workbench/_shared/cos-action-contract.js.`)
+  }
+  if (!actionCardsSrc.includes('cos-action-contract.js')) {
+    violations.push(`${actionCardsRel}: must import COS_ACTION_OPS contract from workbench/_shared/cos-action-contract.js.`)
+  }
+  if (!toolsSrc.includes('cos-action-contract.js') || !toolsSrc.includes('buildCosProposeParametersSchema')) {
+    violations.push(`${toolsRel}: must import buildCosProposeParametersSchema from workbench/_shared/cos-action-contract.js.`)
+  }
+
+  // 1. Server action-card executor coverage
+  for (const op of canonicalOps) {
+    const handledDirectly = actionCardsSrc.includes(`'${op}'`)
+    const handledViaPrGroup = ['pr_comment', 'pr_approve', 'pr_merge', 'pr_fix_ci'].includes(op) && actionCardsSrc.includes('PR_ACTION_OPS.has(item.op)')
+    if (!handledDirectly && !handledViaPrGroup) {
+      violations.push(`${actionCardsRel}: server executor missing handler for COS_ACTION_OPS entry "${op}".`)
+    }
+  }
+
+  // 2. Client COS_ACTION_OPS parity (client.chat.js)
+  const clientSetMatch = clientChatSrc.match(/const\s+COS_ACTION_OPS\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/)
+  if (!clientSetMatch) {
+    violations.push(`${clientChatRel}: unable to locate COS_ACTION_OPS Set declaration.`)
+  } else {
+    const clientOps = [...clientSetMatch[1].matchAll(/'([a-z0-9_]+)'/g)].map(m => m[1])
+    const clientOpSet = new Set(clientOps)
+    for (const op of canonicalOps) {
+      if (!clientOpSet.has(op)) {
+        violations.push(`${clientChatRel}: client COS_ACTION_OPS is missing server/contract op "${op}".`)
+      }
+    }
+    for (const op of clientOps) {
+      if (!canonicalSet.has(op)) {
+        violations.push(`${clientChatRel}: client COS_ACTION_OPS contains unknown op "${op}" not in cos-action-contract.js.`)
+      }
+    }
+  }
+
+  // 2b. Client locale labels (EN + ZH) for every op (extracted copy chunk or client.chat.js)
+  const clientChatCopyRel = 'workbench/chief-of-staff/src/client.chat-copy.js'
+  let clientCopySrc = clientChatSrc
+  let clientCopySourceRel = clientChatRel
+  try {
+    clientCopySrc = readFileSync(join(repoRoot, clientChatCopyRel), 'utf8')
+    clientCopySourceRel = clientChatCopyRel
+  } catch {}
+  for (const op of canonicalOps) {
+    const labelMatches = clientCopySrc.match(new RegExp(`\\bacOp_${op}\\s*:`, 'g')) ?? []
+    if (labelMatches.length < 2) {
+      violations.push(`${clientCopySourceRel}: expected EN and ZH locale keys for "acOp_${op}" (found ${labelMatches.length}).`)
+    }
+  }
+
+  // 2c. Client CosToolRow registration covers every canonical CoS tool
+  const toolKeyMatch = clientSrc.match(/for\s*\(\s*const\s+toolKey\s+of\s*\[([\s\S]*?)\]\s*\)/)
+  if (!toolKeyMatch) {
+    violations.push(`${clientRel}: unable to locate CosToolRow toolKey registration list.`)
+  } else {
+    const registeredClientTools = new Set([...toolKeyMatch[1].matchAll(/'([a-z0-9_]+)'/g)].map(m => m[1]))
+    for (const toolName of COS_CANONICAL_TOOL_NAMES) {
+      if (!registeredClientTools.has(toolName)) {
+        violations.push(`${clientRel}: CosToolRow registration list is missing canonical tool "${toolName}".`)
+      }
+    }
+  }
+
+  // 3. Tool schema parity (cos_propose schema enum === COS_ACTION_OPS, canonical tools registered)
+  const proposeSchema = buildCosProposeParametersSchema()
+  const schemaOps = proposeSchema?.properties?.actions?.items?.properties?.op?.enum ?? []
+  const schemaOpSet = new Set(schemaOps)
+  if (schemaOps.length !== canonicalOps.length || canonicalOps.some(op => !schemaOpSet.has(op))) {
+    violations.push(`${toolsRel}: cos_propose op.enum diverges from COS_ACTION_OPS in cos-action-contract.js.`)
+  }
+  const registeredServerTools = new Set([...toolsSrc.matchAll(/name:\s*'(cos_[a-z0-9_]+)'/g)].map(m => m[1]))
+  for (const toolName of COS_CANONICAL_TOOL_NAMES) {
+    if (!registeredServerTools.has(toolName)) {
+      violations.push(`${toolsRel}: canonical tool "${toolName}" is not registered.`)
+    }
+  }
+  for (const legacyTool of COS_LEGACY_TOOL_NAMES) {
+    if (registeredServerTools.has(legacyTool)) {
+      violations.push(`${toolsRel}: converged legacy tool "${legacyTool}" should not be separately registered.`)
+    }
+  }
+
+  return violations
+}
+
 export function runDshContractChecks(repoRoot = REPO_ROOT) {
   const busViolations = checkCrossPluginBuses(repoRoot)
   const patchViolations = checkCordisPatchRetiredTools(repoRoot)
+  const cosContractViolations = checkCosActionContract(repoRoot)
   return {
-    ok: busViolations.length === 0 && patchViolations.length === 0,
+    ok: busViolations.length === 0 && patchViolations.length === 0 && cosContractViolations.length === 0,
     busViolations,
     patchViolations,
-    violations: [...busViolations, ...patchViolations],
+    cosContractViolations,
+    violations: [...busViolations, ...patchViolations, ...cosContractViolations],
   }
 }
 
@@ -412,6 +525,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exit(1)
   }
   console.log(
-    `[dsh-contract] PASS: ${Object.keys(CROSS_PLUGIN_BUSES).length} registered cross-plugin buses verified; cordis.patch.yml retired-tool checks clean.`,
+    `[dsh-contract] PASS: ${Object.keys(CROSS_PLUGIN_BUSES).length} cross-plugin buses, cordis.patch.yml retired-tool checks, and ${COS_ACTION_OPS.length} CoS 3-end action ops verified.`,
   )
 }

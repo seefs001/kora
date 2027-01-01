@@ -3,6 +3,11 @@ import { createHash, randomUUID } from 'node:crypto'
 import { access, mkdir, readFile } from 'node:fs/promises'
 import { isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { promisify } from 'node:util'
+import {
+  detectWritePathsConflict,
+  normalizeCapabilityLease,
+  normalizeLeaseBudget,
+} from '../../../_shared/orchestration-contract.js'
 import { extractRecentOwnerMessages, judgeComboGrantAuthorization } from '../decision-model.js'
 import { setBoundedMap } from '../session-lifecycle.js'
 import {
@@ -11,11 +16,14 @@ import {
   buildWorkerKickoff,
   capabilitiesForGrantTier,
   CHAIN_DEFAULT_TTL_MS,
+  CHAIN_INACTIVE_OVERLAP_THRESHOLD,
   CHAIN_MAX_TTL_MS,
   computeEffectiveL2DispatchCap,
+  computeTaskSetOverlap,
   DEFAULT_PROJECT_ID,
   getTaskDependencyInfo,
   isAcpBypassModeId,
+  isChainSettledOnBoard,
   matchesAllowedProject,
   MAX_ACP_MODE_LEN,
   MAX_ENGINE_LEN,
@@ -1343,22 +1351,39 @@ export function registerCosDispatch(cosRt) {
         const loopGuardNote = activeGrant?.source === 'cos-loop'
           ? '[L2 Loop Guardrail] Work strictly inside the isolated git worktree and stop at uncommitted local edits (do not commit, push, merge, or perform external writes).'
           : ''
-        const otherWrites = new Set()
+        const activeWriteEntries = []
         if (writePaths?.length) {
           for (const rec of allDispatches) {
-            if (rec.projectId === resolvedProjectId && cosRt.isActiveDispatchRecord(rec, { now, runtimeSnap, archivedSet })) {
-              for (const path of rec.writePaths ?? []) otherWrites.add(path)
+            if (rec.projectId === resolvedProjectId && cosRt.isActiveDispatchRecord(rec, { now, runtimeSnap, archivedSet }) && Array.isArray(rec.writePaths) && rec.writePaths.length > 0) {
+              activeWriteEntries.push({
+                sessionId: rec.sessionId ?? null,
+                taskId: rec.taskId ?? null,
+                identifier: rec.identifier ?? null,
+                writePaths: rec.writePaths,
+              })
             }
           }
           for (const other of new Set(inFlightDispatches.values())) {
-            if (other !== flight && other.projectId === resolvedProjectId) {
-              for (const path of other.writePaths ?? []) otherWrites.add(path)
+            if (other !== flight && other.projectId === resolvedProjectId && Array.isArray(other.writePaths) && other.writePaths.length > 0) {
+              activeWriteEntries.push({
+                sessionId: null,
+                taskId: other.taskId ?? null,
+                identifier: null,
+                writePaths: other.writePaths,
+              })
             }
           }
         }
-        const overlap = writePaths?.filter(path => otherWrites.has(path)) ?? []
+        const conflictCheck = typeof cosRt.checkParallelWritePathsConflict === 'function'
+          ? cosRt.checkParallelWritePathsConflict(activeWriteEntries, writePaths ?? [])
+          : {
+              conflict: activeWriteEntries.some(e => detectWritePathsConflict(writePaths ?? [], e.writePaths).conflict),
+              conflicts: [],
+              overlappingPaths: (writePaths ?? []).filter(p => activeWriteEntries.some(e => detectWritePathsConflict([p], e.writePaths).conflict)),
+            }
+        const overlap = conflictCheck.overlappingPaths
         const overlapNotice = overlap.length
-          ? 'Other workers have declared edits to these paths. Coordinate a single integrator before editing them: ' + JSON.stringify(overlap)
+          ? 'Other workers have declared overlapping edits to these paths. Coordinate a single integrator before editing them: ' + JSON.stringify(overlap)
           : ''
         const sharedCtx = cosRt.extensions
           ? await cosRt.extensions.prepareWorkerSharedContext({
@@ -1594,6 +1619,12 @@ export function registerCosDispatch(cosRt) {
             policyEnvelope: signedPolicy?.envelope ?? null,
           }).catch(() => null)
           const effectiveAllowedBranch = allowedBranch || (effectiveGrantTier === 'edit_commit_push' && useWorktree ? branchName : null)
+          const normalizedBudget = normalizeLeaseBudget(opts.budget ?? activeChainGrant?.stepSpecs?.[effectiveTaskId]?.budget ?? null)
+          const allowTestEdits = typeof opts.allowTestEdits === 'boolean'
+            ? opts.allowTestEdits
+            : (typeof activeChainGrant?.stepSpecs?.[effectiveTaskId]?.allowTestEdits === 'boolean'
+                ? activeChainGrant.stepSpecs[effectiveTaskId].allowTestEdits
+                : undefined)
           const grantMeta = {
             issuedBy: activeChainGrant
               ? 'chain_grant'
@@ -1604,10 +1635,25 @@ export function registerCosDispatch(cosRt) {
             ...(effectiveGrantReason ? { reason: effectiveGrantReason } : {}),
             ...(allowCardReceipt === true ? { allowCardReceipt: true } : {}),
             ...(allowServiceRestart ? { allowServiceRestart: true } : {}),
+            ...(allowTestEdits !== undefined ? { allowTestEdits } : {}),
           }
+          const capabilityLease = normalizeCapabilityLease({
+            grantTier: effectiveGrantTier,
+            allowServiceRestart,
+            writePaths,
+            allowTestEdits,
+            budget: normalizedBudget,
+            issuedBy: grantMeta.issuedBy,
+            reason: effectiveGrantReason,
+            expiresAt: activeChainGrant?.expiresAt ?? null,
+          })
           record = {
             ...metadata, sessionId: sid, identifier: current.identifier,
             ...(writePaths !== undefined ? { writePaths } : {}),
+            ...(normalizedBudget ? { budget: normalizedBudget } : {}),
+            capabilityLease,
+            runProgress: 'running',
+            ...(overlap.length > 0 ? { writePathsConflictWarning: { overlappingPaths: overlap, conflicts: conflictCheck.conflicts } } : {}),
             grantTier: effectiveGrantTier,
             grantMeta,
             autoDonePolicy: effectiveAutoDonePolicy,
@@ -2089,6 +2135,7 @@ export function registerCosDispatch(cosRt) {
     workspaceStrategy = null,
     ttlMinutes = null,
     stepOverrides = null,
+    title = '',
     grantReason = '',
     authorizedBy = 'owner_action_card',
     allowTerminalPushOrRestart = false,
@@ -2192,6 +2239,7 @@ export function registerCosDispatch(cosRt) {
       deskId: targetDesk.id,
       status: 'active',
       authorizedBy,
+      ...(typeof title === 'string' && title.trim() ? { title: title.trim() } : {}),
       grantReason: grantReason || `Owner approved ${validated.allowedTaskIds.length}-step ${maxGrantTier} chain`,
       createdAt: now,
       expiresAt: now + ttlMs,
@@ -2263,10 +2311,23 @@ export function registerCosDispatch(cosRt) {
     }
     const existing = await store.getChain(targetDesk.id, chainId)
     if (!existing) throw new CosHttpError(`Chain "${chainId}" not found`, 404, 'chain_not_found')
-    if (existing.status === 'completed') {
-      throw new CosHttpError(`Chain "${chainId}" is already completed`, 409, 'chain_already_completed')
+    if (existing.status === 'completed' || existing.status === 'superseded_done' || existing.status === 'archived') {
+      throw new CosHttpError(`Chain "${chainId}" is already completed or archived`, 409, 'chain_already_completed')
     }
     const boardState = await tb.getState()
+    const settled = isChainSettledOnBoard(existing, boardState)
+    if (settled.allSettled) {
+      await store.mutateChain(targetDesk.id, chainId, chain => {
+        chain.status = 'superseded_done'
+        chain.activeStepTaskId = null
+        chain.stopReason = chain.stopReason || 'all_tasks_settled'
+        return chain
+      }).catch(() => {})
+      throw new CosHttpError(`Chain "${chainId}" tasks are already completed or cancelled on the board`, 409, 'chain_already_completed')
+    }
+    const stages = Array.isArray(boardState.stages) ? boardState.stages : []
+    const stageById = new Map(stages.map(s => [s.id, s]))
+    const taskById = new Map((boardState.tasks ?? []).map(t => [t.id, t]))
     let resolvedFromUid = null
     if (fromTaskId) {
       const info = cosRt.resolveBoardTask(boardState, fromTaskId)
@@ -2274,10 +2335,12 @@ export function registerCosDispatch(cosRt) {
       if (!existing.allowedTaskIds.includes(resolvedFromUid)) {
         throw new CosHttpError(`fromTaskId "${fromTaskId}" is not in chain "${chainId}"`, 400, 'chain_task_not_allowed')
       }
+      const explicitTask = taskById.get(resolvedFromUid)
+      const explicitCat = explicitTask?.statusId ? stageById.get(explicitTask.statusId)?.category : null
+      if (existing.acceptedTaskIds?.[resolvedFromUid] || explicitCat === 'completed' || explicitCat === 'cancelled') {
+        throw new CosHttpError(`fromTaskId "${fromTaskId}" is already settled on the board`, 409, 'chain_task_already_settled')
+      }
     }
-    const stages = Array.isArray(boardState.stages) ? boardState.stages : []
-    const stageById = new Map(stages.map(s => [s.id, s]))
-    const taskById = new Map((boardState.tasks ?? []).map(t => [t.id, t]))
 
     // Determine next candidate task to dispatch
     const nextTaskId = resolvedFromUid ?? existing.allowedTaskIds.find(tid => {
@@ -2330,10 +2393,92 @@ export function registerCosDispatch(cosRt) {
     }
   }
 
+  const reconcileSettledChains = async ({ deskId = null, boardState = null } = {}) => {
+    const tb = cosRt.getTaskBoard?.()
+    const effectiveBoard = boardState ?? (tb ? await Promise.resolve(tb.getState()).catch(() => null) : null)
+    if (!effectiveBoard || !Array.isArray(effectiveBoard.tasks)) return { convergedCount: 0, convergedIds: [] }
+    const targetDeskIds = deskId
+      ? [deskId]
+      : (cosRt.registry?.desks ?? []).map(d => d.id)
+    const convergedIds = []
+    for (const did of targetDeskIds) {
+      const res = await store.reconcileChains(did, (chain, now) => {
+        if (chain.status === 'completed' || chain.status === 'superseded_done' || chain.status === 'archived') return null
+        const settled = isChainSettledOnBoard(chain, effectiveBoard)
+        if (!settled.allSettled) return null
+        chain.status = 'superseded_done'
+        chain.activeStepTaskId = null
+        chain.stopReason = chain.stopReason || 'all_tasks_settled'
+        chain.updatedAt = now
+        return chain
+      }).catch(() => ({ updatedIds: [] }))
+      if (Array.isArray(res?.updatedIds) && res.updatedIds.length > 0) {
+        convergedIds.push(...res.updatedIds)
+      }
+    }
+    return { convergedCount: convergedIds.length, convergedIds }
+  }
+
+  const archiveEndedChains = async ({ deskId = null, chainIds = null } = {}) => {
+    await cosRt.ensureReady()
+    const targetDeskId = deskId || cosRt.registry?.defaultDeskId
+    const tb = cosRt.getTaskBoard?.()
+    const boardState = tb ? await Promise.resolve(tb.getState()).catch(() => null) : null
+    const existingList = await store.getChains(targetDeskId).catch(() => [])
+    const explicitSet = Array.isArray(chainIds) && chainIds.length > 0
+      ? new Set(chainIds.map(id => String(id ?? '').trim()).filter(Boolean))
+      : null
+
+    const targetIds = new Set()
+    const archivedTaskSets = []
+    for (const c of existingList) {
+      if (!c || c.status === 'archived') continue
+      const settled = isChainSettledOnBoard(c, boardState)
+      const isLiveActive = c.status === 'active' && !settled.allSettled
+      if (isLiveActive) continue
+      const matchesExplicit = explicitSet ? explicitSet.has(c.chainId) : false
+      const isEndedByDefault = !explicitSet && (
+        settled.allSettled
+        || c.status === 'completed'
+        || c.status === 'superseded_done'
+        || c.status === 'stopped_cancelled'
+        || c.status === 'expired'
+        || c.status === 'stopped_vetoed'
+      )
+      if (matchesExplicit || isEndedByDefault) {
+        targetIds.add(c.chainId)
+        archivedTaskSets.push(c.allowedTaskIds ?? [])
+      }
+    }
+    // Also archive any older inactive chains whose task set overlaps >= 50% with archived chains so folded records do not resurface
+    if (archivedTaskSets.length > 0) {
+      for (const c of existingList) {
+        if (!c || c.status === 'archived' || targetIds.has(c.chainId)) continue
+        const settled = isChainSettledOnBoard(c, boardState)
+        if (c.status === 'active' && !settled.allSettled) continue
+        if (archivedTaskSets.some(ids => computeTaskSetOverlap(ids, c.allowedTaskIds ?? []) >= CHAIN_INACTIVE_OVERLAP_THRESHOLD)) {
+          targetIds.add(c.chainId)
+        }
+      }
+    }
+    if (targetIds.size === 0) {
+      return { ok: true, deskId: targetDeskId, archivedCount: 0, archivedIds: [] }
+    }
+    const res = await store.archiveChains(targetDeskId, c => targetIds.has(c.chainId))
+    return {
+      ok: true,
+      deskId: targetDeskId,
+      archivedCount: res.updatedIds.length,
+      archivedIds: res.updatedIds,
+    }
+  }
+
   Object.assign(cosRt, {
+    archiveEndedChains,
     dispatchChainStep,
     dispatchTask,
     ensureChainSharedWorktree,
+    reconcileSettledChains,
     resumeChainGrant,
     startChainGrant,
     stopChainGrant,

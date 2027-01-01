@@ -1,4 +1,10 @@
 import {
+  COS_ACTION_OP_SET,
+  HIGH_RISK_PR_OPS,
+  PR_ACTION_OPS,
+  PR_WRITE_ACTION_OPS,
+} from '../../../_shared/cos-action-contract.js'
+import {
   cleanSingleLine,
   findDeskByActiveSession,
   parseWorkerTier,
@@ -9,10 +15,7 @@ import {
   cleanOptStr,
   cosActionDetailsSchema,
   CosHttpError,
-  HIGH_RISK_PR_OPS,
   parseDispatchIntentOrThrow,
-  PR_ACTION_OPS,
-  PR_WRITE_ACTION_OPS,
   toJsonClean,
 } from './parsers.js'
 
@@ -138,6 +141,9 @@ export function registerCosActionCards(cosRt) {
     }
 
     const runSingleActionItem = async (item, deskId, callerSessionId, runId = '', itemOverrides, facts) => {
+      if (!COS_ACTION_OP_SET.has(item?.op)) {
+        throw new CosHttpError(`Unsupported action op "${item?.op}"`, 400, 'unsupported_op')
+      }
       const finish = (actual, fields) => {
         const result = toJsonClean(fields)
         return { result, display: executionDisplay(item, facts, result, actual) }
