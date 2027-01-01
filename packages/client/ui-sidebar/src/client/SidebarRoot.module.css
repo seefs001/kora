@@ -804,7 +804,8 @@
   flex-direction: column;
 }
 
-.panelRow[aria-expanded='true'] {
+.panelRow[aria-expanded='true'],
+.panelRow[data-has-active='true'] {
   background-color: var(--dsw-alias-interactive-bg-hover);
 }
 

@@ -452,7 +452,7 @@ window.__ModuleLoader__.load({
           const triggerIcon = badge
             ? h('span', { className: 'dcompute-trigger-icon' },
               h(IconTerminalOutlineRegular, { size: 14 }),
-              h(StateDot, { state: badge.pending ? 'ongoing' : 'done', size: 6 }))
+              h(StateDot, { state: badge.pending ? 'ongoing' : 'done', size: badge.pending ? 12 : 6 }))
             : h(IconTerminalOutlineRegular, { size: 14 })
 
           const triggerBtn = h(Button, {

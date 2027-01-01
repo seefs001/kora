@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import { IconSlidersTwoOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
 import type { ConversationContentProps, ConversationViewsProps, InputZone } from '../contract/slots.ts'
+import {
+  collapsedDockDescriptors, dockDescriptorsEqual, resolveActiveDockId, scanDockStage, syncDockStageVisibility,
+  type DockDescriptor,
+} from './dock-arbiter.ts'
 import { HeroShell, WorkspaceChip, workspaceLabel } from './EmptyHero.tsx'
 import css from './ConversationRoot.module.css'
 
@@ -124,6 +128,16 @@ export function ConversationContent(props: ConversationContentProps) {
   const [compact, setCompact] = useState(false)
   const heroCompact = compact || mobileHero
 
+  const dockStageRef = useRef<HTMLDivElement | null>(null)
+  const [dockDescriptors, setDockDescriptors] = useState<readonly DockDescriptor[]>([])
+  const [preferredDockId, setPreferredDockId] = useState<string | null>(null)
+  const preferredDockRef = useRef<string | null>(null)
+  preferredDockRef.current = preferredDockId
+
+  useEffect(() => {
+    setPreferredDockId(null)
+  }, [sessionId])
+
   useEffect(() => {
     setHeroOptionsOpen(false)
   }, [sessionId, mobileHero])
@@ -183,6 +197,49 @@ export function ConversationContent(props: ConversationContentProps) {
 
   const zone: InputZone | undefined =
     session === undefined || inputState === undefined ? undefined : { session, input: inputState, compact }
+
+  useLayoutEffect(() => {
+    const stage = dockStageRef.current
+    if (stage === null || zone === undefined) {
+      setDockDescriptors(prev => (prev.length === 0 ? prev : []))
+      return
+    }
+    const observerOpts: MutationObserverInit = {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: [
+        'data-input-dock-id',
+        'data-input-dock-priority',
+        'data-input-dock-label',
+        'data-input-dock-count',
+        'data-input-dock-tone',
+        'data-input-dock-expanded',
+        'aria-expanded',
+        'aria-label',
+        'hidden',
+      ],
+    }
+    const observer = new MutationObserver(() => { sync() })
+    const sync = (): void => {
+      observer.disconnect()
+      const { active, inactive } = scanDockStage(stage, index => t('input.dockItemFallback', { index }))
+      const descriptors = active.map(item => item.descriptor)
+      const winnerId = resolveActiveDockId(descriptors, preferredDockRef.current)
+      syncDockStageVisibility(active, inactive, winnerId)
+      setDockDescriptors(prev => (dockDescriptorsEqual(prev, descriptors) ? prev : descriptors))
+      if (preferredDockRef.current !== null && !descriptors.some(item => item.id === preferredDockRef.current)) {
+        setPreferredDockId(null)
+      }
+      observer.observe(stage, observerOpts)
+    }
+    sync()
+    return () => { observer.disconnect() }
+  }, [zone !== undefined, sessionId, preferredDockId, t])
+
+  const activeDockId = resolveActiveDockId(dockDescriptors, preferredDockId)
+  const activeDock = dockDescriptors.find(item => item.id === activeDockId) ?? null
+  const collapsedDocks = collapsedDockDescriptors(dockDescriptors, activeDockId)
 
   // Prefer a pending choice. Use the directory name only while workspace data loads. Once loaded, show
   // the placeholder for a missing workspace so a deleted name cannot reappear.
@@ -331,7 +388,45 @@ export function ConversationContent(props: ConversationContentProps) {
       {heroShellElement}
       <div className={css.composerHeroBottom}>
         {heroWorkspaceRow}
-        {zone !== undefined && renderSlot('conversation.input.dock', zone)}
+        {zone !== undefined && (
+          <div
+            className={css.dockArbiter}
+            data-input-dock-arbiter=""
+            data-dock-count={dockDescriptors.length}
+            data-dock-active={activeDockId ?? undefined}
+            data-dock-expanded={activeDock?.expanded ? '' : undefined}
+          >
+            <div ref={dockStageRef} className={css.dockStage} data-input-dock-stage="">
+              {renderSlot('conversation.input.dock', zone)}
+            </div>
+            {collapsedDocks.length > 0 && (
+              <div
+                className={css.dockCapsules}
+                role="tablist"
+                aria-label={t('input.dockSwitcherAria')}
+                data-input-dock-capsules=""
+              >
+                {collapsedDocks.map(item => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="tab"
+                    aria-selected="false"
+                    className={css.dockCapsule}
+                    data-dock-capsule={item.id}
+                    data-dock-tone={item.tone}
+                    title={item.count ? `${item.label} (${item.count})` : item.label}
+                    onClick={() => { setPreferredDockId(item.id) }}
+                  >
+                    {item.tone !== 'neutral' && <span className={css.dockCapsuleDot} aria-hidden="true" />}
+                    <span className={css.dockCapsuleLabel}>{item.label}</span>
+                    {item.count !== undefined && <span className={css.dockCapsuleCount}>{item.count}</span>}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         {inputBar}
       </div>
     </div>

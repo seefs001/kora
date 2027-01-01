@@ -790,6 +790,24 @@ export function useBoardState(props, tb) {
     return count
   }, [state, activeDeskObj, taskMatchesDesk, projectFilter, stageById, runtime])
 
+  const needsYouCount = React.useMemo(() => {
+    if (!state) return 0
+    let count = 0
+    for (const tk of state.tasks) {
+      if (activeDeskObj && !taskMatchesDesk(tk, activeDeskObj)) continue
+      if (projectFilter !== 'all' && tk.projectId !== projectFilter) continue
+      const st = stageById.get(tk.statusId)
+      if (st && isWaitingStage(st)) {
+        count += 1
+        continue
+      }
+      if (st && isClosedCategory(st.category)) continue
+      const rt = getTaskRuntime(tk, runtime)
+      if (rt.state === 'needs_attention' || rt.state === 'ready') count += 1
+    }
+    return count
+  }, [state, activeDeskObj, taskMatchesDesk, projectFilter, stageById, runtime])
+
   const sortTaskList = React.useCallback(list => {
     return list.toSorted((a, b) => {
       if (sortBy === 'priority') {
@@ -847,7 +865,7 @@ export function useBoardState(props, tb) {
     shortcutsOpen, showClosed, showToast, snap, sortBy, sortTaskList, specDirtyRef,
     specLeaveRef, specNonceRef, specRailPref, specView, stageById, stageFilters,
     stageFormState, startChatReq, state, subGroupBy, subtasksByParent, subtasksCount,
-    taskMatchesDesk, tasksById, toast, triggerLatestUndo, unmetDepsStartBusy, waitingCount,
+    needsYouCount, taskMatchesDesk, tasksById, toast, triggerLatestUndo, unmetDepsStartBusy, waitingCount,
     waitingOnlyActive, waitingStageColor, waitingStageKeys,
   }
 }

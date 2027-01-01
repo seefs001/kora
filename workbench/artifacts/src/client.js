@@ -974,7 +974,7 @@ window.__ModuleLoader__.load({
           }
         })
         ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID }, Main))
-        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 34, label }, Mark))
+        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 36, tier: 'primary', label }, Mark))
         ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register({ name: 'conversation.chat.assistant-actions', id: PANEL_ID, order: 35 }, Action))
         ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({ name: 'conversation.chat.turnTail', id: PANEL_ID, order: 35 }, Turn))
       },

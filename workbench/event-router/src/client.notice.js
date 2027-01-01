@@ -40,17 +40,14 @@ window.__ModuleLoader__.load({
         openTask: 'Open task',
         openHerdr: 'Open terminal',
         openRouter: 'Open router',
-        barkSent: 'Phone sent',
-        barkPending: 'Phone {s}s',
-        barkDshOnly: 'DSH only',
-        barkFailed: 'Phone failed',
+        barkFailed: 'Phone delivery failed',
         modeQuiet: 'Quiet',
         modeFreeze: 'Paused',
         quietHours: 'Quiet hours',
       },
       zh: {
-        dockName: '待处理',
-        dockAria: '待处理消息（{n}）',
+        dockName: '等你处理',
+        dockAria: '等你处理的消息（{n}）',
         dragTip: '拖动移动，双击复位',
         collapse: '收起',
         expand: '展开',
@@ -64,9 +61,6 @@ window.__ModuleLoader__.load({
         openTask: '查看任务',
         openHerdr: '查看终端',
         openRouter: '查看路由',
-        barkSent: '已推手机',
-        barkPending: '{s}s 后推手机',
-        barkDshOnly: '仅 DSH',
         barkFailed: '推手机失败',
         modeQuiet: '专注',
         modeFreeze: '暂停',
@@ -125,8 +119,8 @@ window.__ModuleLoader__.load({
       } catch {}
     }
 
-    function measureSafeLayout(node, activePanelId) {
-      if (typeof window === 'undefined' || typeof document === 'undefined') {
+    function measureSafeLayout(_node, _activePanelId) {
+      if (typeof window === 'undefined') {
         return { safeRight: 20, defaultBottom: 20 }
       }
       const vw = window.innerWidth
@@ -134,53 +128,9 @@ window.__ModuleLoader__.load({
       if (!Number.isFinite(vw) || vw <= 0 || !Number.isFinite(vh) || vh <= 0) {
         return { safeRight: 20, defaultBottom: 20 }
       }
-      const frame = node?.closest?.('[data-shell-overlay]')?.parentElement ?? document
-      let rightInset = 0
-      const claimRight = el => {
-        if (!el || typeof el.getBoundingClientRect !== 'function') return
-        const rect = el.getBoundingClientRect()
-        if (rect.width <= 0 || rect.height <= 0 || rect.left <= 0 || rect.left >= vw) return
-        const occupied = vw - rect.left
-        if (occupied > 0 && occupied < vw - 160) rightInset = Math.max(rightInset, occupied)
-      }
-      const rightCol = frame.querySelector?.('[data-rightbar-col]')
-      if (rightCol) {
-        claimRight(rightCol)
-      }
-      for (const sr of frame.querySelectorAll?.('[data-sidebar-right-open]') ?? []) {
-        claimRight(sr)
-      }
-      for (const sp of frame.querySelectorAll?.('[data-session-panel]:not([data-session-panel-motion="exit"])') ?? []) {
-        claimRight(sp)
-      }
-      const safeRight = rightInset > 0 ? Math.round(rightInset) + 16 : 20
-      const dockWidth = Math.min(DEFAULT_WIDTH, Math.max(240, vw - 24))
-      const dockLeft = vw - safeRight - dockWidth
-      const dockRight = vw - safeRight
-      let bottomFloor = 20
-
-      const avoidBottomEl = (el, maxFromBottom) => {
-        if (!el || typeof el.getBoundingClientRect !== 'function') return
-        const rect = el.getBoundingClientRect()
-        if (rect.width <= 0 || rect.height <= 0) return
-        if (rect.right <= dockLeft - 8 || rect.left >= dockRight + 8) return
-        if (vh - rect.top > maxFromBottom) return
-        bottomFloor = Math.max(bottomFloor, Math.round(vh - rect.top) + 12)
-      }
-
-      if (activePanelId === null) {
-        for (const el of frame.querySelectorAll?.('[data-composer-card], [data-composer-dock], [data-slot="conversation.input.dock"]') ?? []) {
-          avoidBottomEl(el, 380)
-        }
-      }
-      const mascot = document.querySelector?.('.dsh-mascot')
-      if (mascot) avoidBottomEl(mascot, 320)
-      const herdrPill = document.querySelector?.('.hrd-alert-wrap')
-      if (herdrPill) avoidBottomEl(herdrPill, 160)
-
       return {
-        safeRight,
-        defaultBottom: Math.min(bottomFloor, Math.max(20, vh - 180)),
+        safeRight: 20,
+        defaultBottom: Math.min(20, Math.max(16, vh - 180)),
       }
     }
 
@@ -280,17 +230,85 @@ window.__ModuleLoader__.load({
       return 'idle'
     }
 
+    /**
+     * Suppress same-source CoS notices already rendered inside the active CoS seat
+     * (right panel / chat), while preserving cross-session critical alerts and forceShow items.
+     */
+    function filterNoticesForActiveSeat(items, opts = {}) {
+      if (!Array.isArray(items) || items.length === 0) return []
+      const {
+        activePanelId = null,
+        activeSessionId = null,
+        focused = true,
+        cosBus: injectedBus,
+      } = opts
+      const cosBus = injectedBus !== undefined
+        ? injectedBus
+        : (typeof window !== 'undefined' ? window.__DSH_COS__ : null)
+      const activeCosSeat = Boolean(
+        activePanelId === null
+        && activeSessionId
+        && typeof cosBus?.isActiveSession === 'function'
+        && cosBus.isActiveSession(activeSessionId),
+      )
+      const activeDeskId = activeCosSeat && typeof cosBus?.getActiveDeskId === 'function'
+        ? cosBus.getActiveDeskId(activeSessionId)
+        : null
+      return items.filter(item => {
+        if (!item) return false
+        if (item.forceShow) return true
+        const ref = item.entityRef && typeof item.entityRef === 'object' ? item.entityRef : {}
+        const type = typeof item.type === 'string' ? item.type : ''
+        const isOtherDesk = Boolean(
+          activeDeskId && (
+            (ref.deskId && ref.deskId !== activeDeskId)
+            || (ref.kind === 'desk' && ref.id && ref.id !== activeDeskId)
+          ),
+        )
+        const isCrossSessionCritical = item.severity === 'critical' && (
+          isOtherDesk
+          || (Boolean(ref.sessionId) && activeSessionId && ref.sessionId !== activeSessionId)
+          || ((type === 'grok.act.approval_required' || type.startsWith('router.')) && ref.sessionId !== activeSessionId)
+        )
+        if (isCrossSessionCritical) return true
+        if (activeCosSeat && !isOtherDesk && typeof cosBus?.isNoticeHandledByActiveSeat === 'function'
+          && cosBus.isNoticeHandledByActiveSeat(activeSessionId, item)) {
+          return false
+        }
+        if (item.severity === 'critical' && (type === 'grok.act.approval_required' || type === 'owner.notice' || type.startsWith('router.'))) {
+          return true
+        }
+        if (focused && activePanelId === null && activeSessionId && ref.sessionId === activeSessionId) {
+          return false
+        }
+        return true
+      })
+    }
+
     function NoticeDock({
-      notices,
+      notices: rawNotices,
       mode,
       quietHoursActive,
       activePanelId,
+      activeSessionId,
+      focused = true,
+      cosBus,
       locale,
       onAction,
       ctx,
       navigateTargetPanel,
       openPanel,
     }) {
+      const notices = React.useMemo(() => {
+        if (!Array.isArray(rawNotices) || rawNotices.length === 0) return []
+        if (!activeSessionId && cosBus === undefined) return rawNotices
+        return filterNoticesForActiveSeat(rawNotices, {
+          activePanelId: activePanelId ?? null,
+          activeSessionId: activeSessionId ?? null,
+          focused,
+          cosBus,
+        })
+      }, [rawNotices, activePanelId, activeSessionId, focused, cosBus])
       const lang = String(locale || 'en').toLowerCase().startsWith('zh') ? 'zh' : 'en'
       const dict = COPY[lang] || COPY.en
       const tr = (k, vars) => {
@@ -345,7 +363,6 @@ window.__ModuleLoader__.load({
       React.useLayoutEffect(() => {
         if (narrow || !rootRef.current) return undefined
         const node = rootRef.current
-        const frame = node.closest?.('[data-shell-overlay]')?.parentElement ?? null
         let raf = 0
         let lastWidth = typeof window !== 'undefined' ? window.innerWidth : 0
         const sync = () => {
@@ -370,22 +387,12 @@ window.__ModuleLoader__.load({
           schedule()
         }
         const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : null
-        const frameMo = typeof MutationObserver === 'function' && frame ? new MutationObserver(schedule) : null
-        if (ro) {
-          ro.observe(node)
-          if (frame) ro.observe(frame)
-        }
-        if (frameMo && frame) {
-          frameMo.observe(frame, { childList: true, attributes: true, attributeFilter: ['data-rightbar-collapsed', 'data-rightbar-fullscreen', 'style'] })
-        }
-        if (frame) frame.addEventListener('transitionend', schedule)
+        if (ro) ro.observe(node)
         window.addEventListener('resize', onResize)
         sync()
         return () => {
           if (raf) cancelAnimationFrame(raf)
           ro?.disconnect()
-          frameMo?.disconnect()
-          if (frame) frame.removeEventListener('transitionend', schedule)
           window.removeEventListener('resize', onResize)
         }
       }, [narrow, activePanelId, notices.length, collapsed, showAll])
@@ -507,23 +514,15 @@ window.__ModuleLoader__.load({
       const chevronUp = box.anchorY === 'top' ? !collapsed : collapsed
 
       const renderDot = severity => (StateDot
-        ? h(StateDot, { state: dotStateOf(severity), edge: 10, className: 'er-dock-dot' })
+        ? h(StateDot, { state: dotStateOf(severity), size: 10, className: 'er-dock-dot' })
         : h('span', { className: `er-dock-dot-fb is-${dotStateOf(severity)}` }))
 
       const renderMeta = (item, primary) => {
         const parts = []
         if (item.count > 1) parts.push(`×${item.count}`)
-        if (item.barkStatus === 'accepted' || item.barkMirrored) parts.push(tr('barkSent'))
-        else if (item.barkStatus === 'pending' && typeof item.barkEtaAt === 'number') {
-          parts.push(tr('barkPending', { s: Math.max(1, Math.ceil((item.barkEtaAt - nowMs) / 1000)) }))
-        } else if (item.barkStatus === 'failed') parts.push(tr('barkFailed'))
-        else if (item.deliveryPolicy === 'dsh_only') parts.push(tr('barkDshOnly'))
+        if (item.barkStatus === 'failed') parts.push(tr('barkFailed'))
         parts.push(tr(primary.key))
-        const tone = item.barkStatus === 'failed'
-          ? ' is-err'
-          : item.barkStatus === 'pending'
-            ? ' is-warn'
-            : ''
+        const tone = item.barkStatus === 'failed' ? ' is-err' : ''
         return h('span', { className: `er-dock-meta${tone}` }, parts.join(' · '))
       }
 
@@ -619,6 +618,8 @@ window.__ModuleLoader__.load({
               onClick: () => setShowAll(v => !v),
             }, showAll ? tr('less') : tr('more', { n: hiddenCount }))
           : null) : null
+
+      if (notices.length === 0) return null
 
       const surfaceContent = [headerBar, listBody]
       const surfaceNode = MenuSurface
@@ -765,7 +766,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    return { NoticeDock, registerHighlights }
+    return { NoticeDock, filterNoticesForActiveSeat, registerHighlights }
   },
   meta: () => ({
     stylesheets: {

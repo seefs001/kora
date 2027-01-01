@@ -13,8 +13,48 @@ const PREVIEW_FADE_MS = 100
 const PREVIEW_MAX_HEIGHT = 420
 const PREVIEW_INSET = 24
 const INLINE_PREVIEW_WIDTH = 300
+const INLINE_PREVIEW_WIDTH_VAR = '--dsh-hover-card-inline-width'
 const ANCHOR_GAP = 8
 const VIEWPORT_MARGIN = 8
+
+function parseInlineWidth(raw: string): number | undefined {
+  const trimmed = raw.trim()
+  if (trimmed === '') return undefined
+  const match = /^(\d+(?:\.\d+)?)(?:px)?$/i.exec(trimmed)
+  const digits = match?.[1]
+  if (digits === undefined) return undefined
+  const value = Number.parseFloat(digits)
+  return Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+function readCssVar(element: Element | null, name: string): string {
+  if (element === null) return ''
+  if (element instanceof HTMLElement) {
+    const inlineValue = element.style.getPropertyValue(name).trim()
+    if (inlineValue !== '') return inlineValue
+  }
+  const view = element.ownerDocument.defaultView
+  return view === null ? '' : view.getComputedStyle(element).getPropertyValue(name).trim()
+}
+
+function resolveInlinePreviewWidth(wrapper: HTMLElement, card: HTMLDivElement | null): number {
+  const bodyRaw = readCssVar(wrapper.ownerDocument.body, INLINE_PREVIEW_WIDTH_VAR)
+  const contentRaw = readCssVar(card?.firstElementChild ?? null, INLINE_PREVIEW_WIDTH_VAR)
+  if (contentRaw !== '' && contentRaw !== bodyRaw) {
+    const parsed = parseInlineWidth(contentRaw)
+    if (parsed !== undefined) return parsed
+  }
+  const anchorRaw = readCssVar(wrapper.firstElementChild, INLINE_PREVIEW_WIDTH_VAR)
+  if (anchorRaw !== '' && anchorRaw !== bodyRaw) {
+    const parsed = parseInlineWidth(anchorRaw)
+    if (parsed !== undefined) return parsed
+  }
+  for (let cursor: Element | null = wrapper; cursor !== null; cursor = cursor.parentElement) {
+    const parsed = parseInlineWidth(readCssVar(cursor, INLINE_PREVIEW_WIDTH_VAR))
+    if (parsed !== undefined) return parsed
+  }
+  return parseInlineWidth(bodyRaw) ?? INLINE_PREVIEW_WIDTH
+}
 
 /** Where the script places a card; a compact card has no coordinates, since the stylesheet anchors it. */
 interface CardPosition {
@@ -23,6 +63,7 @@ interface CardPosition {
   width?: number
   maxWidth?: number
   maxHeight?: number
+  inlineWidth?: number
   bridge?: { left: number; top: number; width: number; height: number }
 }
 
@@ -55,13 +96,15 @@ const ANCHORED: CardPosition = {}
  * @param props.copiedLabel - localized visible success label.
  * @param props.side - preferred horizontal side for compact cards (`end` defaults to right in LTR; `start` prefers left).
  * @param props.gap - horizontal gap in pixels between anchor and compact card (defaults to 8).
- * @param props.surface - compact card surface palette (`dark` stays dark in both themes; `theme` follows app light/dark surface).
+ * @param props.surface - card surface palette for compact and inline cards (`dark` keeps the default surface;
+ * `theme` follows the elevated app light/dark layer).
+ * @param props.style - optional inline styles on the anchor wrapper, including `--dsh-hover-card-inline-width`.
  * @returns anchor wrapper with the conditional portaled card.
  */
 export function HoverCard({
   anchor, content, openDelayMs = 500, disabled = false, grouped = false,
   copyText, copyLabel, copiedLabel, variant = 'compact', widthAnchorRef, inline = false, fitContent = false,
-  side = 'end', gap, surface = 'dark',
+  side = 'end', gap, surface = 'dark', style,
 }: {
   anchor: ReactNode
   /** Inline media preview using the shared menu material and keyboard focus. */
@@ -77,8 +120,10 @@ export function HoverCard({
   side?: 'end' | 'start'
   /** Horizontal gap in pixels between anchor and compact card (defaults to 8). */
   gap?: number
-  /** Compact card surface palette (`dark` stays dark in both themes; `theme` follows app light/dark surface). */
+  /** Card surface palette for compact and inline cards (`dark` keeps the default surface; `theme` follows app light/dark layer). */
   surface?: 'dark' | 'theme'
+  /** Optional inline styles on the anchor wrapper, including `--dsh-hover-card-inline-width`. */
+  style?: CSSProperties | undefined
 } & ({ copyText?: string | undefined; copyLabel: string; copiedLabel: string } | {
   copyText?: undefined
   copyLabel?: string
@@ -235,7 +280,8 @@ export function HoverCard({
         return
       }
       const height = Math.max(h, cardRef.current?.scrollHeight ?? 0)
-      const maxWidth = Math.max(0, Math.min(INLINE_PREVIEW_WIDTH, window.innerWidth - VIEWPORT_MARGIN * 2))
+      const inlineWidth = resolveInlinePreviewWidth(wrapper, cardRef.current)
+      const maxWidth = Math.max(0, Math.min(inlineWidth, window.innerWidth - VIEWPORT_MARGIN * 2))
       const width = fitContent ? Math.min(cardRef.current?.offsetWidth ?? maxWidth, maxWidth) : maxWidth
       const topMargin = overlayTopMargin(VIEWPORT_MARGIN, r, ANCHOR_GAP)
       const belowTop = Math.max(topMargin, r.bottom + ANCHOR_GAP)
@@ -248,7 +294,7 @@ export function HoverCard({
       const bridgeTop = onTop ? top + Math.min(height, maxHeight) : r.bottom
       const bridgeLeft = Math.min(r.left, left)
       setPos({
-        left, top, ...fitContent ? {} : { width }, maxWidth, maxHeight,
+        left, top, ...fitContent ? {} : { width }, maxWidth, maxHeight, inlineWidth,
         bridge: {
           left: bridgeLeft, top: bridgeTop,
           width: Math.max(r.right, left + width) - bridgeLeft,
@@ -276,7 +322,7 @@ export function HoverCard({
       window.removeEventListener('scroll', place, true)
       window.removeEventListener('resize', place)
     }
-  }, [open, compact, variant, widthAnchorRef, positioned, fitContent, dismissImmediately])
+  }, [open, compact, variant, widthAnchorRef, positioned, fitContent, style, dismissImmediately])
 
   const copy = async (text: string): Promise<void> => {
     if (copied || copyingRef.current) return
@@ -307,7 +353,7 @@ export function HoverCard({
       className={clsx(
         css.card,
         compact && (side === 'start' ? css.compactStart : css.compact),
-        compact && surface === 'theme' && css.surfaceTheme,
+        (compact || inline) && surface === 'theme' && css.surfaceTheme,
         variant === 'preview' && css.preview,
         inline && css.media,
         inline && fitContent && css.fitContent,
@@ -321,6 +367,7 @@ export function HoverCard({
         minHeight: copied && copyHeightRef.current !== null ? copyHeightRef.current : undefined,
         '--dsh-hover-preview-fade': `${PREVIEW_FADE_MS}ms`,
         ...compact && gap !== undefined ? { '--dsh-hover-card-gap': `${gap}px` } : {},
+        ...inline && pos.inlineWidth !== undefined ? { [INLINE_PREVIEW_WIDTH_VAR]: `${pos.inlineWidth}px` } : {},
       } as CSSProperties}
       role={copyable ? 'button' : undefined}
       tabIndex={copyable ? 0 : undefined}
@@ -352,7 +399,7 @@ export function HoverCard({
     <span
       ref={rootRef}
       className={clsx(css.root, inline && css.inline)}
-      style={compact && open ? { anchorName } : undefined}
+      style={compact && open ? { ...style, anchorName } : style}
       onFocus={inline ? (event) => {
         if (!disabled && event.target.matches(':focus-visible')) { cancelClose(); setPhase('open') }
       } : undefined}

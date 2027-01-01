@@ -1073,7 +1073,13 @@ window.__ModuleLoader__.load({
       const anchor = useRef(null)
       const pressed = useRef(null)
       if (props.hiddenWhenCommandUi) return null
-      return h('span', { className: 'ps-aux-wrap', 'data-composer-auxiliary': '' },
+      return h('span', {
+        className: 'ps-aux-wrap',
+        'data-composer-auxiliary': '',
+        'data-input-toolbox-id': 'prompt-shortcut',
+        'data-input-toolbox-tier': 'overflow',
+        'data-input-toolbox-label': props.t('title'),
+      },
         h(Tip, { label: props.t('title'), side: 'top', disabled: Boolean(span) },
           renderBtn({
             ref: anchor,

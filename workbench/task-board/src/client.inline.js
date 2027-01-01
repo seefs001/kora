@@ -73,7 +73,7 @@ window.__ModuleLoader__.load({
       handToCoS: '交给总控',
       moveStage: '切换阶段',
       rtRunning: '运行中',
-      rtAttn: '待处理',
+      rtAttn: '等你处理',
       rtError: '出错',
       rtReady: '待查看',
       rtIdle: '空闲',
@@ -327,7 +327,7 @@ window.__ModuleLoader__.load({
         formatOpError, useCos, wrapTip, setModal, getModalState, taskMenuItems,
       } = api
 
-      return function SessionPanelSection({ sessionId, dismissOverlay, renderFactorySlot, t: stT }) {
+      return function SessionPanelSection({ sessionId, presentation, dismissOverlay, renderFactorySlot, t: stT }) {
         const isCos = useCos(sessionId)
         const tr = stT ?? t
         const { genState, canGen } = useSlice(store, snap => {
@@ -566,7 +566,14 @@ window.__ModuleLoader__.load({
                 dismissBtn(false))
                 : null
 
-        const body = h('div', { className: 'tbc-c tbc-sc', 'data-task-board-section': '' },
+        const hasActiveData = Boolean(activeTask || mentionedTasks.length > 0 || genRow || err)
+        if (!hasActiveData && (presentation === 'docked' || presentation === 'overlay')) return null
+
+        const body = h('div', {
+          className: 'tbc-c tbc-sc',
+          'data-task-board-section': '',
+          ...(!hasActiveData ? { 'data-session-panel-empty': 'true' } : {}),
+        },
           err ? h('div', { className: 'tbc-r', style: { padding: '2px 6px' } },
             h('p', { className: 'tbc-er', role: 'alert', style: { flex: 1 } }, err),
             isConflict ? h(Button, {

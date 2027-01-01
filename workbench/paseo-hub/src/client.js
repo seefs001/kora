@@ -399,7 +399,7 @@ window.__ModuleLoader__.load({
 
         ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID, locale: NS }, LazyHubPage))
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-          name: 'sidebar.panellist', id: PANEL_ID, order: 45, locale: NS, label: () => t('panel'),
+          name: 'sidebar.panellist', id: PANEL_ID, order: 45, tier: 'secondary', locale: NS, label: () => t('panel'),
         }, ({ size }) => h(IconHub, { size: size ?? 16 })))
       },
     }

@@ -9,8 +9,8 @@ import type { PointerEvent as ReactPointerEvent } from 'react'
 import clsx from 'clsx'
 import {
   Button, FishLogo, IconAppsAddOutlineRegular, IconNewChatOutlineMedium, IconNewChatOutlineRegular,
-  IconPanelLeftOutlineRegular, IconPinFillRegular, focusWithoutRing, isBehindModal, isDarwinDesktop, Menu, MenuItemButton,
-  ShortcutKeys, Toast, Tooltip, useModalLayer, writeClipboard,
+  IconPanelLeftOutlineRegular, IconPinFillRegular, IconPinOutlineRegular, focusWithoutRing,
+  isBehindModal, isDarwinDesktop, Menu, MenuItemButton, ShortcutKeys, Toast, Tooltip, useModalLayer, writeClipboard,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { InjectFace, PropsRenderFactories, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {
@@ -23,13 +23,16 @@ import css from './SidebarRoot.module.css'
 
 /** Wide-content unmount delay; matches the 150ms wide-content fade-out. */
 const COLLAPSE_SETTLE_MS = 150
-/** Maximum primary panel rows shown directly above the fold before folding secondary entries. */
-const PRIMARY_PANEL_LIMIT = 4
+/** Maximum default primary panel rows shown directly above the fold before folding remaining entries into More tools. */
+const PRIMARY_PANEL_LIMIT = 3
 /** Fallback selector when a direct component mount omits the optional `sidebar.sections` occupancy hook. */
 const noSections: NonNullable<SidebarRootComponentProps['useSectionEntries']> = selector => selector(false)
 /** Fallback selector when a direct component mount omits the optional trailing-id hook. */
 const EMPTY_TRAILING_IDS: ReadonlySet<string> = new Set()
 const noPanelTrailingIds: NonNullable<SidebarRootComponentProps['usePanelTrailingIds']> = selector => selector(EMPTY_TRAILING_IDS)
+/** Fallback selector when a direct component mount omits the optional secondary-pin hook. */
+const EMPTY_PINNED_IDS: readonly string[] = []
+const noEntryPinned: NonNullable<SidebarRootComponentProps['useEntryPinned']> = selector => selector(EMPTY_PINNED_IDS)
 
 /** Format complete-build metadata for the local brand badge. */
 function localBuildVersion(): string | undefined {
@@ -97,18 +100,25 @@ type OverflowPanelMenuRowProps =
   & Pick<PropsRuntime<'sidebar'>, 'usePanelInfo'>
   & Pick<SidebarPanelActionsOwnerProps, 'onOpen' | 'onPinnedChange' | 'onDismiss'>
   & PropsRenderFactories
-  & { readonly canUnpin: boolean; readonly unpinLabel: string; readonly unpinTooltip: string }
+  & {
+    readonly pinAction: 'pin' | 'unpin' | null
+    readonly pinActionLabel: string
+    readonly pinActionTooltip: string
+  }
 
-/** Folded pinned panel rendered inside the unified More menu so there is never a nested More launcher. */
+/** Folded or secondary panel rendered inside the unified More tools drawer/menu. */
 function OverflowPanelMenuRow({
-  id, label, canUnpin, unpinLabel, unpinTooltip, usePanelInfo, onOpen, onPinnedChange, onDismiss, renderFactorySlot,
+  id, label, pinAction, pinActionLabel, pinActionTooltip, usePanelInfo, onOpen, onPinnedChange, onDismiss, renderFactorySlot,
 }: OverflowPanelMenuRowProps) {
   const active = usePanelInfo(info => info.activePanelId === id)
   const trailing = useId()
   const open = useCallback((): void => { onDismiss(); onOpen(id) }, [id, onDismiss, onOpen])
-  const unpin = useCallback((): void => { onDismiss(); onPinnedChange(id, false) }, [id, onDismiss, onPinnedChange])
+  const togglePin = useCallback((): void => {
+    onDismiss()
+    if (pinAction !== null) onPinnedChange(id, pinAction === 'pin')
+  }, [id, onDismiss, onPinnedChange, pinAction])
   return (
-    <div className={clsx(css.moreOverflowEntry, canUnpin && css.moreOverflowEntryUnpinnable)}>
+    <div className={clsx(css.moreOverflowEntry, pinAction !== null && css.moreOverflowEntryUnpinnable)}>
       <MenuItemButton
         current={active}
         icon={(
@@ -125,17 +135,17 @@ function OverflowPanelMenuRow({
           </span>
         </span>
       </MenuItemButton>
-      {canUnpin && (
+      {pinAction !== null && (
         <span className={css.moreOverflowUnpinAnchor}>
-          <Tooltip label={unpinTooltip} side="bottom" align="end" delayMs={500} portal>
+          <Tooltip label={pinActionTooltip} side="bottom" align="end" delayMs={500} portal>
             <Button
               size="sm"
               role="menuitem"
               className={css.moreOverflowUnpinButton}
-              aria-label={unpinLabel}
-              onClick={unpin}
+              aria-label={pinActionLabel}
+              onClick={togglePin}
             >
-              <IconPinFillRegular size={14} />
+              {pinAction === 'pin' ? <IconPinOutlineRegular size={14} /> : <IconPinFillRegular size={14} />}
             </Button>
           </Tooltip>
         </span>
@@ -154,12 +164,14 @@ type PanelMoreMenuProps =
   & {
     readonly label: string
     readonly overflowPanels: readonly SidebarPanelMetadata[]
+    readonly drawerCount: number
+    readonly hasActiveInDrawer: boolean
     readonly hasEntryActions: boolean
   }
 
-/** The panel list's More launcher: one menu hosting folded overflow panels and `sidebar.panellist.actions`. */
+/** The panel list's More tools launcher: one collapsible menu hosting folded/secondary panels and `sidebar.panellist.actions`. */
 function PanelMoreMenu({
-  wide, label, entries, overflowPanels, hasEntryActions, t,
+  wide, label, entries, overflowPanels, drawerCount, hasActiveInDrawer, hasEntryActions, t,
   usePanelInfo, onOpen, onPinnedChange, renderSlot, renderFactorySlot,
 }: PanelMoreMenuProps) {
   const [open, setOpen] = useState(false)
@@ -171,7 +183,8 @@ function PanelMoreMenu({
           <button
             type="button"
             className={css.panelRow}
-            data-panel-more={overflowPanels.length > 0 ? '' : undefined}
+            data-panel-more={drawerCount > 0 ? '' : undefined}
+            data-has-active={hasActiveInDrawer ? 'true' : undefined}
             aria-label={label}
             aria-haspopup="menu"
             aria-expanded={open}
@@ -179,27 +192,35 @@ function PanelMoreMenu({
           >
             <span className={css.panelGlyph} aria-hidden="true"><IconAppsAddOutlineRegular size={wide ? 16 : 18} /></span>
             {wide && <span className={clsx(css.panelTitle, css.wide)}>{label}</span>}
-            {wide && overflowPanels.length > 0 && (
-              <span className={css.panelMoreCount}>{overflowPanels.length}</span>
+            {wide && drawerCount > 0 && (
+              <span className={css.panelMoreCount}>{drawerCount}</span>
             )}
           </button>
         </Tooltip>
       )}>
-      {overflowPanels.map(({ id, label: panelLabel }) => (
-        <OverflowPanelMenuRow
-          key={id}
-          id={id}
-          label={panelLabel}
-          canUnpin={hasEntryActions && id !== FIXED_PANEL_ID}
-          unpinLabel={t('panels.unpin', { name: panelLabel })}
-          unpinTooltip={t('panels.unpinTooltip')}
-          usePanelInfo={usePanelInfo}
-          onOpen={onOpen}
-          onPinnedChange={onPinnedChange}
-          onDismiss={onDismiss}
-          renderFactorySlot={renderFactorySlot}
-        />
-      ))}
+      {overflowPanels.map(({ id, label: panelLabel, tier }) => {
+        const isSecondaryUnpinned = tier === 'secondary' && !entries.some(entry => entry.id === id && entry.pinned)
+        let pinAction: 'pin' | 'unpin' | null = null
+        if (id !== FIXED_PANEL_ID) {
+          if (isSecondaryUnpinned) pinAction = 'pin'
+          else if (hasEntryActions) pinAction = 'unpin'
+        }
+        return (
+          <OverflowPanelMenuRow
+            key={id}
+            id={id}
+            label={panelLabel}
+            pinAction={pinAction}
+            pinActionLabel={pinAction === 'pin' ? t('panels.pin', { name: panelLabel }) : t('panels.unpin', { name: panelLabel })}
+            pinActionTooltip={pinAction === 'pin' ? t('panels.pinTooltip') : t('panels.unpinTooltip')}
+            usePanelInfo={usePanelInfo}
+            onOpen={onOpen}
+            onPinnedChange={onPinnedChange}
+            onDismiss={onDismiss}
+            renderFactorySlot={renderFactorySlot}
+          />
+        )
+      })}
       {overflowPanels.length > 0 && hasEntryActions && (
         <div className={css.moreMenuSeparator} role="separator" />
       )}
@@ -225,6 +246,7 @@ export function SidebarRoot({
   useRemoteAccess,
   usePanels,
   useEntryPins,
+  useEntryPinned = noEntryPinned,
   useEntryActions,
   useSectionEntries = noSections,
   usePanelTrailingIds = noPanelTrailingIds,
@@ -236,6 +258,7 @@ export function SidebarRoot({
 }: SidebarRootComponentProps) {
   const panels = usePanels(snapshot => snapshot)
   const unpinned = useEntryPins(ids => ids)
+  const pinnedSecondary = useEntryPinned(ids => ids)
   const activePanelId = usePanelInfo(info => info.activePanelId)
   const hasEntryActions = useEntryActions(registered => registered)
   const hasSections = useSectionEntries(registered => registered)
@@ -492,13 +515,28 @@ export function SidebarRoot({
           data-sidebar-scrollport={wide ? '' : undefined}
         >
           {panels.length > 0 && (() => {
-            const pinnedPanels = panels.filter(({ id }) => id === FIXED_PANEL_ID || !hasEntryActions || !unpinned.includes(id))
+            const hasTieredPanels = panels.some(panel => panel.tier !== undefined)
+            const isPanelPinned = (panel: SidebarPanelMetadata): boolean => {
+              if (panel.tier === 'secondary') return pinnedSecondary.includes(panel.id)
+              return panel.id === FIXED_PANEL_ID || !hasEntryActions || !unpinned.includes(panel.id)
+            }
+            const pinnedPanels = panels.filter(isPanelPinned)
+            const secondaryUnpinned = panels.filter(panel => panel.tier === 'secondary' && !pinnedSecondary.includes(panel.id))
             let primaryPanels = pinnedPanels
             let overflowPanels: readonly SidebarPanelMetadata[] = []
-            if (wide && pinnedPanels.length > PRIMARY_PANEL_LIMIT) {
+            if ((wide || hasTieredPanels) && pinnedPanels.length > PRIMARY_PANEL_LIMIT) {
               const selected = new Set<string>()
-              if (pinnedPanels.some(panel => panel.id === FIXED_PANEL_ID)) selected.add(FIXED_PANEL_ID)
-              if (activePanelId !== null && pinnedPanels.some(panel => panel.id === activePanelId)) {
+              const userPinnedSecondary = pinnedPanels.filter(panel => panel.tier === 'secondary' && pinnedSecondary.includes(panel.id))
+              const explicitPrimary = pinnedPanels.filter(panel => panel.tier === 'primary')
+              for (const panel of explicitPrimary) {
+                if (selected.size >= PRIMARY_PANEL_LIMIT) break
+                selected.add(panel.id)
+              }
+              if (selected.size < PRIMARY_PANEL_LIMIT && pinnedPanels.some(panel => panel.id === FIXED_PANEL_ID)) {
+                selected.add(FIXED_PANEL_ID)
+              }
+              if (!hasTieredPanels && selected.size < PRIMARY_PANEL_LIMIT
+                && activePanelId !== null && pinnedPanels.some(panel => panel.id === activePanelId)) {
                 selected.add(activePanelId)
               }
               for (const panel of pinnedPanels) {
@@ -509,10 +547,18 @@ export function SidebarRoot({
                 if (selected.size >= PRIMARY_PANEL_LIMIT) break
                 selected.add(panel.id)
               }
+              for (const panel of userPinnedSecondary) selected.add(panel.id)
               primaryPanels = pinnedPanels.filter(panel => selected.has(panel.id))
               overflowPanels = pinnedPanels.filter(panel => !selected.has(panel.id))
             }
-            const renderPanel = ({ id, label }: SidebarPanelMetadata) => (
+            const directDrawerPanels = hasEntryActions
+              ? overflowPanels
+              : [...overflowPanels, ...secondaryUnpinned].sort((a, b) => a.order - b.order)
+            const drawerCount = overflowPanels.length + secondaryUnpinned.length
+            const hasActiveInDrawer = activePanelId !== null
+              && panels.some(panel => panel.id === activePanelId)
+              && !primaryPanels.some(panel => panel.id === activePanelId)
+            const renderPanel = ({ id, label, tier }: SidebarPanelMetadata) => (
               <PanelRow
                 key={id}
                 id={id}
@@ -520,20 +566,27 @@ export function SidebarRoot({
                 wide={wide}
                 unpinLabel={t('panels.unpin', { name: label })}
                 unpinTooltip={t('panels.unpinTooltip')}
-                canUnpin={hasEntryActions && id !== FIXED_PANEL_ID}
+                canUnpin={(hasEntryActions || (tier === 'secondary' && pinnedSecondary.includes(id))) && id !== FIXED_PANEL_ID}
                 setPinned={setPinned}
                 usePanelInfo={usePanelInfo}
                 selectPanel={selectPanel}
                 renderFactorySlot={renderFactorySlot}
               />
             )
-            const moreMenu = hasEntryActions || overflowPanels.length > 0 ? (
+            const moreMenu = hasEntryActions || directDrawerPanels.length > 0 ? (
               <PanelMoreMenu
                 wide={wide}
                 label={t('panels.more')}
                 entries={panels.filter(({ id }) => id !== FIXED_PANEL_ID)
-                  .map(({ id, label }) => ({ id, label, pinned: !unpinned.includes(id), active: id === activePanelId }))}
-                overflowPanels={overflowPanels}
+                  .map(panel => ({
+                    id: panel.id,
+                    label: panel.label,
+                    pinned: isPanelPinned(panel),
+                    active: panel.id === activePanelId,
+                  }))}
+                overflowPanels={directDrawerPanels}
+                drawerCount={drawerCount}
+                hasActiveInDrawer={hasActiveInDrawer}
                 hasEntryActions={hasEntryActions}
                 t={t}
                 usePanelInfo={usePanelInfo}

@@ -760,16 +760,23 @@ window.__ModuleLoader__.load({
           const countLabel = total === 0 ? '' : denied > 0 ? t('chipCount', { denied, total }) : t('chipCountAll', { total })
           if (countLabel) lines.push(countLabel)
           lines.push(t('chipOpenLog'))
-          return h(React.Fragment, null,
-            h(Tooltip, { label: lines.join('\n'), side: 'top', portal: true, disabled: open },
-              h('button', {
-                ref: anchor, type: 'button', onClick: () => setOpen(!open), 'aria-expanded': open, 'aria-haspopup': 'dialog',
-                className: missing || data.configStatus === 'error' ? 'arm-chip warn' : 'arm-chip', 'aria-label': lines.join(' '),
-              },
-              h('span', { className: 'arm-chip-prefix' }, t('chipPrefix')),
-              h('b', null, name),
-              total === 0 ? null : h('span', { className: denied > 0 ? 'arm-chip-count err' : 'arm-chip-count' }, denied > 0 ? `${denied}/${total}` : String(total)))),
-            open ? h(ReviewPanel, { anchor, log, sessionId, onClose: close, onEntries: log.applyEntries, Portal }) : null)
+          return h('span', {
+            className: 'arm-chip-wrap',
+            'data-composer-auxiliary': '',
+            'data-input-toolbox-id': 'auto-review-model',
+            'data-input-toolbox-tier': 'overflow',
+            'data-input-toolbox-label': `${t('chipPrefix')} ${name}`,
+            ...(total > 0 ? { 'data-input-toolbox-badge': denied > 0 ? `${denied}/${total}` : String(total) } : {}),
+          },
+          h(Tooltip, { label: lines.join('\n'), side: 'top', portal: true, disabled: open },
+            h('button', {
+              ref: anchor, type: 'button', onClick: () => setOpen(!open), 'aria-expanded': open, 'aria-haspopup': 'dialog',
+              className: missing || data.configStatus === 'error' ? 'arm-chip warn' : 'arm-chip', 'aria-label': lines.join(' '),
+            },
+            h('span', { className: 'arm-chip-prefix' }, t('chipPrefix')),
+            h('b', null, name),
+            total === 0 ? null : h('span', { className: denied > 0 ? 'arm-chip-count err' : 'arm-chip-count' }, denied > 0 ? `${denied}/${total}` : String(total)))),
+          open ? h(ReviewPanel, { anchor, log, sessionId, onClose: close, onEntries: log.applyEntries, Portal }) : null)
         }
 
         ctx.slots.inject('conversation.input.left', () => ctx.slots.register({

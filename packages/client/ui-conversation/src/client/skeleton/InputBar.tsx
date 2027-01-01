@@ -8,7 +8,8 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import type { ChangeEvent, KeyboardEvent, MouseEvent } from 'react'
 import clsx from 'clsx'
 import {
-  focusWithoutRing, IconPlusOutlineMedium, IconTriangleRightFillRegular, IconWarningOutlineRegular, Toast, Tooltip,
+  focusWithoutRing, IconPlusOutlineMedium, IconSlidersTwoOutlineRegular,
+  IconTriangleRightFillRegular, IconWarningOutlineRegular, Toast, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 // Type-only: the `useMobile` standard prop merge.
 import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
@@ -32,6 +33,10 @@ import { attachmentErrorText, imageSizeText } from '../image-labels.ts'
 import { IMAGE_MEDIA_TYPES, isImageMediaType } from '../service.ts'
 import { ContextMeter } from './ContextMeter.tsx'
 import { observeControlRow } from './control-row-layout.ts'
+import {
+  partitionToolboxEntries, scanInputLeftTools, syncToolboxVisibility, toolboxEntriesEqual, triggerToolboxItem,
+  type ToolboxEntry,
+} from './input-toolbox.ts'
 import { useComposerExtras } from './use-composer-extras.ts'
 import css from './InputBar.module.css'
 
@@ -130,11 +135,122 @@ export const InputBar = memo(function InputBar({
     if (notice?.level === 'error') showToast(notice.text)
   }, [notice, showToast])
   const rowRef = useRef<HTMLDivElement | null>(null)
+  const toolsRef = useRef<HTMLDivElement | null>(null)
+  const toolboxAnchorRef = useRef<HTMLDivElement | null>(null)
+  const toolboxItemsRef = useRef<Map<string, HTMLElement>>(new Map())
+  const [toolboxOverflow, setToolboxOverflow] = useState<readonly ToolboxEntry[]>([])
+  const [toolboxOpen, setToolboxOpen] = useState(false)
+  const [pinnedToolboxId, setPinnedToolboxId] = useState<string | null>(null)
+  const pinnedToolboxRef = useRef<string | null>(null)
+  pinnedToolboxRef.current = pinnedToolboxId
+
+  useEffect(() => {
+    setToolboxOpen(false)
+    setPinnedToolboxId(null)
+  }, [sessionId])
+
   useLayoutEffect(() => {
     const row = rowRef.current
     if (row === null) return
     return observeControlRow(row, onCompactChange)
   }, [onCompactChange])
+
+  useLayoutEffect(() => {
+    const tools = toolsRef.current
+    if (tools === null || input === undefined || sessionId === undefined) {
+      toolboxItemsRef.current.clear()
+      setToolboxOverflow(prev => (prev.length === 0 ? prev : []))
+      setToolboxOpen(false)
+      return
+    }
+    const observerOpts: MutationObserverInit = {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: [
+        'data-input-toolbox-id',
+        'data-input-toolbox-tier',
+        'data-input-toolbox-label',
+        'data-input-toolbox-badge',
+        'data-composer-auxiliary',
+        'aria-expanded',
+        'aria-label',
+        'hidden',
+      ],
+    }
+    const observer = new MutationObserver(() => { sync() })
+    const sync = (): void => {
+      observer.disconnect()
+      const { active, inactive } = scanInputLeftTools(tools, index => t('input.toolboxItemFallback', { index }))
+      const byId = new Map<string, HTMLElement>()
+      for (const item of active) byId.set(item.entry.id, item.element)
+      toolboxItemsRef.current = byId
+
+      let activePinned = pinnedToolboxRef.current
+      if (activePinned !== null) {
+        const pinnedItem = active.find(item => item.entry.id === activePinned)
+        if (pinnedItem === undefined || !pinnedItem.entry.activeOpen) {
+          // Keep newly-clicked pinned trigger visible across the same frame until its popup sets aria-expanded,
+          // unless the entry disappeared completely.
+          if (pinnedItem === undefined) {
+            activePinned = null
+            setPinnedToolboxId(null)
+          }
+        }
+      }
+
+      const { inlineIds, overflowEntries } = partitionToolboxEntries(
+        active.map(item => item.entry),
+        { compact, pinnedId: activePinned },
+      )
+      syncToolboxVisibility(active, inactive, inlineIds)
+      setToolboxOverflow(prev => (toolboxEntriesEqual(prev, overflowEntries) ? prev : overflowEntries))
+      if (overflowEntries.length === 0) setToolboxOpen(false)
+      observer.observe(tools, observerOpts)
+    }
+    sync()
+    return () => { observer.disconnect() }
+  }, [compact, sessionId, input !== undefined, pinnedToolboxId, t])
+
+  useEffect(() => {
+    if (!toolboxOpen) return
+    const onPointerDown = (event: PointerEvent): void => {
+      const anchor = toolboxAnchorRef.current
+      const target = event.target instanceof Node ? event.target : null
+      if (anchor !== null && target !== null && anchor.contains(target)) return
+      setToolboxOpen(false)
+    }
+    const onKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      setToolboxOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [toolboxOpen])
+
+  const activateToolboxEntry = useCallback((id: string): void => {
+    const host = toolboxItemsRef.current.get(id)
+    setToolboxOpen(false)
+    if (host === undefined) return
+    const hasPopup = host.querySelector('[aria-haspopup]') !== null
+    if (hasPopup) {
+      host.removeAttribute('data-toolbox-hidden')
+      host.hidden = false
+      setPinnedToolboxId(id)
+    }
+    triggerToolboxItem(host)
+    if (hasPopup) {
+      requestAnimationFrame(() => {
+        if (host.querySelector('[aria-expanded="true"]') === null) {
+          setPinnedToolboxId(current => (current === id ? null : current))
+        }
+      })
+    }
+  }, [])
   const dockRef = useRef<HTMLDivElement | null>(null)
   const extras = useComposerExtras(rowRef, dockRef, compact, sessionId)
   const cardRef = useRef<HTMLDivElement | null>(null)
@@ -520,11 +636,12 @@ export const InputBar = memo(function InputBar({
           showPlaceholder={draft === '' && attachments.length === 0 && !claimActive}
         />
         <div ref={rowRef} className={css.row}>
-          <div className={css.tools} data-composer-tools hidden={activity}>
+          <div ref={toolsRef} className={css.tools} data-composer-tools hidden={activity}>
             <Tooltip label={t('input.commands')} side="top" delayMs={500} portal>
               <button
                 type="button"
                 className={css.add}
+                data-composer-builtin="commands"
                 aria-label={t('input.commands')}
                 aria-haspopup="listbox"
                 aria-expanded={commandMenuOpen}
@@ -544,13 +661,57 @@ export const InputBar = memo(function InputBar({
               hidden
               onChange={onPickFiles}
             />
-            <div className={css.modes}>
+            <div className={css.modes} data-composer-builtin="modes">
               {sessionId === undefined ? null : renderSlot('conversation.input.permission', { locked })}
               {sessionId === undefined ? null : renderSlot('conversation.input.plan', { locked })}
             </div>
             {input === undefined || sessionId === undefined
               ? null
               : renderSlot('conversation.input.left', { compact })}
+            {toolboxOverflow.length > 0 && (
+              <div ref={toolboxAnchorRef} className={css.toolboxWrap} data-input-toolbox-root="">
+                <Tooltip label={t('input.toolbox')} side="top" delayMs={400} disabled={toolboxOpen} portal>
+                  <button
+                    type="button"
+                    className={css.toolboxTrigger}
+                    data-input-toolbox-trigger=""
+                    aria-label={t('input.toolboxAria', { count: toolboxOverflow.length })}
+                    aria-haspopup="menu"
+                    aria-expanded={toolboxOpen}
+                    onMouseDown={keepFocus}
+                    onClick={() => { setToolboxOpen(open => !open) }}
+                  >
+                    <IconSlidersTwoOutlineRegular size={14} aria-hidden="true" />
+                    <span className={css.toolboxBadge}>{toolboxOverflow.length}</span>
+                  </button>
+                </Tooltip>
+                {toolboxOpen && (
+                  <div
+                    className={css.toolboxMenu}
+                    role="menu"
+                    aria-label={t('input.toolboxMenuAria')}
+                    data-input-toolbox-menu=""
+                  >
+                    {toolboxOverflow.map(entry => (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        role="menuitem"
+                        className={css.toolboxItem}
+                        data-input-toolbox-item={entry.id}
+                        onMouseDown={keepFocus}
+                        onClick={() => { activateToolboxEntry(entry.id) }}
+                      >
+                        <span className={css.toolboxItemLabel}>{entry.label}</span>
+                        {entry.badge !== undefined && (
+                          <span className={css.toolboxItemBadge}>{entry.badge}</span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
           <div className={clsx(css.trailing, activity && css.trailingActive)}>
             <div className={css.standardControls} data-composer-tools hidden={activity}>

@@ -1514,7 +1514,7 @@ window.__ModuleLoader__.load({
         }, SessionGroupsToolRow))
 
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-          name: 'sidebar.panellist', id: PANEL_ID, order: 20, locale: NS, label: () => t('panel'),
+          name: 'sidebar.panellist', id: PANEL_ID, order: 21, tier: 'secondary', locale: NS, label: () => t('panel'),
         }, ({ size }) => h(IconGroups, { size: size ?? 16 })))
       },
       _internal: { orderedMembers, groupOf },

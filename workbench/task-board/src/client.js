@@ -139,9 +139,9 @@ window.__ModuleLoader__.load({
       panel: '任务看板',
       loading: '正在加载…',
       loadFailed: '加载任务看板失败',
-      attn: '{n} 个任务待处理',
-      attnReady: '{n} 个任务已就绪待查看',
-      attnBoth: '{a} 个待处理 · {r} 个已就绪',
+      attn: '{n} 个任务等你处理',
+      attnReady: '{n} 个任务待确认',
+      attnBoth: '{a} 个等你处理 · {r} 个待确认',
       tvRead: '任务看板',
       tvWrite: '任务看板写入',
       tvRunning: '运行中',
@@ -812,7 +812,7 @@ window.__ModuleLoader__.load({
           const s = ctx.locale.getSnapshot?.()
           return String(s?.active || s?.language || s?.locale || '').startsWith('zh') ? 'zh' : 'en'
         }
-        const STAGE_ZH = { Todo: '待办', 'In Progress': '进行中', 'Needs Me': '待我处理', Review: '待评审', Done: '已完成', Cancelled: '已取消', Canceled: '已取消' }
+        const STAGE_ZH = { Todo: '待办', 'In Progress': '进行中', 'Needs Me': '等你处理', Review: '待确认', Done: '已完成', Cancelled: '已取消', Canceled: '已取消' }
         const stageLbl = name => (getLang() === 'zh' && Object.hasOwn(STAGE_ZH, name) ? STAGE_ZH[name] : (name ?? ''))
         const cleanups = []
         const store = createBoardStore(ctx, sessionEntryOf)
@@ -1109,15 +1109,21 @@ window.__ModuleLoader__.load({
             }
           }
           attach()
-          const onCos = () => {
+          let hooks = null
+          const onReady = () => {
             attach()
             fn()
           }
-          w.addEventListener?.('dsh:cos', onCos)
+          if (!unsub) {
+            hooks = globalThis.__DSH_COS_READY_HOOKS__ instanceof Set
+              ? globalThis.__DSH_COS_READY_HOOKS__
+              : (globalThis.__DSH_COS_READY_HOOKS__ = new Set())
+            hooks.add(onReady)
+          }
           return () => {
             unsub?.()
             unsub = null
-            w.removeEventListener?.('dsh:cos', onCos)
+            hooks?.delete(onReady)
           }
         }, () => Boolean(sid && typeof window !== 'undefined' && window.__DSH_COS__?.isActiveSession?.(sid)), () => false)
 
@@ -1157,6 +1163,7 @@ window.__ModuleLoader__.load({
         }
 
         function ComposerDock({ sessionId, t: stT }) {
+          const isCos = useCos(sessionId)
           const tr = stT ?? t
           const [menuOpen, setMenuOpen] = React.useState(false)
           React.useEffect(() => {
@@ -1165,6 +1172,7 @@ window.__ModuleLoader__.load({
             if (modalState?.kind === 'unlink' && modalState.sessionId !== sessionId) setModal(null)
           }, [sessionId])
           const bound = useSlice(store, snap => {
+            if (isCos) return null
             const { activeTask } = resolveSession(snap, sessionId)
             if (!activeTask) return null
             const st = snap.state?.stages?.find(s => s.id === activeTask.statusId)
@@ -1176,7 +1184,7 @@ window.__ModuleLoader__.load({
               color: st?.color || MUTED_DOT,
             }
           }, shallowEq)
-          if (!bound) return null
+          if (isCos || !bound) return null
           return h('span', { className: 'tbc-dk', 'data-task-board-dock': bound.ident },
             wrapTip(`${bound.ident} · ${bound.title}`, hBtn({
               className: 'tbc-dp',
@@ -1476,7 +1484,7 @@ window.__ModuleLoader__.load({
         regSlot('conversation.chat.markdown.inline', { key: 'task', locale: NS }, LazyTaskInline)
         for (const key of ['board_read', 'board_write']) regSlot('tool.call.toolview', { key, locale: NS, priority: -10 }, BoardToolRow)
         for (const key of ['write', 'edit']) regSlot('tool.call.toolview', { key, locale: NS, priority: -30 }, BoardFsWriteObserver)
-        regSlot('sidebar.panellist', { id: PANEL_ID, order: 35, locale: NS, label: () => t('panel') }, ({ size }) => h(IconBoard, { size: size ?? 16 }))
+        regSlot('sidebar.panellist', { id: PANEL_ID, order: 35, tier: 'primary', locale: NS, label: () => t('panel') }, ({ size }) => h(IconBoard, { size: size ?? 16 }))
         regSlot('sidebar.panellist.trailing', { id: PANEL_ID, locale: NS }, SidebarAttentionBadge)
         regSlot('main', { key: PANEL_ID, locale: NS, children: { [CONV_SLOT]: { kind: 'single', scope: 'session' } } }, LazyBoardPage)
         regSlot(CONV_SLOT, {}, LazyEmbeddedConversation)

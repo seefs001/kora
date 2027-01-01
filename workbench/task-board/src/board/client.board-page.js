@@ -10,6 +10,7 @@ import {
   IconCompactOutlineRegular,
   IconCopyOutlineRegular,
   IconEditOutlineRegular,
+  IconEllipsisOutlineRegular,
   IconFullscreenOutlineRegular,
   IconLinkOutlineRegular,
   IconPlayOutlineRegular,
@@ -36,7 +37,7 @@ import {
 import { PRIORITY_ORDER, React, ReactDOM, VALID_ROUTINE_SORTS, h } from './client.constants.js'
 import {
   FilterChip,
-  IconCompact,
+  IconCheck,
   KeyHint,
   PriorityIcon,
   StageIcon,
@@ -44,6 +45,7 @@ import {
   isComposingEvent,
   stageKeyOf,
   stagesForProject,
+  useMediaQuery,
 } from './client.helpers.js'
 import { useBoardState } from './client.board-state.js'
 import { useBoardViewModel } from './client.board-view-model.js'
@@ -63,20 +65,20 @@ export function registerBoardPage(tb) {
     const { store, t, tf, displayStageName, displayProjectName, wrapTip } = tb
 
     const {
-      SessionProvider, activeDeskObj, activeSessionByTask, attentionCount, attentionOnly,
+      SessionProvider, activeDeskObj, activeSessionByTask, attentionOnly,
       availFilterStages, canEmbedChat, capabilities, cmdPaletteOpen, compact, cosDesks,
       ctxMenu, deleteRoutineTarget, deleteStageState, deleteTaskTarget, deskFilter,
-      desktopToolsOpen, detailActionsRef, detailKit, dropAck, dropBusy, expandAllSubtasks,
-      filterBarOpen, filteredRoutines, focusQueueMobileMode, focusedTaskId, forceCompleteBusy,
-      groupBy, isMobileFocus, labelFilters, layout, lightbox, manageOpen, mobileToolsOpen,
-      newProjectOpen, newTaskInitial, palette, pendingDrop, pendingForceComplete,
+      detailActionsRef, detailKit, dropAck, dropBusy, expandAllSubtasks,
+      filterBarOpen, focusQueueMobileMode, focusedTaskId, forceCompleteBusy,
+      groupBy, labelFilters, layout, lightbox, manageOpen, mobileToolsOpen,
+      needsYouCount, newProjectOpen, newTaskInitial, palette, pendingDrop, pendingForceComplete,
       pendingUnmetDepsStart, primaryBusy, priorityFilter, projectById, projectFilter,
       projectMatchesDesk, projectStagesCache, pushUndo, renderSlot, rootRef, routineFormState,
       routineSort, routineTasksMap, routinesById, runRoutineTarget, runtime, scopedProjects,
       search, searchRef, selectedRoutineId, selectedTaskId, setActiveSessionByTask,
       setAttentionOnly, setCmdPaletteOpen, setCollapsedParents, setCompact, setCtxMenu,
       setDeleteRoutineTarget, setDeleteStageState, setDeleteTaskTarget, setDeskFilter,
-      setDesktopToolsOpen, setDrawerMode, setDropAck, setDropBusy, setExpandAllSubtasks,
+      setDrawerMode, setDropAck, setDropBusy, setExpandAllSubtasks,
       setExpandedParents, setFilterBarOpen, setFocusQueueMobileMode, setFocusedTaskId,
       setForceCompleteBusy, setGroupBy, setLabelFilters, setLayout, setLightbox,
       setManageOpen, setMobileToolsOpen, setNewProjectOpen, setNewTaskInitial, setPalette,
@@ -86,14 +88,14 @@ export function registerBoardPage(tb) {
       setSpecView, setStageFilters, setStageFormState, setStartChatReq, setSubGroupBy,
       setToast, setUnmetDepsStartBusy, shortcutsOpen, showClosed, showToast, snap, sortBy,
       specLeaveRef, specRailPref, specView, stageById, stageFilters, stageFormState,
-      startChatReq, state, subGroupBy, tasksById, toast, unmetDepsStartBusy, waitingCount,
-      waitingOnlyActive, waitingStageColor, waitingStageKeys,
+      startChatReq, state, subGroupBy, tasksById, toast, unmetDepsStartBusy,
+      waitingOnlyActive, waitingStageColor,
     } = boardState
 
     const {
       collapseToDrawer, handleLinkSession, handleOpenSession, handleSelectRoutine,
       handleSelectTask, handleSpecDirtyChange, openNewRoutineModal, openSaveTaskAsRoutine,
-      openStartChat, runMutate, visibleTasks,
+      openStartChat, runMutate,
     } = boardView
 
     const {
@@ -104,55 +106,78 @@ export function registerBoardPage(tb) {
       selectedPrimaryActionLabel, selectedTask, setPublishTarget, specOpen, swimOptions,
     } = boardActionsBag
 
-    const boardActions = h(React.Fragment, null,
-      wrapTip(t('shortcutsHint'), h('button', {
-        type: 'button', className: 'tbp-btn tbp-shortcuts', 'data-ghost': 'true', 'aria-label': t('shortcutsLabel'),
-        onClick: () => setShortcutsOpen(true),
-      }, h(IconQuestionOutlineRegular, { size: 14 }))),
-      wrapTip(t('refresh'), h('button', {
-        type: 'button', className: 'tbp-btn', 'aria-label': t('refresh'),
-        disabled: snap?.loading,
-        onClick: () => void store.refresh?.({ force: true }),
-      }, h(IconRefreshOutlineRegular, { size: 14 }))),
-      h(Button, {
-        size: 'sm', variant: 'outline', disabled: !state,
-        icon: h(IconSettingsOutlineRegular, { size: 13 }),
-        onClick: () => setManageOpen(true),
-      }, t('manage')))
+    const isNarrowHeader = useMediaQuery('(max-width: 640px)', false)
+    const showTools = !isNarrowHeader || mobileToolsOpen
+    const needsYouActive = (attentionOnly || waitingOnlyActive) && layout !== 'routines'
+    const hasCustomView = layout === 'routines'
+      ? routineSort !== VALID_ROUTINE_SORTS[0]
+      : (groupBy !== 'stage' || subGroupBy !== 'none' || sortBy !== 'manual' || compact)
 
-    const showTools = !isMobileFocus || mobileToolsOpen
+    const toggleNeedsYou = () => {
+      if (layout === 'routines') {
+        setSelectedRoutineId(null)
+        setLayout('board')
+        if (waitingOnlyActive) setStageFilters([])
+        setAttentionOnly(true)
+        return
+      }
+      if (attentionOnly || waitingOnlyActive) {
+        setAttentionOnly(false)
+        if (waitingOnlyActive) setStageFilters([])
+      } else {
+        setAttentionOnly(true)
+      }
+    }
 
     const activeProjectObj = projectFilter === 'all' ? null : (scopedProjects.find(p => p.id === projectFilter) || null)
-
-    const useProjectDropdown = isMobileFocus || scopedProjects.length > 2
+    const singleProjectObj = !activeProjectObj && scopedProjects.length === 1 ? scopedProjects[0] : null
+    const scopeLabel = activeProjectObj
+      ? displayProjectName(activeProjectObj.name)
+      : (activeDeskObj
+        ? activeDeskObj.name
+        : (singleProjectObj ? displayProjectName(singleProjectObj.name) : tf('allProjectsMenu', { n: scopedProjects.length })))
 
     const projectPickerMenu = state ? h(tb.PortalMenu, {
       align: 'start',
       selectedId: projectFilter,
       items: [
-        ...(isMobileFocus && (cosDesks.length > 1 || Boolean(activeDeskObj)) ? [
+        ...((cosDesks.length > 1 || Boolean(activeDeskObj)) ? [
           { type: 'label', key: 'lbl-desk', label: t('openCoS') },
-          { key: 'desk:all', label: t('allDesks'), onSelect: () => setDeskFilter('all') },
-          ...cosDesks.map(d => ({
-            key: `desk:${d.id}`,
-            label: d.name,
-            icon: h('span', { className: 'tbp-dot', style: { background: d.color || 'var(--tbp-ac)' } }),
-            onSelect: () => {
-              setDeskFilter(d.id)
-              if (projectFilter !== 'all' && !projectMatchesDesk(projectFilter, d)) setProjectFilter('all')
-            },
-          })),
+          {
+            key: 'desk:all',
+            label: t('allDesks'),
+            icon: deskFilter === 'all' ? h(IconCheck, { size: 12 }) : h(IconSparkleRegular, { size: 12 }),
+            onSelect: () => setDeskFilter('all'),
+          },
+          ...cosDesks.map(d => {
+            const scopeKey = d.scope === 'projects' ? 'deskScopeProjects' : (d.scope === 'standalone' ? 'deskScopeStandalone' : 'deskScopeAll')
+            const meta = [t(scopeKey), d.paused ? t('deskPaused') : '', d.alertCount > 0 ? `!${d.alertCount}` : (d.runningCount > 0 ? `${d.runningCount}` : '')].filter(Boolean).join(' · ')
+            return {
+              key: `desk:${d.id}`,
+              label: meta ? `${d.name} (${meta})` : d.name,
+              icon: deskFilter === d.id
+                ? h(IconCheck, { size: 12 })
+                : h('span', { className: 'tbp-dot', style: { background: d.color || 'var(--tbp-ac)' } }),
+              onSelect: () => {
+                setDeskFilter(d.id)
+                if (projectFilter !== 'all' && !projectMatchesDesk(projectFilter, d)) setProjectFilter('all')
+              },
+            }
+          }),
           { type: 'separator', key: 'sep-desk' },
         ] : []),
         ...(scopedProjects.length > 1 ? [{
           key: 'all',
           label: tf('allProjectsMenu', { n: scopedProjects.length }),
+          icon: projectFilter === 'all' ? h(IconCheck, { size: 12 }) : undefined,
           onSelect: () => setProjectFilter('all'),
         }] : []),
         ...scopedProjects.map(p => ({
           key: p.id,
           label: `${displayProjectName(p.name)} · ${p.key}`,
-          icon: h('span', { className: 'tbp-dot', style: { background: p.color } }),
+          icon: projectFilter === p.id
+            ? h(IconCheck, { size: 12 })
+            : h('span', { className: 'tbp-dot', style: { background: p.color } }),
           onSelect: () => setProjectFilter(p.id),
         })),
         { type: 'separator', key: 'sep-new-proj' },
@@ -166,18 +191,144 @@ export function registerBoardPage(tb) {
       trigger: ({ toggle }) => h('button', {
         type: 'button',
         className: 'tbp-proj-pill tbp-proj-menu-btn',
-        'aria-pressed': Boolean(activeProjectObj || (isMobileFocus && activeDeskObj)),
+        'data-board-scope-menu': 'true',
+        'aria-pressed': Boolean(activeProjectObj || activeDeskObj),
         'aria-label': t('propProject'),
         onClick: toggle,
       },
       activeProjectObj
         ? h('span', { className: 'tbp-dot', style: { background: activeProjectObj.color } })
-        : (isMobileFocus && activeDeskObj ? h('span', { className: 'tbp-dot', style: { background: activeDeskObj.color || 'var(--tbp-ac)' } }) : null),
-      h('span', { className: 'tbp-proj-name' }, activeProjectObj
-        ? displayProjectName(activeProjectObj.name)
-        : (isMobileFocus && activeDeskObj ? activeDeskObj.name : tf('allProjectsMenu', { n: scopedProjects.length }))),
+        : (activeDeskObj
+          ? h('span', { className: 'tbp-dot', style: { background: activeDeskObj.color || 'var(--tbp-ac)' } })
+          : (singleProjectObj ? h('span', { className: 'tbp-dot', style: { background: singleProjectObj.color } }) : null)),
+      h('span', { className: 'tbp-proj-name' }, scopeLabel),
       h(IconChevronDownOutlineRegular, { size: 11 })),
     }) : null
+
+    const headerMoreMenu = h(tb.PortalMenu, {
+      align: 'end',
+      items: [
+        {
+          key: 'refresh',
+          label: t('refresh'),
+          icon: h(IconRefreshOutlineRegular, { size: 13 }),
+          disabled: Boolean(snap?.loading),
+          onSelect: () => void store.refresh?.({ force: true }),
+        },
+        {
+          key: 'manage',
+          label: t('manage'),
+          icon: h(IconSettingsOutlineRegular, { size: 13 }),
+          disabled: !state,
+          onSelect: () => setManageOpen(true),
+        },
+        ...(typeof window !== 'undefined' && typeof window.__DSH_COS__?.openDesk === 'function' ? [{
+          key: 'open-cos',
+          label: activeDeskObj ? activeDeskObj.name : t('openCoS'),
+          icon: h(IconSparkleRegular, { size: 13 }),
+          onSelect: () => window.__DSH_COS__.openDesk(
+            activeDeskObj
+              ? { deskId: activeDeskObj.id }
+              : { projectId: projectFilter !== 'all' ? projectFilter : undefined },
+          ),
+        }] : []),
+        { type: 'separator', key: 'sep-shortcuts' },
+        {
+          key: 'shortcuts',
+          label: t('shortcutsLabel'),
+          icon: h(IconQuestionOutlineRegular, { size: 13 }),
+          onSelect: () => setShortcutsOpen(true),
+        },
+      ],
+      trigger: ({ toggle }) => wrapTip(t('headerMore'), h('button', {
+        type: 'button',
+        className: 'tbp-btn',
+        'data-board-more-menu': 'true',
+        'aria-label': t('headerMore'),
+        onClick: toggle,
+      }, h(IconEllipsisOutlineRegular, { size: 14 }))),
+    })
+
+    const viewMenuItems = layout === 'routines'
+      ? [
+        { type: 'label', key: 'lbl-rsort', label: t('sortBy') },
+        ...VALID_ROUTINE_SORTS.map(s => ({
+          key: `rsort:${s}`,
+          label: t(`routineSort_${s}`),
+          icon: routineSort === s ? h(IconCheck, { size: 12 }) : undefined,
+          onSelect: () => setRoutineSort(s),
+        })),
+      ]
+      : [
+        ...(layout !== 'focus' ? [
+          { type: 'label', key: 'lbl-group', label: t('groupBy') },
+          ...['stage', 'priority', 'project', 'label'].map(g => ({
+            key: `group:${g}`,
+            label: t(`group_${g}`),
+            icon: groupBy === g ? h(IconCheck, { size: 12 }) : undefined,
+            onSelect: () => setGroupBy(g),
+          })),
+          { type: 'separator', key: 'sep-group' },
+        ] : []),
+        ...(layout === 'board' ? [
+          { type: 'label', key: 'lbl-swim', label: t('swimlane') },
+          ...swimOptions.map(s => ({
+            key: `swim:${s}`,
+            label: t(`swim_${s}`),
+            icon: subGroupBy === s ? h(IconCheck, { size: 12 }) : undefined,
+            onSelect: () => setSubGroupBy(s),
+          })),
+          { type: 'separator', key: 'sep-swim' },
+        ] : []),
+        { type: 'label', key: 'lbl-sort', label: t('sortBy') },
+        ...['manual', 'priority', 'due', 'updated'].map(s => ({
+          key: `sort:${s}`,
+          label: t(`sort_${s}`),
+          icon: sortBy === s ? h(IconCheck, { size: 12 }) : undefined,
+          onSelect: () => setSortBy(s),
+        })),
+        { type: 'separator', key: 'sep-display' },
+        { type: 'label', key: 'lbl-display', label: t('displaySection') },
+        {
+          key: 'toggle:compact',
+          label: t('compactMode'),
+          icon: compact ? h(IconCheck, { size: 12 }) : undefined,
+          onSelect: () => setCompact(v => !v),
+        },
+        {
+          key: 'toggle:subtasks',
+          label: t('expandSubtasks'),
+          icon: expandAllSubtasks ? h(IconCheck, { size: 12 }) : undefined,
+          onSelect: () => {
+            setExpandAllSubtasks(v => !v)
+            setExpandedParents(new Set())
+            setCollapsedParents(new Set())
+          },
+        },
+        {
+          key: 'toggle:closed',
+          label: t('showClosed'),
+          icon: showClosed ? h(IconCheck, { size: 12 }) : undefined,
+          onSelect: () => setShowClosed(v => !v),
+        },
+      ]
+
+    const viewOptionsMenu = h(tb.PortalMenu, {
+      align: 'end',
+      items: viewMenuItems,
+      trigger: ({ toggle, open }) => h('button', {
+        type: 'button',
+        className: 'tbp-btn tbp-view-menu-btn',
+        'data-board-view-menu': 'true',
+        'aria-expanded': open,
+        'aria-pressed': hasCustomView,
+        onClick: toggle,
+      },
+      h(IconSlidersTwoOutlineRegular, { size: 13 }),
+      t('viewMenu'),
+      hasCustomView ? h('span', { className: 'tbp-view-dot', 'aria-hidden': true }) : null,
+      h(IconChevronDownOutlineRegular, { size: 11 })),
+    })
 
     return h('div', { className: 'tbp-root', 'data-density': compact ? 'compact' : undefined, ref: rootRef },
       h('header', {
@@ -192,114 +343,22 @@ export function registerBoardPage(tb) {
             tb.renderBack(null, backSessionId, backSessionTip, handleOpenSession, ''),
             h(BoardIcon, { size: 18 }),
             h('h1', { className: 'tbp-brand-title' }, t('boardTitle'))),
-          state && !isMobileFocus ? h('div', { className: 'tbp-projects', role: 'group', 'aria-label': t('propProject') },
-            (cosDesks.length > 1 || Boolean(activeDeskObj)) ? h(tb.PortalMenu, {
-              align: 'start',
-              selectedId: deskFilter,
-              items: [
-                { key: 'all', label: t('allDesks'), onSelect: () => setDeskFilter('all') },
-                ...cosDesks.map(d => {
-                  const scopeKey = d.scope === 'projects' ? 'deskScopeProjects' : (d.scope === 'standalone' ? 'deskScopeStandalone' : 'deskScopeAll')
-                  const meta = [t(scopeKey), d.paused ? t('deskPaused') : '', d.alertCount > 0 ? `!${d.alertCount}` : (d.runningCount > 0 ? `${d.runningCount}` : '')].filter(Boolean).join(' · ')
-                  return {
-                    key: d.id,
-                    label: meta ? `${d.name} (${meta})` : d.name,
-                    icon: h('span', { className: 'tbp-dot', style: { background: d.color || 'var(--tbp-ac)' } }),
-                    onSelect: () => {
-                      setDeskFilter(d.id)
-                      if (projectFilter !== 'all' && !projectMatchesDesk(projectFilter, d)) setProjectFilter('all')
-                    },
-                  }
-                }),
-              ],
-              trigger: ({ toggle }) => h('button', {
-                type: 'button',
-                className: 'tbp-desk-pill',
-                'data-cos-desk-filter': deskFilter,
-                'aria-label': t('deskFilterLabel'),
-                'aria-pressed': Boolean(activeDeskObj),
-                onClick: toggle,
-              },
-              activeDeskObj
-                ? h('span', { className: 'tbp-dot', style: { background: activeDeskObj.color || 'var(--tbp-ac)' } })
-                : h(IconSparkleRegular, { size: 12 }),
-              h('span', { className: 'tbp-proj-name' }, activeDeskObj ? activeDeskObj.name : t('allDesks')),
-              h(IconChevronDownOutlineRegular, { size: 11 })),
-            }) : null,
-            useProjectDropdown
-              ? projectPickerMenu
-              : h(React.Fragment, null,
-                scopedProjects.length > 1 ? h('button', {
-                  type: 'button',
-                  className: 'tbp-proj-pill',
-                  'aria-pressed': projectFilter === 'all',
-                  onClick: () => setProjectFilter('all'),
-                }, t('allProjects')) : null,
-                scopedProjects.map(p => wrapTip(p.cwd ? `${displayProjectName(p.name)} · ${p.cwd}` : displayProjectName(p.name), h('button', {
-                  key: p.id,
-                  type: 'button',
-                  className: 'tbp-proj-pill',
-                  'aria-pressed': projectFilter === p.id || (scopedProjects.length === 1 && projectFilter === 'all'),
-                  onClick: () => setProjectFilter(p.id),
-                },
-                h('span', { className: 'tbp-dot', style: { background: p.color } }),
-                h('span', { className: 'tbp-proj-name', title: displayProjectName(p.name) }, displayProjectName(p.name)),
-                h('span', { className: 'tbp-proj-key' }, p.key)))),
-                wrapTip(t('newProject'), h('button', {
-                  type: 'button',
-                  className: 'tbp-btn',
-                  'data-ghost': 'true',
-                  'aria-label': t('newProject'),
-                  onClick: () => setNewProjectOpen(true),
-                }, h(IconPlusOutlineRegular, { size: 14 }))))) : null,
+          state && !isNarrowHeader ? h('div', { className: 'tbp-projects', role: 'group', 'aria-label': t('propProject') }, projectPickerMenu) : null,
           h('div', { className: 'tbp-head-right' },
-            ((waitingCount > 0 || waitingOnlyActive) && waitingStageKeys.length > 0) ? h('button', {
+            (needsYouCount > 0 || needsYouActive) ? h('button', {
               type: 'button',
               className: 'tbp-wait-pill',
-              'aria-pressed': waitingOnlyActive && layout !== 'routines',
-              'aria-label': tf('needsMePill', { n: waitingCount }),
-              onClick: () => {
-                if (layout === 'routines') {
-                  setSelectedRoutineId(null)
-                  setLayout('board')
-                  setStageFilters(waitingStageKeys)
-                } else {
-                  setStageFilters(waitingOnlyActive ? [] : waitingStageKeys)
-                }
-              },
-            }, h('span', { className: 'tbp-dot', style: { background: waitingStageColor } }), isMobileFocus ? tf('needsMeShort', { n: waitingCount }) : tf('needsMePill', { n: waitingCount })) : null,
-            (!isMobileFocus && (attentionCount > 0 || attentionOnly)) ? h('button', {
-              type: 'button',
-              className: 'tbp-attn-pill',
-              'aria-pressed': attentionOnly && layout !== 'routines',
-              'aria-label': tf('needsAttention', { n: attentionCount }),
-              onClick: () => {
-                if (layout === 'routines') {
-                  setSelectedRoutineId(null)
-                  setLayout('board')
-                  setAttentionOnly(true)
-                } else {
-                  setAttentionOnly(v => !v)
-                }
-              },
-            }, h(StateDot, { state: 'warning', size: 8 }), tf('needsAttention', { n: attentionCount })) : null,
-            isMobileFocus ? null : boardActions,
-            (!isMobileFocus && typeof window !== 'undefined' && typeof window.__DSH_COS__?.openDesk === 'function')
-              ? h(Button, {
-                size: 'sm', variant: 'ghost',
-                icon: h(IconSparkleRegular, { size: 13 }),
-                onClick: () => window.__DSH_COS__.openDesk(
-                  activeDeskObj
-                    ? { deskId: activeDeskObj.id }
-                    : { projectId: projectFilter !== 'all' ? projectFilter : undefined },
-                ),
-              }, activeDeskObj ? activeDeskObj.name : t('openCoS'))
-              : null,
+              'data-board-needs-you': 'true',
+              'aria-pressed': needsYouActive,
+              'aria-label': tf('needsMePill', { n: needsYouCount }),
+              onClick: toggleNeedsYou,
+            }, h('span', { className: 'tbp-dot', style: { background: waitingStageColor } }), isNarrowHeader ? tf('needsMeShort', { n: needsYouCount }) : tf('needsMePill', { n: needsYouCount })) : null,
+            headerMoreMenu,
             h(Button, {
               size: 'sm', variant: 'primary', disabled: !state,
               icon: h(IconPlusOutlineRegular, { size: 13 }),
               onClick: () => (layout === 'routines' ? openNewRoutineModal(null) : openNewTaskForCol(null)),
-            }, t(isMobileFocus ? 'newCompact' : (layout === 'routines' ? 'newRoutine' : 'newTask'))))),
+            }, t(isNarrowHeader ? 'newCompact' : (layout === 'routines' ? 'newRoutine' : 'newTask'))))),
         h('div', { className: 'tbp-row-tools' },
           h('div', { className: 'tbp-search-wrap' },
             h(Input, {
@@ -319,45 +378,14 @@ export function registerBoardPage(tb) {
                 onClick: () => setSearch(''),
               }, h(IconCloseOutlineRegular, { size: 12 }))
               : h(KeyHint, { keys: ['/'] }))),
-          isMobileFocus ? projectPickerMenu : null,
-          isMobileFocus ? h('button', {
+          isNarrowHeader ? projectPickerMenu : null,
+          isNarrowHeader ? h('button', {
             type: 'button', className: 'tbp-btn tbp-mob-opts-btn', 'aria-expanded': mobileToolsOpen,
             'aria-controls': 'tbp-controls', 'aria-label': t('viewOptions'), onClick: () => setMobileToolsOpen(v => !v),
           },
           h(IconSlidersTwoOutlineRegular, { size: 14 }),
-          (activeFilterCount + (attentionCount > 0 ? 1 : 0)) > 0 ? h('span', { className: 'tbp-badge-n' }, activeFilterCount || attentionCount) : null) : null,
+          activeFilterCount > 0 ? h('span', { className: 'tbp-badge-n' }, activeFilterCount) : null) : null,
           h('div', { id: 'tbp-controls', className: 'tbp-controls', hidden: !showTools },
-            isMobileFocus && (attentionCount > 0 || attentionOnly) ? h('button', {
-              type: 'button',
-              className: 'tbp-attn-pill',
-              'aria-pressed': attentionOnly && layout !== 'routines',
-              'aria-label': tf('needsAttention', { n: attentionCount }),
-              onClick: () => {
-                if (layout === 'routines') {
-                  setSelectedRoutineId(null)
-                  setLayout('board')
-                  setAttentionOnly(true)
-                } else {
-                  setAttentionOnly(v => !v)
-                }
-              },
-            }, h(StateDot, { state: 'warning', size: 8 }), tf('needsAttentionShort', { n: attentionCount })) : null,
-            isMobileFocus && typeof window !== 'undefined' && typeof window.__DSH_COS__?.openDesk === 'function'
-              ? h(Button, {
-                size: 'sm', variant: 'ghost',
-                icon: h(IconSparkleRegular, { size: 13 }),
-                onClick: () => window.__DSH_COS__.openDesk(
-                  activeDeskObj
-                    ? { deskId: activeDeskObj.id }
-                    : { projectId: projectFilter !== 'all' ? projectFilter : undefined },
-                ),
-              }, activeDeskObj ? activeDeskObj.name : t('openCoS'))
-              : null,
-            isMobileFocus ? boardActions : null,
-            state ? h('span', { className: 'tbp-count-pill' },
-              layout === 'routines'
-                ? (filteredRoutines.length === 1 ? t('routineCountOne') : tf('routinesCount', { n: filteredRoutines.length }))
-                : tf('tasksCount', { n: visibleTasks.length })) : null,
             SegmentedTabs ? h(SegmentedTabs, {
               size: 'sm',
               label: t('layoutLabel'),
@@ -374,68 +402,17 @@ export function registerBoardPage(tb) {
                 if (next !== 'routines') setSelectedRoutineId(null)
               },
             }) : null,
-            !isMobileFocus && layout !== 'routines' ? h('button', {
+            viewOptionsMenu,
+            layout !== 'routines' ? h('button', {
               type: 'button',
               className: 'tbp-btn',
-              'aria-expanded': desktopToolsOpen,
-              'aria-pressed': desktopToolsOpen || groupBy !== 'stage' || subGroupBy !== 'none' || sortBy !== 'manual' || compact,
-              onClick: () => setDesktopToolsOpen(v => !v),
-            }, h(IconSlidersTwoOutlineRegular, { size: 13 }), t('viewOptions')) : null,
-            layout === 'routines'
-              ? h(tb.PortalMenu, {
-                align: 'end',
-                selectedId: routineSort,
-                items: VALID_ROUTINE_SORTS.map(s => ({
-                  key: s, label: t(`routineSort_${s}`), onSelect: () => setRoutineSort(s),
-                })),
-                trigger: ({ toggle }) => h('button', { type: 'button', className: 'tbp-btn', onClick: toggle },
-                  `${t('sortBy')}: ${t(`routineSort_${routineSort}_short`)}`, h(IconChevronDownOutlineRegular, { size: 12 })),
-              })
-              : h(React.Fragment, null,
-                (isMobileFocus || desktopToolsOpen) ? h(React.Fragment, null,
-                  layout !== 'focus' ? h(tb.PortalMenu, {
-                    align: 'end',
-                    selectedId: groupBy,
-                    items: ['stage', 'priority', 'project', 'label'].map(g => ({
-                      key: g, label: t(`group_${g}`), onSelect: () => setGroupBy(g),
-                    })),
-                    trigger: ({ toggle }) => h('button', { type: 'button', className: 'tbp-btn', onClick: toggle },
-                      `${t('groupBy')}: ${t(`group_${groupBy}`)}`, h(IconChevronDownOutlineRegular, { size: 12 })),
-                  }) : null,
-                  layout === 'board' ? h(tb.PortalMenu, {
-                    align: 'end',
-                    selectedId: subGroupBy,
-                    items: swimOptions.map(s => ({
-                      key: s, label: t(`swim_${s}`), onSelect: () => setSubGroupBy(s),
-                    })),
-                    trigger: ({ toggle }) => h('button', { type: 'button', className: 'tbp-btn', onClick: toggle },
-                      t(`swim_${subGroupBy}`), h(IconChevronDownOutlineRegular, { size: 12 })),
-                  }) : null,
-                  h(tb.PortalMenu, {
-                    align: 'end',
-                    selectedId: sortBy,
-                    items: ['manual', 'priority', 'due', 'updated'].map(s => ({
-                      key: s, label: t(`sort_${s}`), onSelect: () => setSortBy(s),
-                    })),
-                    trigger: ({ toggle }) => h('button', { type: 'button', className: 'tbp-btn', onClick: toggle },
-                      `${t('sortBy')}: ${t(`sort_${sortBy}`)}`, h(IconChevronDownOutlineRegular, { size: 12 })),
-                  }),
-                  wrapTip(t(compact ? 'comfortableMode' : 'compactMode'), h('button', {
-                    type: 'button',
-                    className: 'tbp-btn tbp-density-btn',
-                    'aria-pressed': compact,
-                    'aria-label': t('compactMode'),
-                    onClick: () => setCompact(v => !v),
-                  }, h(IconCompact, { size: 14 })))) : null,
-                h('button', {
-                  type: 'button',
-                  className: 'tbp-btn',
-                  'aria-pressed': filterBarOpen || activeFilterCount > 0,
-                  onClick: () => setFilterBarOpen(v => !v),
-                },
-                h(IconSlidersTwoOutlineRegular, { size: 13 }),
-                t('filters'),
-                activeFilterCount > 0 ? h('span', { className: 'tbp-badge-n' }, activeFilterCount) : null)))),
+              'data-board-filter-btn': 'true',
+              'aria-pressed': filterBarOpen || activeFilterCount > 0,
+              onClick: () => setFilterBarOpen(v => !v),
+            },
+            h(IconSlidersTwoOutlineRegular, { size: 13 }),
+            t('filters'),
+            activeFilterCount > 0 ? h('span', { className: 'tbp-badge-n' }, activeFilterCount) : null) : null)),
         showTools && filterBarOpen && layout !== 'routines' ? h('div', { className: 'tbp-filters' },
           cosDesks.length > 1 ? h('div', { className: 'tbp-filter-group' },
             h('span', { className: 'tbp-filter-label' }, t('openCoS')),

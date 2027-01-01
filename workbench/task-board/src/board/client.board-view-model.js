@@ -69,8 +69,11 @@ export function useBoardViewModel(boardState, tb) {
       if (priorityFilter !== 'all' && tk.priority !== priorityFilter) return false
       if (labelFilters.length > 0 && !labelFilters.every(id => tk.labelIds.includes(id))) return false
       if (attentionOnly) {
+        const st = stageById.get(tk.statusId)
+        const isWaiting = Boolean(st && isWaitingStage(st))
         const rt = getTaskRuntime(tk, runtime)
-        if (rt.state !== 'needs_attention' && rt.state !== 'ready') return false
+        const isLiveAttn = Boolean((!st || !isClosedCategory(st.category)) && (rt.state === 'needs_attention' || rt.state === 'ready'))
+        if (!isWaiting && !isLiveAttn) return false
       }
       if (q) {
         const proj = projectById.get(tk.projectId)
@@ -502,8 +505,10 @@ export function useBoardViewModel(boardState, tb) {
       if (priorityFilter !== 'all' && tk.priority !== priorityFilter) { setPriorityFilter('all'); relaxed = true }
       if (labelFilters.length > 0 && !labelFilters.every(id => tk.labelIds.includes(id))) { setLabelFilters([]); relaxed = true }
       if (attentionOnly) {
+        const isWaiting = Boolean(st && isWaitingStage(st))
         const rt = getTaskRuntime(tk, runtime)
-        if (rt.state !== 'needs_attention' && rt.state !== 'ready') { setAttentionOnly(false); relaxed = true }
+        const isLiveAttn = Boolean((!st || !isClosedCategory(st.category)) && (rt.state === 'needs_attention' || rt.state === 'ready'))
+        if (!isWaiting && !isLiveAttn) { setAttentionOnly(false); relaxed = true }
       }
       if (search.trim()) {
         const q = search.trim().toLowerCase()

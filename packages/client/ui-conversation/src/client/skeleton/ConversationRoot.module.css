@@ -1021,6 +1021,150 @@
   display: contents;
 }
 
+/* Single-active arbiter for `conversation.input.dock`: rests as one compact
+   <= 44px strip above the composer card, folding secondary active docks into
+   switchable micro-capsules without unmounting their slot entries. */
+.dockArbiter {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: min(calc(var(--dsh-composer-card-max-width) + 2 * var(--dsh-composer-side-clearance)), 100%);
+  margin: 0 auto;
+  padding: 0 var(--dsh-composer-side-clearance);
+  min-width: 0;
+  max-height: 44px;
+}
+
+.dockArbiter[data-dock-count='0'] {
+  display: none;
+}
+
+.dockArbiter[data-dock-expanded] {
+  flex-direction: column;
+  align-items: stretch;
+  max-height: none;
+}
+
+.dockStage {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-height: 44px;
+  overflow: hidden;
+}
+
+.dockArbiter[data-dock-expanded] > .dockStage {
+  max-height: none;
+  overflow: visible;
+}
+
+/* Override ui-renderer's inline `display: contents` on collapsed slot items. */
+.dockStage [data-slot='conversation.input.dock'] > [data-slot-item][data-dock-collapsed],
+.dockStage [data-dock-collapsed] {
+  display: none !important;
+}
+
+.dockStage [data-slot='conversation.input.dock'] > [data-slot-item][data-dock-state='active'] > * {
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+}
+
+.dockCapsules {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  max-width: 48%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.dockCapsules::-webkit-scrollbar {
+  display: none;
+}
+
+.dockArbiter[data-dock-expanded] > .dockCapsules {
+  order: -1;
+  max-width: 100%;
+  justify-content: flex-end;
+}
+
+.dockCapsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  max-width: 148px;
+  height: 28px;
+  padding: 0 9px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-card-fill));
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-12);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+@media (hover: hover) {
+  .dockCapsule:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    border-color: var(--dsw-alias-border-l3);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.dockCapsule:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+.dockCapsuleDot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-state-business-primary);
+}
+
+.dockCapsule[data-dock-tone='warn'] > .dockCapsuleDot {
+  background: var(--dsw-alias-state-warn-primary);
+}
+
+.dockCapsuleLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dockCapsuleCount {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 480px) {
+  .dockArbiter {
+    gap: 4px;
+  }
+
+  .dockCapsules {
+    max-width: 42%;
+  }
+
+  .dockCapsule {
+    max-width: 112px;
+    padding: 0 7px;
+  }
+}
+
 /* Hero: the composer sits inside the session scroll body; center there so
    the tree seat matches active (sticky footer) without a Root remount. */
 .root[data-phase='hero'] :where(:scope, *) .scrollBody,

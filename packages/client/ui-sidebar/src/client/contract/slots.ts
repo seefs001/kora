@@ -133,6 +133,9 @@ export interface SidebarPanelTrailingOwnerProps {
   active: boolean
 }
 
+/** Navigation display tier for a global panel entry. */
+export type SidebarPanelTier = 'primary' | 'secondary'
+
 /** Serializable metadata for one active global panel list registration. */
 export interface SidebarPanelMetadata {
   /** List id and matching main panel key. */
@@ -141,6 +144,8 @@ export interface SidebarPanelMetadata {
   order: number
   /** Row title and accessible name: resolved label, or the id when omitted. */
   label: string
+  /** Optional navigation tier; secondary panels fold into the More tools drawer unless user-pinned. */
+  tier?: SidebarPanelTier
 }
 
 /** One customizable panel launcher listed in the More menu. */
@@ -273,13 +278,15 @@ export type SidebarRootInjected = {
   }
 }
 
-/** Reactive occupancy share for `sidebar.sections` and panel trailing slots. */
+/** Reactive occupancy share for `sidebar.sections`, panel trailing slots, and secondary panel pins. */
 export type SidebarSectionsInjected = {
   hooks: {
     /** Whether `sidebar.sections` has registrations. */
     sectionEntries: ObservableSnapshot<boolean>
     /** Panel ids that currently have a `sidebar.panellist.trailing` registration. */
     panelTrailingIds: ObservableSnapshot<ReadonlySet<string>>
+    /** Ids of secondary panel launchers explicitly pinned to the primary sidebar by the user. */
+    entryPinned: ObservableSnapshot<readonly string[]>
   }
 }
 

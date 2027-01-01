@@ -1146,7 +1146,14 @@ window.__ModuleLoader__.load({
             ? h(Tooltip, { label: t('menuTip'), side: 'top', portal: true }, btnEl)
             : btnEl
 
-          return h('span', { className: 'dcs-aux-wrap', 'data-composer-auxiliary': '' }, Menu
+          return h('span', {
+            className: 'dcs-aux-wrap',
+            'data-composer-auxiliary': '',
+            'data-input-toolbox-id': 'cheat-sheet',
+            'data-input-toolbox-tier': 'overflow',
+            'data-input-toolbox-label': t('menuBtn'),
+            ...(activeCount > 0 ? { 'data-input-toolbox-badge': String(activeCount) } : {}),
+          }, Menu
             ? h(Menu, {
               open: menuOpen,
               onClose: () => setMenuOpen(false),
@@ -1234,7 +1241,17 @@ window.__ModuleLoader__.load({
             onClick: () => store.openHub({ sessionId }),
           }, h('span', { className: 'dcs-dock-more-lbl' }, t('dockOpenHub')), h(IconChevronRightOutlineRegular, { size: 12 })))
 
-          return h('div', { className: 'dcs-dock', role: 'toolbar', 'aria-label': t('dockAria') },
+          const dockCount = stickyChips.length + oneShotList.length || suggestions.length
+          return h('div', {
+            className: 'dcs-dock',
+            role: 'toolbar',
+            'aria-label': t('dockAria'),
+            'data-input-dock-id': 'cheat-sheet',
+            'data-input-dock-priority': '25',
+            'data-input-dock-label': t('menuBtn'),
+            'data-input-dock-count': String(dockCount),
+            'data-input-dock-tone': 'neutral',
+          },
             h('span', { className: 'dcs-dock-lead', 'aria-hidden': true }, h(IconSkillOutlineRegular, { size: 14 })),
             h('div', { className: 'dcs-dock-scroll' },
               stickyChips.map(chip => {
@@ -1398,13 +1415,21 @@ window.__ModuleLoader__.load({
         }
 
         function SessionPanelActions(props) {
+          useStoreTick()
+          const sessionId = props.sessionId
+          if (!sessionId) return null
+          const state = store.getState()
+          const activity = store.getSessionActivity(sessionId)
+          const stickyNames = effectiveSticky(state, sessionId)
+          const events = activity.data?.events ?? []
+          if (stickyNames.length === 0 && events.length === 0) return null
           const btn = h('button', {
             type: 'button',
             className: 'dcs-sp-head-btn',
             'aria-label': t('sessionOpenHub'),
             onClick: e => {
               e.stopPropagation()
-              store.openHub({ tab: 'session', sessionId: props.sessionId })
+              store.openHub({ tab: 'session', sessionId })
               props.dismissOverlay?.()
             },
           }, h(IconChevronRightOutlineRegular, { size: 14 }))
@@ -1678,7 +1703,7 @@ window.__ModuleLoader__.load({
         }, LazyHubPage))
 
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-          name: 'sidebar.panellist', id: PANEL_ID, order: 42, locale: NS, label: () => t('panel'),
+          name: 'sidebar.panellist', id: PANEL_ID, order: 42, tier: 'secondary', locale: NS, label: () => t('panel'),
         }, ({ size }) => h(IconSkillOutlineRegular, { size: size ?? 16 })))
 
         ctx.effect(() => {
@@ -1739,10 +1764,11 @@ window.__ModuleLoader__.load({
 @media(max-width:768px){.dcs-trigger.dcs-trigger{width:auto;padding:0 8px}.dcs-dock{background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-base))}.dcs-dock-more-lbl{display:none}}
 @container (max-width:460px){.dcs-trigger.dcs-trigger{width:auto;padding:0 8px}.dcs-dock-more-lbl{display:none}}
 @media(pointer:coarse){.dcs-trigger.dcs-trigger{width:auto;height:auto;min-height:32px;min-width:32px}.dcs-dock{padding:4px 8px;background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-base))}.dcs-chip{min-height:28px;padding:0 9px}.dcs-dock-more{min-height:32px;min-width:32px;justify-content:center}.dcs-sp-act{opacity:1;min-width:36px;min-height:36px}}
-.dcs-sp{display:flex;flex-direction:column;gap:2px}
-.dcs-sp-list{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:1px}
-.dcs-sp-item{display:flex;align-items:center;gap:4px;border-radius:var(--dsw-radius-sm,8px);min-width:0}
-.dcs-sp-row{flex:1 1 auto;min-width:0;display:grid;grid-template-columns:16px minmax(0,1fr);align-items:start;column-gap:8px;padding:5px 6px;border:0;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;text-align:left;cursor:pointer}
+.dcs-sp{display:flex;flex-direction:column;gap:2px;min-width:0;max-width:100%}
+.dcs-sp-list{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:1px;min-width:0;max-width:100%}
+.dcs-sp-item{display:flex;align-items:center;gap:4px;border-radius:var(--dsw-radius-sm,8px);min-width:0;max-width:100%;overflow:hidden}
+.dcs-sp-item>:first-child{flex:1 1 auto;min-width:0}
+.dcs-sp-row{flex:1 1 auto;width:100%;min-width:0;display:grid;grid-template-columns:16px minmax(0,1fr);align-items:start;column-gap:8px;padding:5px 6px;border:0;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;text-align:left;cursor:pointer}
 .dcs-sp-icon{width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;margin-top:2px}
 .dcs-sp-dot{width:7px;height:7px;border-radius:50%;corner-shape:round;background:var(--dsw-alias-label-tertiary)}
 .dcs-sp-dot.is-sticky{background:var(--dsw-alias-state-business-primary)}
@@ -1752,9 +1778,9 @@ window.__ModuleLoader__.load({
 .dcs-sp-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--ds-font-family-code,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:12.5px;font-weight:500;line-height:18px;color:var(--dsw-alias-label-primary)}
 .dcs-sp-detail{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-secondary)}
 .dcs-sp-act{flex:none;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;margin-right:4px;border:0;border-radius:var(--dsw-radius-xs,6px);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;opacity:0;transition:opacity .12s,background-color .12s,color .12s}
-.dcs-sp-fold{align-self:flex-start;margin:2px 0 0 24px;padding:2px 6px;border:0;border-radius:var(--dsw-radius-xs,6px);background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:11.5px;cursor:pointer}
+.dcs-sp-fold{align-self:flex-start;max-width:calc(100% - 24px);margin:2px 0 0 24px;padding:2px 6px;border:0;border-radius:var(--dsw-radius-xs,6px);background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
 .dcs-sp-head-btn{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border:0;border-radius:var(--dsw-radius-xs,6px);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}
-.dcs-sp-tip{display:flex;flex-direction:column;gap:4px;min-width:0;max-width:260px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary)}
+.dcs-sp-tip{display:flex;flex-direction:column;gap:4px;min-width:0;max-width:100%;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary)}
 .dcs-sp-tip-name{font-family:var(--ds-font-family-code,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
 .dcs-sp-tip-desc{color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
 .dcs-page-msg{padding:40px 24px;text-align:center;color:var(--dsw-alias-label-secondary);font-size:13px}

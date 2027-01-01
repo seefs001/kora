@@ -71,6 +71,7 @@
   );
   /* Stops above the composer stack, whose seat fades and takes presses across the body's full width. */
   max-height: calc(var(--dsh-conversation-viewport-height, 100dvh) - var(--dsh-composer-height, 152px) - 24px);
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   /* The bar has a place of its own: the content keeps its width whether or not
@@ -152,6 +153,7 @@
 .section {
   position: relative;
   min-width: 0;
+  overflow-x: clip;
   padding: 4px 0 6px;
   /* What its drag handle offers: nothing, unless the reader can move the section (see the rule before `.titleHeading`). */
   --section-grip-cursor: auto;
@@ -162,6 +164,7 @@
 
 .body {
   min-width: 0;
+  overflow-x: clip;
 }
 
 .section[data-section-collapsed] > .body {
@@ -206,6 +209,7 @@
    A shared section forwards its row outlet as its only element. An
    activity-backed section mounts only while non-empty and marks its list
    with `data-session-panel-activities`. */
+.section[data-section-empty],
 .section:not(:has(> .body > [data-session-panel-activities])):not(:has(> .body > [data-slot] > :not([data-slot-item]:empty))),
 .section:has(> .body > [data-slot] > * > [data-slot]:only-child:empty),
 .section:has(> .body > [data-slot] > * > [data-slot]:only-child > [data-slot-item]:empty):not(:has(> .body > [data-slot] > * > [data-slot] > :not([data-slot-item]:empty))) {
@@ -231,8 +235,10 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   min-height: 24px;
   padding: 0 6px;
+  overflow: hidden;
   border-radius: var(--dsw-radius-sm);
   --section-fold-opacity: 0;
 }
@@ -489,8 +495,10 @@
   gap: 8px;
   box-sizing: border-box;
   min-width: 0;
+  max-width: 100%;
   min-height: 28px;
   padding: 0 6px;
+  overflow: hidden;
   border-radius: var(--dsw-radius-sm);
   color: var(--dsw-alias-label-primary);
   font: var(--dsw-font-xs-13);

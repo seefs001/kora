@@ -315,8 +315,22 @@ export function QueueDock({
     )
     : null
 
+  const dockCount = rowCount > 0 ? rowCount : combinableSteering.length
+  const dockLabel = rowCount > 0
+    ? t('queue.count', { n: rowCount })
+    : t('queue.steeringCount', { n: combinableSteering.length })
+
   return (
-    <div className={css.dock} data-queue-dock="">
+    <div
+      className={css.dock}
+      data-queue-dock=""
+      data-input-dock-id="queue"
+      data-input-dock-priority="75"
+      data-input-dock-label={dockLabel}
+      data-input-dock-count={String(dockCount)}
+      data-input-dock-tone="warn"
+      data-input-dock-expanded={listVisible && (rowCount > 1 || canCombineSteering) ? '' : undefined}
+    >
       <div className={css.panel}>
         {canCombineSteering && (
           <div className={css.steeringBar}>

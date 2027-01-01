@@ -21,6 +21,144 @@ import css from './SessionPanel.module.css'
 
 const EMPTY_ITEMS: readonly SessionPanelActivityItem[] = []
 
+function isSlotOutletEmpty(outlet: Element): boolean {
+  for (const child of Array.from(outlet.childNodes)) {
+    if (child.nodeType === 3) {
+      if ((child.nodeValue ?? '').trim() !== '') return false
+      continue
+    }
+    if (!(child instanceof Element)) continue
+    if (child.hasAttribute('data-slot-error')) return false
+    if (!child.hasAttribute('data-slot-item')) {
+      if (!child.hasAttribute('data-session-panel-empty')) return false
+      continue
+    }
+    if (child.childNodes.length === 0) continue
+    let hasNonEmptyText = false
+    const elements: Element[] = []
+    for (const inner of Array.from(child.childNodes)) {
+      if (inner.nodeType === 3 && (inner.nodeValue ?? '').trim() !== '') {
+        hasNonEmptyText = true
+      } else if (inner instanceof Element) {
+        elements.push(inner)
+      }
+    }
+    if (hasNonEmptyText) return false
+    if (elements.length === 0) continue
+    if (elements.length === 1 && elements[0]?.hasAttribute('data-slot')) {
+      if (!isSlotOutletEmpty(elements[0])) return false
+      continue
+    }
+    if (elements.every(el => el.hasAttribute('data-session-panel-empty'))) continue
+    return false
+  }
+  return true
+}
+
+function isSlotBodyEmpty(body: HTMLElement): boolean {
+  if (body.childNodes.length === 0) return true
+  const outlet = body.querySelector(':scope > [data-slot]')
+  if (outlet !== null) return isSlotOutletEmpty(outlet)
+  let hasNonEmptyText = false
+  const elements: Element[] = []
+  for (const child of Array.from(body.childNodes)) {
+    if (child.nodeType === 3 && (child.nodeValue ?? '').trim() !== '') {
+      hasNonEmptyText = true
+    } else if (child instanceof Element) {
+      elements.push(child)
+    }
+  }
+  if (hasNonEmptyText) return false
+  if (elements.length === 0) return true
+  return elements.every(el => el.hasAttribute('data-session-panel-empty'))
+}
+
+interface SlotSectionItemProps {
+  readonly section: { readonly id: string; readonly label: string }
+  readonly titleId: string
+  readonly sectionCollapsed: boolean
+  readonly onToggleCollapsed: (id: string) => void
+  readonly dragged: boolean
+  readonly dropTarget: DropTarget['placement'] | undefined
+  readonly sectionDragProps: ReturnType<ReturnType<typeof useSectionReorder>['section']>
+  readonly gripDragProps: ReturnType<ReturnType<typeof useSectionReorder>['grip']>
+  readonly actions: ReactNode
+  readonly children: ReactNode
+}
+
+function SlotSectionItem({
+  section, titleId, sectionCollapsed, onToggleCollapsed, dragged, dropTarget,
+  sectionDragProps, gripDragProps, actions, children,
+}: SlotSectionItemProps): ReactNode {
+  const bodyRef = useRef<HTMLDivElement | null>(null)
+  const [empty, setEmpty] = useState(false)
+
+  useLayoutEffect(() => {
+    const body = bodyRef.current
+    if (body === null) return
+    const measure = (): void => {
+      const next = isSlotBodyEmpty(body)
+      setEmpty(prev => (prev === next ? prev : next))
+    }
+    const observer = new MutationObserver(measure)
+    observer.observe(body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['data-session-panel-empty'],
+    })
+    measure()
+    return () => { observer.disconnect() }
+  }, [section.id])
+
+  return (
+    <section
+      className={css.section}
+      aria-labelledby={empty ? undefined : titleId}
+      hidden={empty}
+      data-session-panel-section={section.id}
+      data-section-empty={empty ? '' : undefined}
+      data-section-collapsed={sectionCollapsed ? '' : undefined}
+      data-dragging={dragged ? '' : undefined}
+      data-drop-target={dropTarget}
+      {...sectionDragProps}
+    >
+      {!empty && (
+        <div className={css.head}>
+          <h2 id={titleId} className={css.titleHeading}>
+            <button
+              type="button"
+              className={css.headToggle}
+              data-section-collapse=""
+              aria-expanded={!sectionCollapsed}
+              onClick={() => { onToggleCollapsed(section.id) }}
+            >
+              <span className={css.title} title={section.label}>{section.label}</span>
+            </button>
+          </h2>
+          <span className={css.headFoldIcon} aria-hidden="true" data-section-fold-icon="">
+            {sectionCollapsed
+              ? <IconChevronRightOutlineRegular size={14} />
+              : <IconChevronDownOutlineRegular size={14} />}
+          </span>
+          <div className={css.actions}>
+            {actions}
+          </div>
+          {section.id !== ENVIRONMENT_SECTION_ID && (
+            <span className={css.grip} aria-hidden="true" data-session-panel-grip="" {...gripDragProps}>
+              <IconDragHandleOutlineRegular size={14} />
+            </span>
+          )}
+        </div>
+      )}
+      <div ref={bodyRef} className={css.body} hidden={sectionCollapsed || empty}>
+        {children}
+      </div>
+    </section>
+  )
+}
+
 /** Maximum total items across all activity sections before sections fold past five active rows. */
 const ACTIVITY_PANEL_FOLD_THRESHOLD = 10
 
@@ -373,9 +511,27 @@ export function SessionPanel({
           )}
           {sections.map((section) => {
             const titleId = `${panelElementId(sessionId)}-${section.id}`
-            const items = section.kind === 'activity' ? (itemsByActivity?.get(section.id) ?? EMPTY_ITEMS) : EMPTY_ITEMS
-            if (section.kind === 'activity' && items.length === 0) return null
             const sectionCollapsed = collapsedSections[section.id] === true
+            if (section.kind !== 'activity') {
+              return (
+                <SlotSectionItem
+                  key={section.id}
+                  section={section}
+                  titleId={titleId}
+                  sectionCollapsed={sectionCollapsed}
+                  onToggleCollapsed={toggleSectionCollapsed}
+                  dragged={reorder.dragged === section.id}
+                  dropTarget={reorder.target?.id === section.id ? reorder.target.placement : undefined}
+                  sectionDragProps={reorder.section(section.id)}
+                  gripDragProps={reorder.grip(section.id)}
+                  actions={renderSlot('conversation.session.panel.section.actions', {}, { entryKey: section.id })}
+                >
+                  {renderSlot('conversation.session.panel.section', owner, { only: section.id })}
+                </SlotSectionItem>
+              )
+            }
+            const items = itemsByActivity?.get(section.id) ?? EMPTY_ITEMS
+            if (items.length === 0) return null
             return (
               <section
                 key={section.id}
@@ -399,14 +555,12 @@ export function SessionPanel({
                       <span className={css.title} title={section.label}>{section.label}</span>
                     </button>
                   </h2>
-                  {section.kind === 'activity' && (
-                    <span className={css.badges} data-activity-badges="">
-                      <span className={`${css.badge} ${css.badgeTotal}`} data-activity-badge="total">
-                        <span aria-hidden="true">{items.length}</span>
-                        <span className={css.srOnly}>{t('activity.badge.total', { count: items.length })}</span>
-                      </span>
+                  <span className={css.badges} data-activity-badges="">
+                    <span className={`${css.badge} ${css.badgeTotal}`} data-activity-badge="total">
+                      <span aria-hidden="true">{items.length}</span>
+                      <span className={css.srOnly}>{t('activity.badge.total', { count: items.length })}</span>
                     </span>
-                  )}
+                  </span>
                   <span className={css.headFoldIcon} aria-hidden="true" data-section-fold-icon="">
                     {sectionCollapsed
                       ? <IconChevronRightOutlineRegular size={14} />
@@ -422,23 +576,19 @@ export function SessionPanel({
                   )}
                 </div>
                 <div className={css.body} hidden={sectionCollapsed}>
-                  {section.kind === 'activity'
-                    ? (
-                      <ActivitySection
-                        activityId={section.id}
-                        sectionTitle={section.label}
-                        items={items}
-                        dismissOverlay={owner.dismissOverlay}
-                        canHover={canHover}
-                        fold={autoCollapsed.has(section.id)}
-                        expanded={expandedSections[section.id] ?? false}
-                        onExpandedChange={setSectionExpanded}
-                        renderSlot={renderSlot}
-                        useContextMenu={useContextMenu}
-                        t={t}
-                      />
-                    )
-                    : renderSlot('conversation.session.panel.section', owner, { only: section.id })}
+                  <ActivitySection
+                    activityId={section.id}
+                    sectionTitle={section.label}
+                    items={items}
+                    dismissOverlay={owner.dismissOverlay}
+                    canHover={canHover}
+                    fold={autoCollapsed.has(section.id)}
+                    expanded={expandedSections[section.id] ?? false}
+                    onExpandedChange={setSectionExpanded}
+                    renderSlot={renderSlot}
+                    useContextMenu={useContextMenu}
+                    t={t}
+                  />
                 </div>
               </section>
             )

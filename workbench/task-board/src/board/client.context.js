@@ -240,8 +240,8 @@ export function registerBoardContext(tb) {
   const BUILTIN_STAGE_ZH = {
     'Todo': '待办',
     'In Progress': '进行中',
-    'Needs Me': '待我处理',
-    'Review': '待评审',
+    'Needs Me': '等你处理',
+    'Review': '待确认',
     'Done': '已完成',
     'Cancelled': '已取消',
     'Canceled': '已取消',
@@ -1045,9 +1045,11 @@ export function registerBoardContext(tb) {
 
   function PortalMenu({ trigger, items, align = 'start', selectedId }) {
     const [open, setOpen] = React.useState(false)
-    const normalized = items.filter(Boolean).map((item, idx) => (item === '-'
-      ? { type: 'separator', id: `sep-${idx}` }
-      : { id: String(item.key ?? item.label), label: item.label, icon: item.icon, danger: item.danger, disabled: item.disabled }))
+    const normalized = items.filter(Boolean).map((item, idx) => {
+      if (item === '-' || item.type === 'separator') return { type: 'separator', id: String(item?.key ?? `sep-${idx}`) }
+      if (item.type === 'label') return { type: 'label', id: String(item.key ?? `lbl-${idx}`), text: String(item.text ?? item.label ?? '') }
+      return { id: String(item.key ?? item.label), label: item.label, icon: item.icon, danger: item.danger, disabled: item.disabled }
+    })
     return h(Menu, {
       open,
       onClose: () => setOpen(false),

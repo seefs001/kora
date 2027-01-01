@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
       title: '事件路由',
       quiet: '专注降噪',
       freeze: '暂停派单',
-      alerts: '待处理',
+      alerts: '等你处理',
       whPaused: '异常暂停',
       badgeQuiet: '专注',
       badgeFreeze: '暂停',
@@ -613,6 +613,36 @@ window.__ModuleLoader__.load({
           )
           const [focused, setFocused] = React.useState(() => typeof document === 'undefined' ? true : document.hasFocus?.() !== false)
           const [, setChunkTick] = React.useState(0)
+          const cosRevRef = React.useRef(0)
+          const cosTick = React.useSyncExternalStore(
+            React.useCallback(fn => {
+              const w = typeof window !== 'undefined' && window
+              if (!w) return () => {}
+              const bump = () => { cosRevRef.current += 1; fn() }
+              let unsub = null
+              const attach = () => {
+                if (!unsub && typeof w.__DSH_COS__?.subscribe === 'function') {
+                  unsub = w.__DSH_COS__.subscribe(bump)
+                }
+              }
+              attach()
+              let hooks = null
+              const onReady = () => { attach(); bump() }
+              if (!unsub) {
+                hooks = globalThis.__DSH_COS_READY_HOOKS__ instanceof Set
+                  ? globalThis.__DSH_COS_READY_HOOKS__
+                  : (globalThis.__DSH_COS_READY_HOOKS__ = new Set())
+                hooks.add(onReady)
+              }
+              return () => {
+                unsub?.()
+                unsub = null
+                hooks?.delete(onReady)
+              }
+            }, []),
+            () => cosRevRef.current,
+            () => 0,
+          )
 
           React.useEffect(() => {
             if (typeof window === 'undefined' || typeof document === 'undefined') return undefined
@@ -678,17 +708,49 @@ window.__ModuleLoader__.load({
 
           const visibleNotices = React.useMemo(() => {
             if (!Array.isArray(nSnap.items) || nSnap.items.length === 0) return []
+            const cosBus = typeof window !== 'undefined' ? window.__DSH_COS__ : null
+            if (typeof noticeMod?.filterNoticesForActiveSeat === 'function') {
+              return noticeMod.filterNoticesForActiveSeat(nSnap.items, {
+                activePanelId: activePanelId ?? null,
+                activeSessionId: activeSessionId ?? null,
+                focused,
+                cosBus,
+              })
+            }
+            const activeCosSeat = Boolean(activePanelId === null && activeSessionId && cosBus?.isActiveSession?.(activeSessionId))
+            const activeDeskId = activeCosSeat && typeof cosBus?.getActiveDeskId === 'function'
+              ? cosBus.getActiveDeskId(activeSessionId)
+              : null
             return nSnap.items.filter(item => {
-              if (!item || item.forceShow) return true
-              if (item.severity === 'critical' && (item.type === 'grok.act.approval_required' || item.type === 'owner.notice' || item.type.startsWith('router.'))) {
+              if (!item) return false
+              if (item.forceShow) return true
+              const ref = item.entityRef && typeof item.entityRef === 'object' ? item.entityRef : {}
+              const type = typeof item.type === 'string' ? item.type : ''
+              const isOtherDesk = Boolean(
+                activeDeskId && (
+                  (ref.deskId && ref.deskId !== activeDeskId)
+                  || (ref.kind === 'desk' && ref.id && ref.id !== activeDeskId)
+                ),
+              )
+              const isCrossSessionCritical = item.severity === 'critical' && (
+                isOtherDesk
+                || (Boolean(ref.sessionId) && activeSessionId && ref.sessionId !== activeSessionId)
+                || ((type === 'grok.act.approval_required' || type.startsWith('router.')) && ref.sessionId !== activeSessionId)
+              )
+              if (isCrossSessionCritical) return true
+              if (activeCosSeat && !isOtherDesk && typeof cosBus?.isNoticeHandledByActiveSeat === 'function'
+                && cosBus.isNoticeHandledByActiveSeat(activeSessionId, item)) {
+                return false
+              }
+              if (item.severity === 'critical' && (type === 'grok.act.approval_required' || type === 'owner.notice' || type.startsWith('router.'))) {
                 return true
               }
-              if (focused && activePanelId === null && activeSessionId && item.entityRef?.sessionId === activeSessionId) {
+              if (focused && activePanelId === null && activeSessionId && ref.sessionId === activeSessionId) {
                 return false
               }
               return true
             })
-          }, [nSnap.items, focused, activePanelId, activeSessionId])
+          }, [nSnap.items, focused, activePanelId, activeSessionId, cosTick])
 
           const needDock = visibleNotices.length > 0
           React.useEffect(() => {
@@ -707,6 +769,8 @@ window.__ModuleLoader__.load({
             mode: nSnap.mode,
             quietHoursActive: nSnap.quietHoursActive,
             activePanelId,
+            activeSessionId,
+            focused,
             locale: loc?.active || 'en',
             onAction: noticeStore.act,
             ctx,
@@ -726,6 +790,7 @@ window.__ModuleLoader__.load({
           name: 'sidebar.panellist',
           id: PANEL_ID,
           order: 44,
+          tier: 'secondary',
           locale: NS,
           label: () => t('panel'),
         }, ({ size }) => h(IconRouter, { size: size ?? 16 })))

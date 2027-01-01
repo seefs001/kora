@@ -1793,7 +1793,7 @@ window.__ModuleLoader__.load({
           return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.45, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
             h('path', { d: 'M8.5 3v4.5M15.5 3v4.5M5.5 7.5h13v3a6.5 6.5 0 0 1-13 0zM12 17v4' }))
         }
-        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: NS, order: 46, locale: NS, label: () => t('panel') }, Icon))
+        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: NS, order: 46, tier: 'secondary', locale: NS, label: () => t('panel') }, Icon))
 
         ctx.inject?.(['chatToolHighlights'], scope => {
           const reg = scope.chatToolHighlights

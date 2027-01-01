@@ -67,7 +67,17 @@ export function TodoPanel({ todos, t }: TodoPanelProps) {
   if (todos.length === 0) return null
 
   return (
-    <section className={css.root} data-testid="todo-panel" aria-label={t('todo.title')}>
+    <section
+      className={css.root}
+      data-testid="todo-panel"
+      aria-label={t('todo.title')}
+      data-input-dock-id="todo"
+      data-input-dock-priority="45"
+      data-input-dock-label={t('todo.title')}
+      data-input-dock-count={String(todos.length)}
+      data-input-dock-tone="neutral"
+      data-input-dock-expanded={!collapsed ? '' : undefined}
+    >
       <div className={css.body}>
         <button
           type="button"

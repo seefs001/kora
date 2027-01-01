@@ -3,6 +3,7 @@
 .root {
   position: relative;
   display: block;
+  min-width: 0;
 }
 
 /* The preview remains hit-testable so pointer entry cancels the grace close. */
@@ -11,6 +12,7 @@
   z-index: 100;
   box-sizing: border-box;
   width: 244px;
+  max-width: calc(100vw - 16px);
   padding: 12px 16px;
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-alias-hovercard-bg);
@@ -153,12 +155,21 @@
 .media {
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+  width: var(--dsh-hover-card-inline-width, 300px);
   overflow: auto;
   padding: 8px;
   border: 0;
   color: var(--dsw-alias-label-primary);
   background: var(--dsw-specific-menu);
   backdrop-filter: var(--dsw-menu-backdrop-filter);
+  box-shadow: var(--dsw-elevation-panel);
+}
+
+/* Theme-following inline hover card surface (e.g. rich link previews). */
+.media.surfaceTheme {
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  backdrop-filter: none;
   box-shadow: var(--dsw-elevation-panel);
 }
 

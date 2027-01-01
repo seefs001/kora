@@ -747,12 +747,24 @@ window.__ModuleLoader__.load({
     function computeHoverStyle(rect) {
       if (typeof window === 'undefined' || !rect) return { top: 60, left: 16 }
       const vw = window.innerWidth || 800
+      const vh = window.innerHeight || 600
       const maxW = Math.min(320, vw - 24)
       const left = Math.max(12, Math.min(vw - maxW - 12, Math.round(rect.left)))
-      if (rect.top >= 110) {
-        return { top: Math.round(rect.top - 8), left, transform: 'translateY(-100%)' }
+      const above = Math.max(0, Math.round(rect.top - 16))
+      const below = Math.max(0, Math.round(vh - rect.bottom - 16))
+      if (above >= 180 || above >= below) {
+        return {
+          top: Math.max(12, Math.round(rect.top - 8)),
+          left,
+          maxHeight: Math.max(72, Math.min(240, above)),
+          transform: 'translateY(-100%)',
+        }
       }
-      return { top: Math.round(rect.bottom + 8), left }
+      return {
+        top: Math.min(vh - 84, Math.round(rect.bottom + 8)),
+        left,
+        maxHeight: Math.max(72, Math.min(240, below)),
+      }
     }
 
     function buildForgeMap(items, targetSource) {
@@ -1495,7 +1507,17 @@ window.__ModuleLoader__.load({
                 Portal,
               })
               : null,
-            h('div', { ref: dockRef, className: 'dann-dock', 'data-dann-ui': '' },
+            h('div', {
+              ref: dockRef,
+              className: 'dann-dock',
+              'data-dann-ui': '',
+              'data-input-dock-id': 'annotations',
+              'data-input-dock-priority': '85',
+              'data-input-dock-label': t('title'),
+              'data-input-dock-count': String(drafts.length),
+              'data-input-dock-tone': 'warn',
+              ...(expanded && !single ? { 'data-input-dock-expanded': '' } : {}),
+            },
               h('div', { className: 'dann-dock-panel' },
                 single
                   ? h('div', { className: 'dann-dock-bar' },
@@ -1882,7 +1904,7 @@ window.__ModuleLoader__.load({
 
 .dann-dock{container-type:inline-size;box-sizing:border-box;flex:none;width:calc(100% - var(--dsh-composer-side-clearance,0px) * 2 - var(--dsh-composer-dock-inset,0px) * 2);max-width:calc(var(--dsh-composer-card-max-width,760px) - var(--dsh-composer-dock-inset,0px) * 2);margin:0 auto;padding:0 var(--dsh-composer-dock-inset,0px)}
 .dann-dock-panel{position:relative;overflow:hidden;width:100%;border:0;border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-card-fill));--dsw-elevation-stroke-color:var(--dsw-alias-border-l2);box-shadow:var(--dsw-elevation-soft);color:var(--dsw-alias-label-primary);font:var(--dsw-font-xs-13);font-family:Inter,var(--dsw-font-family);--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2)}
-.dann-dock-bar{box-sizing:border-box;display:flex;align-items:center;gap:8px;min-height:36px;padding:4px 8px 4px 12px}
+.dann-dock-bar{box-sizing:border-box;display:flex;align-items:center;gap:8px;min-height:34px;max-height:40px;padding:3px 8px 3px 12px}
 .dann-dock-header-btn{display:flex;align-items:center;gap:8px;flex:1 1 auto;min-width:0;padding:2px 0;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-weight:500;font-variant-numeric:tabular-nums;text-align:left;cursor:pointer;overflow:hidden;white-space:nowrap}
 .dann-dock-header-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
 .dann-summary{white-space:normal;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}

@@ -389,11 +389,14 @@ window.__ModuleLoader__.load({
       const anchor = node.anchor ?? node.trigger
       const content = node.content ?? node.body
       if (anchor == null || content == null) return null
-      const anchorEl = typeof anchor === 'string'
+      const isInlineAnchor = typeof anchor === 'string'
+      const anchorEl = isInlineAnchor
         ? h('span', { className: 'dsh-ui-hover-anchor' }, anchor)
         : renderChild(anchor)
       if (!HoverCard) return anchorEl
       return h(HoverCard, {
+        inline: isInlineAnchor,
+        fitContent: isInlineAnchor,
         anchor: anchorEl,
         surface: 'theme',
         content: h('div', { className: 'dsh-ui-hover-body' }, renderChild(content)),
@@ -1087,7 +1090,9 @@ window.__ModuleLoader__.load({
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-width: 320px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   color: var(--dsw-alias-label-primary);
 }
 .dsh-ui-pre {

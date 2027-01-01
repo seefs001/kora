@@ -18,7 +18,7 @@ import { en, ja, es, fr, de, ru, pt, zh, type SidebarKey } from './locales.ts'
 
 export type {
   SidebarBrandMarkOwnerProps, SidebarBrandNameOwnerProps, SidebarFooterActionOwnerProps,
-  SidebarPanelActionEntry, SidebarPanelActionsOwnerProps, SidebarPanelIconOwnerProps, SidebarPanelMetadata,
+  SidebarPanelActionEntry, SidebarPanelActionsOwnerProps, SidebarPanelIconOwnerProps, SidebarPanelMetadata, SidebarPanelTier,
   SidebarRootComponentProps, SidebarRootInjected, SidebarSectionEntryOwnerProps, SidebarSectionOwnerProps,
   SidebarSectionsInjected, SidebarSessionActionOwnerProps,
   SidebarSettingsOwnerProps, SectionScroller, SidebarSectionHookContext, SidebarSectionInjected, UseSectionScroller,
@@ -58,12 +58,21 @@ export function apply(ctx: ClientContext): void {
     const next = ctx.slots.entriesOfSlot('sidebar.panellist').map(({ options }) => {
       // The list registration requires an id; StoredEntry erases the slot kind.
       const id = options.id as MainPanelId
-      return { id, order: options.order ?? 0, label: resolveSlotLabel(options.label) ?? id }
+      const tier = options.tier === 'primary' || options.tier === 'secondary' ? options.tier : undefined
+      return {
+        id,
+        order: options.order ?? 0,
+        label: resolveSlotLabel(options.label) ?? id,
+        ...(tier !== undefined ? { tier } : {}),
+      }
     }).sort((a, b) => a.order - b.order)
     const previous = panels.getSnapshot()
     if (previous.length === next.length && previous.every((panel, index) => {
       const candidate = next[index] as SidebarPanelMetadata
-      return panel.id === candidate.id && panel.order === candidate.order && panel.label === candidate.label
+      return panel.id === candidate.id
+        && panel.order === candidate.order
+        && panel.label === candidate.label
+        && panel.tier === candidate.tier
     })) return
     panels.set(next)
   }
@@ -97,8 +106,19 @@ export function apply(ctx: ClientContext): void {
     startSession: (workspaceId) => { workspaceNavigation.startSession(workspaceId) },
     toggleSidebar: () => { ctx.layout.toggleSidebar() },
     selectPanel: (id) => { ctx.layout.selectPanel(id) },
-    setPinned: panelPins.setPinned,
-    hooks: { panels, shortcuts: ctx.shortcuts.catalog, entryPins: panelPins.unpinned, entryActions, sectionEntries, panelTrailingIds },
+    setPinned: (id, pinned) => {
+      const panel = panels.getSnapshot().find(entry => entry.id === id)
+      panelPins.setPinned(id, pinned, panel?.tier !== 'secondary')
+    },
+    hooks: {
+      panels,
+      shortcuts: ctx.shortcuts.catalog,
+      entryPins: panelPins.unpinned,
+      entryPinned: panelPins.pinned,
+      entryActions,
+      sectionEntries,
+      panelTrailingIds,
+    },
   })
   ctx.slots.inject('sidebar', function* () {
     yield ctx.slots.registerFactory({

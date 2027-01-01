@@ -924,7 +924,12 @@ window.__ModuleLoader__.load({
           const anchor = Tooltip
             ? h(Tooltip, { label: title, side: 'top', delayMs: 400, disabled: open, portal: true }, trigger)
             : trigger
-          return h(Menu, {
+          return h('span', {
+            className: 'rl-toolbox-seat',
+            'data-input-toolbox-id': 'roles',
+            'data-input-toolbox-tier': 'secondary',
+            'data-input-toolbox-label': role.name,
+          }, h(Menu, {
             open,
             anchor,
             className: 'rl-chip-wrap',
@@ -942,7 +947,7 @@ window.__ModuleLoader__.load({
               if (id === CLEAR_ID) { void select(null); return }
               void select(id)
             },
-          }, failure ? h('p', { className: 'rl-pop-err', role: 'alert' }, failure) : null)
+          }, failure ? h('p', { className: 'rl-pop-err', role: 'alert' }, failure) : null))
         }
 
         ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
@@ -1005,7 +1010,7 @@ window.__ModuleLoader__.load({
 
         ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID, locale: NS }, LazyRolesPage))
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-          name: 'sidebar.panellist', id: PANEL_ID, order: 40, locale: NS, label: () => t('panel'),
+          name: 'sidebar.panellist', id: PANEL_ID, order: 40, tier: 'secondary', locale: NS, label: () => t('panel'),
         }, IconRoles))
 
         function ConfigLink() {

@@ -372,11 +372,132 @@
    Read-only; both gaps settled on 12 so the pill chips read as separate
    controls without drifting from the + control. */
 .tools {
-  gap: 12px;
+  gap: 8px;
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  min-width: 0;
 }
 
 .modes {
-  gap: 12px;
+  gap: 8px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+/* Override ui-renderer's inline `display: contents` on items folded into the unified toolbox. */
+.tools [data-slot='conversation.input.left'] > [data-slot-item][data-toolbox-hidden],
+.tools [data-toolbox-hidden] {
+  display: none !important;
+}
+
+.toolboxWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.toolboxTrigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 7px;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.toolboxTrigger[aria-expanded='true'] {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+@media (hover: hover) {
+  .toolboxTrigger:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.toolboxTrigger:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+.toolboxBadge {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.toolboxMenu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 156px;
+  max-width: 240px;
+  padding: 4px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-panel);
+}
+
+.toolboxItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  line-height: 18px;
+  text-align: start;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .toolboxItem:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.toolboxItem:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
+}
+
+.toolboxItemLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toolboxItemBadge {
+  flex: none;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-tertiary);
 }
 
 .trailing {
@@ -390,37 +511,41 @@
   gap: 12px;
 }
 
-/* Compact spacing preserves room for the fixed-width controls in narrow cards. */
+/* Compact spacing preserves room for the fixed-width controls in narrow cards
+   without wrapping `.tools` onto a second line (zero wrap overflow at 390px). */
 @container (max-width: 560px) {
   .tools,
   .modes,
   .trailing {
-    gap: 8px;
+    gap: 6px;
   }
 
   .tools,
   .trailing,
   .standardControls {
     max-width: 100%;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
   }
 }
 
 @container (max-width: 460px) {
   .row {
-    gap: 6px 8px;
+    flex-wrap: nowrap;
+    gap: 4px 6px;
   }
 
   .tools,
   .modes,
   .trailing {
-    gap: 6px;
+    gap: 4px;
+    flex-wrap: nowrap;
   }
 }
 
 @media (max-width: 480px) {
   .row {
-    gap: 6px 8px;
+    flex-wrap: nowrap;
+    gap: 4px 6px;
   }
 }
 
