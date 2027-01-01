@@ -132,7 +132,7 @@ export { JsonBlock } from './markdown/JsonBlock.tsx'
 export { MarkdownDelegateProvider, useMarkdownDelegate } from './markdown/MarkdownDelegate.tsx'
 export type {
   MarkdownDelegate, MarkdownDelegateFenceInfo, MarkdownDelegateInlineInfo, MarkdownDelegateInlineSource,
-  MarkdownDelegateProviderProps, MarkdownExternalLinkHandler,
+  MarkdownDelegateLinkInfo, MarkdownDelegateProviderProps, MarkdownExternalLinkHandler,
 } from './markdown/MarkdownDelegate.tsx'
 export { DetailDocument, detailDocumentState, useDetailDocumentLabels } from './DetailDocument.tsx'
 export type { DetailDocumentCopy, DetailDocumentLabels, DetailDocumentRead, DetailDocumentState } from './DetailDocument.tsx'

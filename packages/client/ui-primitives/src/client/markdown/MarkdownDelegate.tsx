@@ -50,6 +50,26 @@ export interface MarkdownDelegateInlineInfo {
   readonly streaming: boolean
 }
 
+/** One settled Markdown link or link reference offered to {@link MarkdownDelegate.renderLink}. */
+export interface MarkdownDelegateLinkInfo {
+  /** Sanitized absolute link destination. */
+  readonly href: string
+  /** Authored Markdown destination before URI normalization. */
+  readonly authoredUrl: string
+  /** Plain text extracted from the link's Markdown children. */
+  readonly text: string
+  /** Optional link title attribute authored in Markdown, when present. */
+  readonly title?: string | undefined
+  /** Rendered Markdown children inside the link. */
+  readonly children: ReactNode
+  /** Whether the link wraps only images without visible text. */
+  readonly imageOnly: boolean
+  /** Whether the surrounding document is still streaming. */
+  readonly streaming: boolean
+  /** Default built-in anchor element; return it or `undefined` to keep byte-identical default rendering. */
+  readonly defaultAnchor: ReactNode
+}
+
 /** Navigation capabilities supplied by the nearest Markdown owner. */
 export interface MarkdownDelegate {
   /** Open an object menu without executing its normal activation. */
@@ -87,9 +107,16 @@ export interface MarkdownDelegate {
    * @returns replacement React content, or `undefined` to preserve default rendering.
    */
   readonly renderInline?: ((info: MarkdownDelegateInlineInfo) => ReactNode | undefined) | undefined
+  /**
+   * Render one settled Markdown link or link reference, or return `undefined` to keep the default anchor.
+   * Absent or while streaming, links render unchanged through the built-in anchor.
+   * @param info - sanitized destination, authored URL, label text, rendered children, and `defaultAnchor`.
+   * @returns replacement React content, or `undefined` to preserve default rendering.
+   */
+  readonly renderLink?: ((info: MarkdownDelegateLinkInfo) => ReactNode | undefined) | undefined
 }
 
-const DEFAULT_DELEGATE: MarkdownDelegate = { renderInline: undefined }
+const DEFAULT_DELEGATE: MarkdownDelegate = { renderInline: undefined, renderLink: undefined }
 
 const MarkdownDelegateContext = createContext<MarkdownDelegate>(DEFAULT_DELEGATE)
 
@@ -118,11 +145,12 @@ export function MarkdownDelegateProvider({
   getTriggerProps,
   renderCode,
   renderInline,
+  renderLink,
 }: MarkdownDelegateProviderProps): ReactNode {
   useImperativeHandle(selectionRef, () => ({ readText: rangeToMarkdown }), [])
   const delegate = useMemo(
-    () => ({ openExternalLink, openFile, fileImages, getTriggerProps, renderCode, renderInline }),
-    [openExternalLink, openFile, fileImages, getTriggerProps, renderCode, renderInline],
+    () => ({ openExternalLink, openFile, fileImages, getTriggerProps, renderCode, renderInline, renderLink }),
+    [openExternalLink, openFile, fileImages, getTriggerProps, renderCode, renderInline, renderLink],
   )
   return (
     <MarkdownDelegateContext.Provider value={delegate}>

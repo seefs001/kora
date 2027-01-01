@@ -1468,6 +1468,7 @@ export function createGitHubDiskCache() {
       fullName: target.fullName || `${target.owner}/${target.repo}`,
       url: target.url || `https://${target.host}/${target.owner}/${target.repo}`,
       ...(target.branch ? { branch: target.branch } : {}),
+      ...(Array.isArray(target.remotes) && target.remotes.length > 0 ? { remotes: target.remotes } : {}),
       cacheRoot,
     }
     await writeFileAtomic(repoPath, `${JSON.stringify(payload, null, 2)}\n`, {

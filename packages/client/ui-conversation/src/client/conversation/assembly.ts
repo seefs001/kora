@@ -25,7 +25,7 @@ import { HistoricalImageCache } from './historical-images.ts'
 import { ConversationViewRegistry } from './view-registry.ts'
 import { ConversationGroupRegistry } from './group-registry.ts'
 import { ConversationInteractionRegistry } from './interaction-registry.ts'
-import { MarkdownInlineRegistry } from './markdown-inline-registry.ts'
+import { MarkdownInlineRegistry, MarkdownLinkRegistry } from './markdown-inline-registry.ts'
 import { UserTextRegistry } from './user-text-registry.ts'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
@@ -320,6 +320,8 @@ export class UiConversation extends Service {
   readonly userText: UserTextRegistry
   /** Pure settled-Markdown inline entity rules and revision snapshot. */
   readonly markdownInline: MarkdownInlineRegistry
+  /** Pure settled-Markdown link matcher rules and revision snapshot. */
+  readonly markdownLink: MarkdownLinkRegistry
   /** Plugin-owned handlers for selection and context-menu gestures. */
   readonly interactions: ConversationInteractionRegistry
   private readonly bindings = new WeakMapWithValues<SessionBinding, BindingRecord>()
@@ -336,6 +338,7 @@ export class UiConversation extends Service {
     this.groups = new ConversationGroupRegistry(ctx, this.views)
     this.userText = new UserTextRegistry(ctx)
     this.markdownInline = new MarkdownInlineRegistry(ctx)
+    this.markdownLink = new MarkdownLinkRegistry(ctx)
     this.interactions = new ConversationInteractionRegistry(ctx)
     this.images = new HistoricalImageCache(ctx, sessions)
     const rebuild = (): void => {

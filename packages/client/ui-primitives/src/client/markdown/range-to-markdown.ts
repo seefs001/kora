@@ -34,7 +34,7 @@ export function useFenceSource(): FenceSourceMeta | null {
 
 /** Authored Markdown metadata retained off-DOM for elements whose HTML attributes omit source details. */
 export type MarkdownNodeMeta =
-  | { readonly kind: 'link'; readonly url: string }
+  | { readonly kind: 'link'; readonly url: string; readonly children?: readonly Md.PhrasingContent[] | undefined }
   | { readonly kind: 'image'; readonly alt: string; readonly url: string }
   | ({ readonly kind: 'fence' } & FenceSourceMeta)
 
@@ -108,7 +108,11 @@ function isSelectableContentButton(element: Element): boolean {
   if (element.hasAttribute('data-ref-chip')) return true
   if (element.parentElement?.tagName === 'CODE') return true
   const kind = getMarkdownNodeMeta(element)?.kind
-  return kind === 'link' || kind === 'image'
+  if (kind === 'link' || kind === 'image') return true
+  for (let parent = element.parentElement; parent !== null; parent = parent.parentElement) {
+    if (getMarkdownNodeMeta(parent)?.kind === 'link') return true
+  }
+  return false
 }
 
 function isElementNode(node: Node): node is Element {
@@ -516,6 +520,11 @@ function buildLinkNodes(element: Element, range: Range, literalText: boolean): M
   let url = element.getAttribute('href') ?? ''
   if (meta?.kind === 'link') {
     url = meta.url
+    if (meta.children !== undefined && meta.children.length > 0) {
+      const children = trimPhrasing(meta.children)
+      if (url === '') return children
+      return [{ type: 'link', url: encodeLocalFileDestination(url), children }]
+    }
   }
   const fullRange = element.ownerDocument.createRange()
   fullRange.selectNodeContents(element)

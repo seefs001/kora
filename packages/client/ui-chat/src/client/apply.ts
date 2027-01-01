@@ -236,6 +236,13 @@ export function apply(ctx: Context): void {
     hasRules: () => inlineRegistry.entries().length > 0,
     evaluate: (text, source) => inlineRegistry.evaluate(text, source),
   }
+  const linkRegistry = 'markdownLink' in ctx.uiConversation ? ctx.uiConversation.markdownLink : undefined
+  const markdownLink: ChatViewInjected['markdownLink'] = linkRegistry === undefined ? undefined : {
+    subscribe: listener => linkRegistry.subscribe(listener),
+    getSnapshot: () => linkRegistry.getSnapshot(),
+    hasRules: () => linkRegistry.entries().length > 0,
+    evaluate: link => linkRegistry.evaluate(link),
+  }
   const nodeSources = (binding: SessionBinding): Pick<ChatViewInjected, 'keyedHooks'> => {
     const chat = chatSource(binding)
     const conversation = ctx.uiConversation.binding(binding)
@@ -273,6 +280,7 @@ export function apply(ctx: Context): void {
         'conversation.chat.text-interaction': { kind: 'keyed', scope: 'session' },
         'conversation.chat.markdown.fence': { kind: 'hoc', scope: 'session' },
         'conversation.chat.markdown.inline': { kind: 'keyed', scope: 'session', inline: true },
+        'conversation.chat.markdown.link': { kind: 'keyed', scope: 'session', inline: true },
         'conversation.chat.aside': { kind: 'single', scope: 'session' },
       },
       store: chatStore,
@@ -286,6 +294,7 @@ export function apply(ctx: Context): void {
           hooks: { presentation, interactionIds: ctx.uiConversation.interactions },
           dispatchInteraction: gesture => ctx.uiConversation.interactions.dispatch(sessionId, gesture),
           markdownInline,
+          markdownLink,
           // Resolve relative paths against the Session directory at click time. The absolute address
           // keeps the tab stable after directory changes. Pass line numbers separately so navigation
           // reuses the tab.

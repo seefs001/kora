@@ -40,8 +40,28 @@ window.__ModuleLoader__.load({
       }
     }
     const GHSA_P = 'GHSA-[2-9cfghjmpqrvwx]{4}-[2-9cfghjmpqrvwx]{4}-[2-9cfghjmpqrvwx]{4}'
-    const CHAT_PRECHECK_RE = new RegExp(`https?://[^\\s/]+/[^\\s]+/(?:issues|pull|security/advisories)/|https?://[^\\s/]+/advisories/GHSA-|\\b${GHSA_P}\\b|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9]\\d*`, 'i')
-    const USER_GH_RE = new RegExp(`https?://[a-z0-9.-]+/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:issues|pull)/([1-9]\\d{0,9})(?![0-9A-Za-z_-])|https?://[a-z0-9.-]+/(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/security/)?advisories/(${GHSA_P})(?![A-Za-z0-9_-])|(${GHSA_P})(?![A-Za-z0-9_-])|([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}#[1-9]\\d{0,9})(?![0-9A-Za-z_-])`, 'gi')
+    const END_P = '(?![0-9A-Za-z_-])'
+    const URL_P = `https?://([a-z0-9.-]+)/(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:(?:issues|pull)/([1-9]\\d{0,9})|commit/([0-9a-f]{7,40})|security/advisories/(${GHSA_P}))|advisories/(${GHSA_P}))`
+    const BARE_P = `(${GHSA_P})${END_P}|([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}#[1-9]\\d{0,9})${END_P}`
+    const GH_URL_RE = new RegExp(`^${URL_P}/?(?:[?#].*)?$`, 'i')
+    const GH_INLINE_RE = new RegExp(BARE_P, 'gi')
+    const USER_GH_RE = new RegExp(`${URL_P}${END_P}|${BARE_P}`, 'gi')
+    const GHSA_PREV = /[A-Za-z0-9_./:-]/
+    const XREF_PREV = /[A-Za-z0-9_./:@-]/
+    const normHostsSet = list => {
+      const s = new Set()
+      if (Array.isArray(list)) for (const x of list) { const c = typeof x === 'string' ? x.trim().toLowerCase() : ''; if (c) s.add(c) }
+      if (!s.size) s.add('github.com')
+      return s
+    }
+    const textHasAllowedGhRef = (text, hosts) => {
+      if (typeof text !== 'string' || !text) return false
+      USER_GH_RE.lastIndex = 0
+      for (let m = USER_GH_RE.exec(text); m; m = USER_GH_RE.exec(text)) {
+        if (m[1] ? hosts.has(m[1].toLowerCase()) : hosts.has('github.com')) return true
+      }
+      return false
+    }
     const isInsideFence = (text, pos) => {
       let fence = null, idx = 0
       while (idx < pos) {
@@ -54,31 +74,17 @@ window.__ModuleLoader__.load({
       }
       return Boolean(fence)
     }
-    const userGitHubRule = {
-      id: 'github-chat-ref', order: 45,
-      match(text, from) {
-        USER_GH_RE.lastIndex = from
-        for (let m = USER_GH_RE.exec(text); m; m = USER_GH_RE.exec(text)) {
-          if (isInsideFence(text, m.index)) continue
-          if (m[4] && m.index > 0 && /[A-Za-z0-9_./:-]/.test(text[m.index - 1])) continue
-          if (m[5] && m.index > 0 && /[A-Za-z0-9_./:@-]/.test(text[m.index - 1])) continue
-          const label = m[1] ? `${m[1]}#${m[2]}` : (m[3] || m[4] ? `GHSA-${(m[3] || m[4]).slice(5).toLowerCase()}` : m[5])
-          return { id: 'github-chat-ref', start: m.index, end: m.index + m[0].length, data: { label, raw: m[0] } }
-        }
-        return undefined
-      },
-    }
-    const turnHasChatGitHubRef = (snap, turnNum) => {
+    const turnHasChatGitHubRef = (snap, turnNum, hosts) => {
       const keys = snap?.locations?.getTurn?.(turnNum)
       if (!Array.isArray(keys)) return false
+      const hit = s => textHasAllowedGhRef(s, hosts)
       for (const k of keys) {
         const n = snap.nodes?.get?.(k)
         if (!n?.data) continue
         if (n.kind === 'user') {
           const c = n.data.content
-          if (typeof c === 'string' && CHAT_PRECHECK_RE.test(c)) return true
-          if (Array.isArray(c) && c.some(p => p?.type === 'text' && typeof p.text === 'string' && CHAT_PRECHECK_RE.test(p.text))) return true
-        } else if (n.kind === 'assistant-step' && Array.isArray(n.data.blocks) && n.data.blocks.some(b => b?.kind === 'text' && typeof b.text === 'string' && CHAT_PRECHECK_RE.test(b.text))) return true
+          if (hit(c) || (Array.isArray(c) && c.some(p => p?.type === 'text' && hit(p.text)))) return true
+        } else if (n.kind === 'assistant-step' && Array.isArray(n.data.blocks) && n.data.blocks.some(b => b?.kind === 'text' && hit(b.text))) return true
       }
       return false
     }
@@ -193,6 +199,7 @@ window.__ModuleLoader__.load({
         cfgLoadFailed: 'Could not load saved hosts. Retry before editing.',
         boardUnavailable: 'Task or board unavailable. Check the task and retry.',
         sourceUnavailable: 'Could not return to the original GitHub item.',
+        detailTabTitle: 'GitHub Detail',
         toBoardTask: 'Create board task',
         openBoardTask: 'Open {task}',
         boardTaskCreated: 'Created {task}',
@@ -298,6 +305,7 @@ window.__ModuleLoader__.load({
         cfgLoadFailed: '无法读取已保存的主机配置，请重试后再编辑。',
         boardUnavailable: '无法打开任务，请确认任务仍存在且看板已启用。',
         sourceUnavailable: '无法定位原来的 GitHub 条目。',
+        detailTabTitle: 'GitHub 详情',
         toBoardTask: '转看板任务',
         openBoardTask: '打开 {task}',
         boardTaskCreated: '已创建 {task}',
@@ -350,14 +358,15 @@ window.__ModuleLoader__.load({
       if (!iso) return ''
       const ms = Date.parse(iso)
       if (!Number.isFinite(ms)) return ''
+      const tr = typeof t === 'function' ? t : (k => DICTS.en[k] ?? k)
       const diff = Math.max(0, Date.now() - ms)
       const mins = Math.floor(diff / 60_000)
-      if (mins < 1) return t('justNow')
-      if (mins < 60) return fmt(t('minutesAgo'), { n: mins })
+      if (mins < 1) return tr('justNow')
+      if (mins < 60) return fmt(tr('minutesAgo'), { n: mins })
       const hours = Math.floor(mins / 60)
-      if (hours < 24) return fmt(t('hoursAgo'), { n: hours })
+      if (hours < 24) return fmt(tr('hoursAgo'), { n: hours })
       const days = Math.floor(hours / 24)
-      return fmt(t('daysAgo'), { n: days })
+      return fmt(tr('daysAgo'), { n: days })
     }
     function formatCount(n) {
       if (typeof n !== 'number' || !Number.isFinite(n)) return ''
@@ -375,12 +384,13 @@ window.__ModuleLoader__.load({
       if (s === 'SUCCESS') return 'done'
       if (s === 'FAILURE' || s === 'ERROR') return 'error'
       if (s === 'PENDING' || s === 'EXPECTED') return 'ongoing'
-      return 'idle'
+      return null
     }
     function prDotState(pr) {
       if (pr.state === 'MERGED') return 'done'
       if (pr.state === 'CLOSED' || pr.isDraft) return 'idle'
-      if (pr.checksState) return dotStateForCheck(pr.checksState)
+      const checkDot = pr.checksState ? dotStateForCheck(pr.checksState) : null
+      if (checkDot) return checkDot
       return 'done'
     }
     function prIconClassFor(pr) {
@@ -396,14 +406,15 @@ window.__ModuleLoader__.load({
       if (s === 'SUCCESS') return t('statusSuccess')
       if (s === 'FAILURE' || s === 'ERROR') return t('statusFailure')
       if (s === 'PENDING' || s === 'EXPECTED') return t('statusRunning')
-      return state
+      return ''
     }
     function itemStatusInfo(item, t) {
       if (item.kind === 'pr') {
         if (item.state === 'MERGED') return { state: 'done', label: t('merged') }
         if (item.state === 'CLOSED') return { state: 'idle', label: t('closed') }
         if (item.isDraft) return { state: 'idle', label: t('draft') }
-        if (item.checksState) return { state: dotStateForCheck(item.checksState), label: labelForCheck(item.checksState, t) }
+        const checkDot = item.checksState ? dotStateForCheck(item.checksState) : null
+        if (checkDot) return { state: checkDot, label: labelForCheck(item.checksState, t) }
         return { state: 'done', label: t('open') }
       }
       if (item.state === 'CLOSED') return { state: 'idle', label: t('closed') }
@@ -1487,6 +1498,8 @@ window.__ModuleLoader__.load({
           const issueFoldable = issues.length > ISSUE_FOLD_LIMIT + 1
           const shownIssues = issueFoldable && !issuesExpanded ? issues.slice(0, ISSUE_FOLD_LIMIT) : issues
           const hasListContent = linkedItems.length > 0 || mentions.length > 0 || prs.length > 0 || issues.length > 0
+          if (ready && !hasListContent && !latestRelease) return null
+          if (linked && data.authState === 'idle' && !hasListContent && !snap.error) return null
           return h('div', { className: 'ghp-section', 'data-github-panel': '', ref: sectionRef },
             h(HoverCardGroup, null,
               repoRow,
@@ -1596,6 +1609,7 @@ window.__ModuleLoader__.load({
           }
           if (data.authState !== 'ready') {
             if (data.authState === 'idle') {
+              if (linkedCount === 0 && mentionCount === 0) return null
               const label = t('progressIdle')
               return h('span', { className: 'ghp-progress', title: label }, label)
             }
@@ -1612,7 +1626,7 @@ window.__ModuleLoader__.load({
           if (mentionCount > 0) parts.push(fmt(t('progressMentions'), { n: mentionCount }))
           if (data.pullRequestsTotal > 0) parts.push(fmt(t('progressPrs'), { n: data.pullRequestsTotal }))
           if (data.issuesTotal > 0) parts.push(fmt(t('progressIssues'), { n: data.issuesTotal }))
-          if (parts.length === 0 && typeof data.repo?.stars === 'number' && data.repo.stars > 0) {
+          if (parts.length === 0 && data.latestRelease && typeof data.repo?.stars === 'number' && data.repo.stars > 0) {
             parts.push(`★ ${formatCount(data.repo.stars)}`)
           }
           if (parts.length === 0) return null
@@ -1865,48 +1879,169 @@ window.__ModuleLoader__.load({
         }, 'github-panel: dispose gh auth stream')
         const subscribeLocale = fn => (typeof ctx.locale?.subscribe === 'function' ? ctx.locale.subscribe(fn) : noopOverviewSubscribe())
         const readLocale = () => ctx.locale?.getSnapshot?.().active || 'en'
-        let chatViews = null
-        let chatPromise = null
-        const chatListeners = new Set()
-        const subscribeChat = fn => { chatListeners.add(fn); return () => chatListeners.delete(fn) }
-        const initChat = mod => {
-          if (!chatViews && typeof mod?.createChatViews === 'function') {
-            chatViews = mod.createChatViews({ openExternal, copyText, insertReference, getInputActions, readLocale, subscribeLocale, formatAgo, LazyChecksDrawer, t: translate })
+        const formatAgoBound = iso => formatAgo(iso, translate)
+        const mountDetailSidebar = () => {
+          const K = 'github-item', TabIcon = IconBranchOutlineRegular || IconLinkOutlineRegular
+          let views = null, prom = null, dead = false, reg = false
+          const subs = new Set(), sub = fn => (subs.add(fn), () => subs.delete(fn))
+          const init = m => (!views && m?.createDetailView && (views = m.createDetailView({ openExternal, copyText, readLocale, subscribeLocale, formatAgo: formatAgoBound, t: translate })), views)
+          const load = () => {
+            if (views) return Promise.resolve(views)
+            if (require.syncChunk) { try { if (init(require.syncChunk('./client.detail.js'))) return Promise.resolve(views) } catch {} }
+            if (!prom && require.async) prom = require.async('./client.detail.js').then(m => (init(m), subs.forEach(fn => fn()), views)).catch(e => { prom = null; throw e })
+            return prom ?? Promise.resolve(null)
           }
-          return chatViews
-        }
-        const loadChat = () => {
-          if (chatViews) return Promise.resolve(chatViews)
-          if (typeof require.syncChunk === 'function') { try { const b = initChat(require.syncChunk('./client.chat.js')); if (b) return Promise.resolve(b) } catch {} }
-          if (!chatPromise && typeof require.async === 'function') {
-            chatPromise = require.async('./client.chat.js').then(mod => { const b = initChat(mod); chatListeners.forEach(fn => fn()); return b }).catch(err => { chatPromise = null; throw err })
+          const getParams = p => p.useTabInfo?.()?.tab?.navigation?.params
+          function Body(p) {
+            const v = React.useSyncExternalStore(sub, () => views, () => null)
+            React.useEffect(() => { if (!v) void load().catch(() => {}) }, [v])
+            const tabInfo = p.useTabInfo?.() ?? null, q = tabInfo?.tab?.navigation?.params
+            const item = q?.entity ?? (q?.kind ? q : null)
+            return v?.GitHubItemDetailView
+              ? h(v.GitHubItemDetailView, { item, sessionId: q?.sessionId ?? p.sessionId ?? '', tabInfo })
+              : h('div', { className: 'ghp-empty', role: 'status' }, translate('loading'))
           }
-          return chatPromise ?? Promise.resolve(null)
+          function Title(p) {
+            const q = getParams(p), e = q?.entity ?? q
+            const txt = e?.kind === 'advisory' ? e.ghsaId : (e?.kind === 'commit' ? `${e.fullName || ''}@${(e.shortSha || e.sha || '').slice(0, 7)}` : (e?.number ? `${e.fullName || ''}#${e.number}` : translate('detailTabTitle')))
+            return h(React.Fragment, null, TabIcon ? h(TabIcon, { size: 14, 'aria-hidden': true }) : null, h('span', null, txt || translate('detailTabTitle')))
+          }
+          const bind = (sc, tabs) => {
+            if (!tabs?.register) return
+            reg = true
+            sc.effect(() => { const off = tabs.register({ id: K, kind: K, priority: 'extension', icon: TabIcon, title: () => translate('detailTabTitle') }); return () => { reg = false; off?.() } }, 'github-panel: detail tab')
+            for (const [sn, C] of [['sidebar.right.pane.tab', Body], ['sidebar.right.pane.tab.title', Title]]) {
+              sc.effect(() => ctx.slots.inject(sn, () => ctx.slots.register({ name: sn, key: K, locale: NS }, C)), sn)
+            }
+          }
+          const dt = ctx.get?.('sidebarRightTabs') ?? ctx.sidebarRightTabs
+          if (dt?.register) bind(ctx, dt)
+          else ctx.inject?.(['sidebarRightTabs'], sc => bind(sc, sc.sidebarRightTabs))
+          ctx.effect(() => () => { dead = true; subs.clear() }, 'github-panel: detail')
+          return (entity, sessionId) => {
+            if (dead || !entity) return false
+            if (typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 0 && window.innerWidth < 768) return false
+            const sb = ctx.get?.('sidebarRight') ?? ctx.sidebarRight
+            if (!sb?.openContent) return false
+            const tb = ctx.get?.('sidebarRightTabs') ?? ctx.sidebarRightTabs
+            if (tb?.get && !tb.get(K) && !reg) return false
+            if (sb.mounted?.getSnapshot && sb.mounted.getSnapshot() === undefined) return false
+            try { sb.openContent(K, { entity, sessionId }, { key: K }); return true } catch { return false }
+          }
         }
-        function useChatViews(active) {
-          const views = React.useSyncExternalStore(subscribeChat, () => chatViews, () => null)
-          React.useEffect(() => { if (active && !views) void loadChat().catch(() => {}) }, [active, views])
-          return views
-        }
-        ctx.effect(() => () => { chatViews?.dispose?.(); chatListeners.clear(); inputActionsMap.clear() }, 'github-panel: dispose chat views')
-        function TurnChatTailSlot(props) {
-          const turnNum = typeof props.turn === 'number' ? props.turn : props.turn?.turn
-          const closed = typeof props.turn === 'object' && props.turn?.status === 'closed'
-          const fr = React.useRef({ k: '', v: undefined })
-          const fk = `${props.sessionId ?? ''}:${turnNum ?? ''}`
-          if (fr.current.k !== fk) fr.current = { k: fk, v: undefined }
-          const useReadChat = typeof props.useChat === 'function' ? props.useChat : () => false
-          const hasRef = useReadChat(s => { if (closed && fr.current.v !== undefined) return fr.current.v; const r = turnHasChatGitHubRef(s, turnNum); if (closed) fr.current.v = r; return r })
-          const views = useChatViews(hasRef)
-          return hasRef && views?.GitHubTurnTailCard ? h(views.GitHubTurnTailCard, props) : null
-        }
-        function UserTextGitHubSlot(props) {
-          const views = useChatViews(true)
-          if (views?.GitHubUserTextNode) return h(views.GitHubUserTextNode, props)
-          const label = props.node?.data?.label || props.raw || ''
-          const raw = props.node?.data?.raw || props.raw || ''
-          const onActivate = props.interactive === false || !/^https:\/\//i.test(raw) ? undefined : () => openExternal(raw)
-          return ReferenceChip ? h(ReferenceChip, { label, title: raw || label, onActivate }) : h('span', null, label)
+        const mountChatSlots = openItemDetail => {
+          let hosts = new Set(['github.com']), hSig = 'github.com', chatMode = null, dead = false
+          let chatViews = null, chatPromise = null
+          const hSubs = new Set(), cSubs = new Set()
+          const mkSub = s => fn => (s.add(fn), () => s.delete(fn))
+          const subHosts = mkSub(hSubs), subChat = mkSub(cSubs)
+          const hostOk = h => (h ? hosts.has(h.toLowerCase()) : hosts.has('github.com'))
+          const syncCfg = (list, m) => {
+            if (Array.isArray(list)) {
+              const next = normHostsSet(list), sig = [...next].sort().join(',')
+              if (sig !== hSig) { hosts = next; hSig = sig; chatViews?.store?.setAllowedHosts?.(next); hSubs.forEach(fn => fn()) }
+            }
+            if (typeof m === 'string') { chatMode = m; chatViews?.store?.setMode?.(m) }
+          }
+          const onCfg = e => syncCfg(e?.detail?.hosts, e?.detail?.chatPreviewMode)
+          if (typeof window !== 'undefined') window.addEventListener?.('dsh-github-panel:config-changed', onCfg)
+          if (typeof fetch === 'function') {
+            Promise.resolve(fetch('github-panel/config', { cache: 'no-store' }))
+              .then(r => (r?.ok ? r.json().catch(() => null) : null))
+              .then(j => { if (!dead && j?.ok && j.value) syncCfg(j.value.hosts, j.value.chatPreviewMode) })
+              .catch(() => {})
+          }
+          const initChat = mod => {
+            if (!chatViews && typeof mod?.createChatViews === 'function') {
+              chatViews = mod.createChatViews({ openExternal, copyText, insertReference, getInputActions, readLocale, subscribeLocale, formatAgo: formatAgoBound, LazyChecksDrawer, openItemDetail, allowedHosts: hosts, chatPreviewMode: chatMode, t: translate })
+            }
+            return chatViews
+          }
+          const loadChat = () => {
+            if (chatViews) return Promise.resolve(chatViews)
+            if (typeof require.syncChunk === 'function') { try { const b = initChat(require.syncChunk('./client.chat.js')); if (b) return Promise.resolve(b) } catch {} }
+            if (!chatPromise && typeof require.async === 'function') {
+              chatPromise = require.async('./client.chat.js').then(mod => { const b = initChat(mod); cSubs.forEach(fn => fn()); return b }).catch(err => { chatPromise = null; throw err })
+            }
+            return chatPromise ?? Promise.resolve(null)
+          }
+          const useChatViews = active => {
+            const views = React.useSyncExternalStore(subChat, () => chatViews, () => null)
+            React.useEffect(() => { if (active && !views) void loadChat().catch(() => {}) }, [active, views])
+            return views
+          }
+          ctx.effect(() => () => {
+            dead = true
+            if (typeof window !== 'undefined') window.removeEventListener?.('dsh-github-panel:config-changed', onCfg)
+            hSubs.clear(); cSubs.clear(); chatViews?.dispose?.(); inputActionsMap.clear()
+          }, 'github-panel: chat')
+          const userRule = {
+            id: 'github-chat-ref', order: 45,
+            match(text, from) {
+              USER_GH_RE.lastIndex = from
+              for (let m = USER_GH_RE.exec(text); m; m = USER_GH_RE.exec(text)) {
+                if (isInsideFence(text, m.index) || !hostOk(m[1])) continue
+                if ((m[7] && m.index > 0 && GHSA_PREV.test(text[m.index - 1])) || (m[8] && m.index > 0 && XREF_PREV.test(text[m.index - 1]))) continue
+                const label = m[3] ? `${m[2]}#${m[3]}` : m[4] ? `${m[2]}@${m[4].slice(0, 7)}` : m[5] || m[6] || m[7] ? `GHSA-${(m[5] || m[6] || m[7]).slice(5).toLowerCase()}` : m[8]
+                return { id: 'github-chat-ref', start: m.index, end: m.index + m[0].length, data: { label, raw: m[0] } }
+              }
+            },
+          }
+          const linkRule = {
+            id: 'github-link', order: 45,
+            match(link) {
+              if (!link || link.imageOnly || typeof link.href !== 'string') return
+              const m = GH_URL_RE.exec(link.href.trim())
+              if (m && hostOk(m[1])) return { kind: 'github-link' }
+            },
+          }
+          const inlineRule = {
+            id: 'github-ref', order: 45, sources: ['text'],
+            match(text) {
+              if (typeof text !== 'string' || !text || !hostOk()) return []
+              const out = []
+              GH_INLINE_RE.lastIndex = 0
+              for (let m = GH_INLINE_RE.exec(text); m; m = GH_INLINE_RE.exec(text)) {
+                if ((m[1] && m.index > 0 && GHSA_PREV.test(text[m.index - 1])) || (m[2] && m.index > 0 && XREF_PREV.test(text[m.index - 1]))) continue
+                out.push({ start: m.index, end: m.index + m[0].length, kind: 'github-ref' })
+              }
+              return out
+            },
+          }
+          function TurnTail(props) {
+            const turnNum = typeof props.turn === 'number' ? props.turn : props.turn?.turn
+            const closed = typeof props.turn === 'object' && props.turn?.status === 'closed'
+            const sig = React.useSyncExternalStore(subHosts, () => hSig, () => 'github.com')
+            const fr = React.useRef({ k: '', v: undefined }), fk = `${props.sessionId ?? ''}:${turnNum ?? ''}:${sig}`
+            if (fr.current.k !== fk) fr.current = { k: fk, v: undefined }
+            const hasRef = (typeof props.useChat === 'function' ? props.useChat : () => false)(s => { if (closed && fr.current.v !== undefined) return fr.current.v; const r = turnHasChatGitHubRef(s, turnNum, hosts); if (closed) fr.current.v = r; return r })
+            const views = useChatViews(hasRef)
+            return hasRef && views?.GitHubTurnTailCard ? h(views.GitHubTurnTailCard, props) : null
+          }
+          function InlineSlot(props) {
+            const views = useChatViews(true)
+            return views?.GitHubInlineLink ? h(views.GitHubInlineLink, props) : (props.defaultAnchor ?? props.fallback ?? props.text ?? null)
+          }
+          function UserSlot(props) {
+            const views = useChatViews(true)
+            if (views?.GitHubUserTextNode) return h(views.GitHubUserTextNode, props)
+            const label = props.node?.data?.label || props.raw || '', raw = props.node?.data?.raw || props.raw || ''
+            const onActivate = props.interactive === false || !/^https:\/\//i.test(raw) ? undefined : () => openExternal(raw)
+            return ReferenceChip ? h(ReferenceChip, { label, title: raw || label, onActivate }) : h('span', null, label)
+          }
+          const injectSid = sessionId => ({ sessionId })
+          const regSlot = (name, opts, comp) => ctx.slots.inject(name, () => ctx.slots.register({ name, locale: NS, inject: injectSid, ...opts }, comp))
+          regSlot('conversation.chat.turnTail', { id: 'github-chat-cards', order: 25 }, TurnTail)
+          ctx.inject?.(['uiConversation'], scope => {
+            const ui = scope.uiConversation
+            const reg = () => [ui?.userText?.register?.(userRule), ui?.markdownLink?.register?.(linkRule), ui?.markdownInline?.register?.(inlineRule)]
+            let offs = reg()
+            const unsub = subHosts(() => { offs.forEach(fn => fn?.()); offs = reg() })
+            scope.effect(() => () => { unsub(); offs.forEach(fn => fn?.()) })
+          })
+          regSlot('conversation.chat.markdown.link', { key: 'github-link', priority: 100 }, InlineSlot)
+          regSlot('conversation.chat.markdown.inline', { key: 'github-ref', priority: 100 }, InlineSlot)
+          regSlot('conversation.user.text.node', { key: 'github-chat-ref', priority: 100 }, UserSlot)
         }
         const clearGhCooldown = async () => {
           try {
@@ -1971,25 +2106,7 @@ window.__ModuleLoader__.load({
           locale: NS,
         }, GhAuthOverlayHost))
 
-        ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
-          name: 'conversation.chat.turnTail',
-          id: 'github-chat-cards',
-          order: 25,
-          locale: NS,
-          inject: sessionId => ({ sessionId }),
-        }, TurnChatTailSlot))
-        ctx.inject?.(['uiConversation'], scope => {
-          if (typeof scope.uiConversation?.userText?.register !== 'function') return
-          const off = scope.uiConversation.userText.register(userGitHubRule)
-          scope.effect(() => () => { off?.() })
-        })
-        ctx.slots.inject('conversation.user.text.node', () => ctx.slots.register({
-          name: 'conversation.user.text.node',
-          key: 'github-chat-ref',
-          priority: 100,
-          locale: NS,
-          inject: sessionId => ({ sessionId }),
-        }, UserTextGitHubSlot))
+        mountChatSlots(mountDetailSidebar())
 
         ctx.slots.inject('conversation.session.panel.section', function* () {
           yield ctx.slots.register({

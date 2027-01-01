@@ -1,5 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import {
+  buildCommitRefKey,
+  fetchGlobalAdvisory,
+  fetchRepoAdvisory,
+  normalizeCommitEntity,
+  normalizeCommitSha,
+  normalizeGhsaId,
+} from './advisories.js'
+import {
   CHECKS_TTL_SECONDS,
   DETAIL_TTL_SECONDS,
   DIFF_TTL_SECONDS,
@@ -95,6 +103,7 @@ export const OVERVIEW_PATH = '/github-panel/overview'
 export const CONFIG_PATH = '/github-panel/config'
 export const RESOLVE_PATH = '/github-panel/resolve'
 export const PR_CHECKS_PATH = '/github-panel/pr-checks'
+export const ITEM_DETAIL_PATH = '/github-panel/item-detail'
 export const LINKS_PATH = '/github-panel/links'
 export const GH_AUTH_STATUS_PATH = '/github-panel/gh-auth/status'
 export const GH_AUTH_RETRY_PATH = '/github-panel/gh-auth/retry'
@@ -102,12 +111,15 @@ export const GH_AUTH_MOUNT_ID = 'gh-auth'
 export const GITHUB_REF_SOURCE_KIND = 'github-reference'
 export const GITHUB_FETCH_TOOL = 'github_fetch'
 export const GITHUB_PANEL_BRIDGE_KEY = Symbol.for('dsh-plugins.github-panel.v1')
+export const GITHUB_REPO_LINK_CONTRACT = 'Kora turns standard GitHub Markdown links (`[#123](url)`, `[owner/repo#123](url)`, commit/advisory URLs) into interactive status pills with hover previews. Emit clean links; skip manual status emojis and ambiguous bare `#123`.'
+export const GITHUB_FETCH_FORMAT_HINT = 'Format GitHub refs as clean Markdown links (`[#123](url)` or `[owner/repo#123](url)`); Kora renders status pills automatically.'
 
 const VIEWER_LOGIN_TTL_MS = 10 * 60_000
 
 const DETECT_TTL_MS = 5 * 60_000
 const OVERVIEW_TTL_MS = OVERVIEW_TTL_SECONDS * 1000
 const DETAIL_TTL_MS = DETAIL_TTL_SECONDS * 1000
+const REVIEWS_TTL_MS = REVIEWS_TTL_SECONDS * 1000
 const MENTIONS_TTL_MS = 3 * 60_000
 const CHECKS_TTL_MS = CHECKS_TTL_SECONDS * 1000
 const CURRENT_PR_TTL_MS = 2 * 60_000
@@ -445,6 +457,304 @@ function fallbackLinkedItem(ref) {
   }
 }
 
+export function formatGitHubRepoPromptContext(target) {
+  if (!target?.fullName) return ''
+  const remotes = Array.isArray(target.remotes)
+    ? target.remotes.filter(remote => remote?.remoteName && remote?.fullName)
+    : []
+  let repoLine
+  if (remotes.length > 1) {
+    const list = remotes.map(remote => {
+      const hostPrefix = remote.host && remote.host !== 'github.com' ? `${remote.host}/` : ''
+      return `${remote.remoteName}=${hostPrefix}${remote.fullName}`
+    }).join(', ')
+    repoLine = `GitHub repos: ${list}.`
+  } else {
+    const hostNote = target.host && target.host !== 'github.com' ? `, host: ${target.host}` : ''
+    repoLine = `GitHub repo: ${target.fullName}${hostNote} (${target.url}).`
+  }
+  return `${repoLine}\n${GITHUB_REPO_LINK_CONTRACT}`
+}
+
+export function createGitHubFetchFormatHintTracker(maxEntries = 500) {
+  const hinted = new Set()
+  return {
+    applyHint(result, { sessionTarget = null, sessionId = '', cwd = '' } = {}) {
+      if (!result || typeof result !== 'object') return result
+      if (sessionTarget?.fullName) return result
+      const key = (typeof sessionId === 'string' && sessionId.trim())
+        ? `session:${sessionId.trim()}`
+        : (typeof cwd === 'string' && cwd.trim() ? `cwd:${cwd.trim()}` : '__anonymous__')
+      if (hinted.has(key)) return result
+      hinted.add(key)
+      while (hinted.size > maxEntries) {
+        const oldest = hinted.values().next().value
+        if (oldest === undefined) break
+        hinted.delete(oldest)
+      }
+      return { ...result, _formatHint: GITHUB_FETCH_FORMAT_HINT }
+    },
+    clear() {
+      hinted.clear()
+    },
+  }
+}
+
+export function createItemDetailHandler(deps) {
+  const {
+    getAllowedHosts,
+    resolveSessionContext,
+    resolveRepoForCwd,
+    writeSessionRepo,
+    makeSignal,
+    loadPrDetail,
+    loadPrReviews,
+    loadPrChecks,
+    loadIssueDetail,
+    resolveCommit = async (target, sha, signal) => {
+      const key = buildCommitRefKey(target.host, target.owner, target.repo, sha)
+      const list = await resolveGitHubMentions([{
+        key,
+        kind: 'commit',
+        host: target.host,
+        owner: target.owner,
+        repo: target.repo,
+        fullName: target.fullName,
+        sha,
+        shortSha: sha.slice(0, 7),
+        url: `${target.url}/commit/${sha}`,
+        explicit: true,
+      }], signal, { throwOnError: true })
+      const hit = Array.isArray(list) ? list[0] : null
+      return hit ? normalizeCommitEntity(hit, Date.now()) : null
+    },
+    loadGlobalAdvisory = fetchGlobalAdvisory,
+    loadRepoAdvisory = fetchRepoAdvisory,
+  } = deps
+
+  return async (req, res, peer) => {
+    if (!requireOwner(res, peer)) return
+    if (req.method !== 'GET') {
+      res.writeHead(405, { allow: 'GET' })
+      res.end()
+      return
+    }
+    const { signal, cleanup } = makeSignal(res)
+    let targetHost = 'github.com'
+    try {
+      const allowedHosts = getAllowedHosts()
+      const params = parseQuery(req)
+      const rawKind = (params.get('kind') ?? '').trim().toLowerCase()
+      const rawNumber = params.get('number') ?? params.get('pr') ?? params.get('issue') ?? ''
+      const rawSha = params.get('sha') ?? ''
+      const rawGhsa = params.get('ghsaId') ?? params.get('id') ?? ''
+      const force = params.get('refresh') === '1'
+      const sessionId = params.get('sessionId') ?? ''
+      const cleanSessionId = validSessionId(sessionId) ? sessionId.trim() : ''
+      const hostParam = params.get('host')
+      const ownerParam = params.get('owner')
+      const repoParam = params.get('repo')
+      const rawInclude = params.get('include')
+
+      let kind = rawKind
+      if (!kind) {
+        if (rawGhsa) kind = 'advisory'
+        else if (rawSha) kind = 'commit'
+        else if (rawNumber) kind = 'item'
+      }
+      if (!['pr', 'issue', 'item', 'commit', 'advisory'].includes(kind)) {
+        sendJson(res, 400, { ok: false, message: 'Invalid item kind. Expected pr, issue, item, commit, or advisory.' })
+        return
+      }
+
+      const resolveRepoTarget = async () => {
+        if (hostParam || ownerParam || repoParam) {
+          const validated = validateRepoTarget(hostParam || 'github.com', ownerParam ?? '', repoParam ?? '', allowedHosts)
+          return { target: validated, fromSession: false }
+        }
+        if (sessionId && typeof resolveSessionContext === 'function' && typeof resolveRepoForCwd === 'function') {
+          const { cwd, machineId } = await resolveSessionContext(sessionId)
+          const detected = await resolveRepoForCwd(cwd, false, signal, machineId, sessionId)
+          return { target: detected, fromSession: Boolean(detected) }
+        }
+        return { target: null, fromSession: false }
+      }
+
+      if (kind === 'advisory') {
+        const ghsaId = normalizeGhsaId(rawGhsa)
+        if (!ghsaId) {
+          sendJson(res, 400, { ok: false, message: 'Invalid GHSA advisory identifier.' })
+          return
+        }
+        const host = (hostParam && hostParam.trim() ? hostParam.trim().toLowerCase() : 'github.com')
+        if (!allowedHosts.has(host)) {
+          sendJson(res, 400, { ok: false, message: 'GitHub host is not in the allowed hosts list.' })
+          return
+        }
+        targetHost = host
+        let repoTarget = null
+        if (ownerParam || repoParam) {
+          repoTarget = validateRepoTarget(host, ownerParam ?? '', repoParam ?? '', allowedHosts)
+          if (!repoTarget) {
+            sendJson(res, 400, { ok: false, message: 'Repository is not an allowed GitHub target.' })
+            return
+          }
+        }
+        const detail = await runWithGhContext(
+          {
+            caller: 'dsh-github-panel (条目详情)',
+            sessionId: cleanSessionId,
+            repo: repoTarget?.fullName ?? '',
+            manual: true,
+          },
+          () => repoTarget
+            ? loadRepoAdvisory(repoTarget, ghsaId, signal)
+            : loadGlobalAdvisory(host, ghsaId, signal),
+        )
+        if (!detail) {
+          sendJson(res, 404, { ok: false, message: `Advisory ${ghsaId} not found.` })
+          return
+        }
+        sendJson(res, 200, {
+          ok: true,
+          value: {
+            kind: 'advisory',
+            detail,
+            fetchedAt: detail.fetchedAt ?? Date.now(),
+          },
+        })
+        return
+      }
+
+      const { target, fromSession } = await resolveRepoTarget()
+      if (!target) {
+        sendJson(res, 400, { ok: false, message: 'Repository is not an allowed GitHub target.' })
+        return
+      }
+      targetHost = target.host
+      if (fromSession && cleanSessionId && typeof writeSessionRepo === 'function') {
+        void writeSessionRepo(cleanSessionId, target).catch(() => {})
+      }
+
+      if (kind === 'commit') {
+        const sha = normalizeCommitSha(rawSha)
+        if (!sha) {
+          sendJson(res, 400, { ok: false, message: 'Invalid commit SHA.' })
+          return
+        }
+        const detail = await runWithGhContext(
+          {
+            caller: 'dsh-github-panel (条目详情)',
+            sessionId: cleanSessionId,
+            repo: target.fullName,
+            manual: true,
+          },
+          () => resolveCommit(target, sha, signal),
+        )
+        if (!detail) {
+          sendJson(res, 404, { ok: false, message: `Commit ${sha} not found in ${target.fullName}.` })
+          return
+        }
+        sendJson(res, 200, {
+          ok: true,
+          value: {
+            kind: 'commit',
+            detail,
+            fetchedAt: detail.fetchedAt ?? Date.now(),
+          },
+        })
+        return
+      }
+
+      const itemNumber = /^[1-9]\d{0,9}$/.test(rawNumber) ? Number(rawNumber) : 0
+      if (!Number.isSafeInteger(itemNumber) || itemNumber <= 0) {
+        sendJson(res, 400, { ok: false, message: 'Invalid issue or pull request number.' })
+        return
+      }
+
+      const includeSet = rawInclude === null
+        ? new Set(['reviews', 'checks'])
+        : new Set(rawInclude.split(',').map(part => part.trim().toLowerCase()).filter(Boolean))
+      const wantReviews = includeSet.has('reviews')
+      const wantChecks = includeSet.has('checks')
+
+      const loadPrBundle = async () => {
+        const detail = await loadPrDetail(target, itemNumber, force, signal)
+        const [reviewsRes, checksRes] = await Promise.allSettled([
+          wantReviews && typeof loadPrReviews === 'function'
+            ? loadPrReviews(target, itemNumber, force, signal)
+            : Promise.resolve(null),
+          wantChecks && typeof loadPrChecks === 'function'
+            ? loadPrChecks(target, itemNumber, force, signal)
+            : Promise.resolve(null),
+        ])
+        const reviews = reviewsRes.status === 'fulfilled' ? reviewsRes.value : null
+        const checks = checksRes.status === 'fulfilled' ? checksRes.value : null
+        const reviewsError = reviewsRes.status === 'rejected'
+          ? classifyGhError(reviewsRes.reason, target.host).message
+          : undefined
+        const checksError = checksRes.status === 'rejected'
+          ? classifyGhError(checksRes.reason, target.host).message
+          : undefined
+        return {
+          kind: 'pr',
+          detail,
+          reviews,
+          checks,
+          ...(reviewsError ? { reviewsError } : {}),
+          ...(checksError ? { checksError } : {}),
+          fetchedAt: detail?.fetchedAt ?? Date.now(),
+        }
+      }
+
+      const value = await runWithGhContext(
+        {
+          caller: 'dsh-github-panel (条目详情)',
+          sessionId: cleanSessionId,
+          repo: target.fullName,
+          manual: true,
+        },
+        async () => {
+          if (kind === 'pr') return await loadPrBundle()
+          if (kind === 'issue') {
+            const detail = await loadIssueDetail(target, itemNumber, force, signal)
+            return {
+              kind: 'issue',
+              detail,
+              fetchedAt: detail?.fetchedAt ?? Date.now(),
+            }
+          }
+          try {
+            return await loadPrBundle()
+          } catch (prError) {
+            const failure = classifyGhError(prError, target.host)
+            const msg = typeof prError?.message === 'string' ? prError.message : ''
+            if (failure.authState !== 'not-found' && !/not found/i.test(msg)) throw prError
+            const detail = await loadIssueDetail(target, itemNumber, force, signal)
+            return {
+              kind: 'issue',
+              detail,
+              fetchedAt: detail?.fetchedAt ?? Date.now(),
+            }
+          }
+        },
+      )
+
+      sendJson(res, 200, { ok: true, value })
+    } catch (error) {
+      const failure = classifyGhError(error, targetHost)
+      const isNotFound = error?.httpStatus === 404 || failure.authState === 'not-found'
+      sendJson(res, isNotFound ? 404 : 502, {
+        ok: false,
+        authState: failure.authState,
+        message: failure.message,
+      })
+    } finally {
+      cleanup()
+    }
+  }
+}
+
 function buildKnownItemsMap(overview, mentions, extraItem = null) {
   const byKey = new Map()
   const occByKey = new Map()
@@ -505,9 +815,11 @@ export function apply(ctx, config = {}) {
   const mentionsCache = new TtlCache(MAX_CACHE_ENTRIES)
   const checksCache = new TtlCache(MAX_CHECKS_CACHE_ENTRIES)
   const prDetailCache = new TtlCache(MAX_CACHE_ENTRIES)
+  const prReviewsCache = new TtlCache(MAX_CACHE_ENTRIES)
   const issueDetailCache = new TtlCache(MAX_CACHE_ENTRIES)
   const currentPrCache = new TtlCache(MAX_CACHE_ENTRIES)
   const viewerLoginCache = new TtlCache(32)
+  const fetchFormatHintTracker = createGitHubFetchFormatHintTracker()
   const extractCache = new Map()
   const sessionMentionsView = new Map()
   const sessionViewsHydrated = new Map()
@@ -585,6 +897,7 @@ export function apply(ctx, config = {}) {
     mentionsCache.clear()
     checksCache.clear()
     prDetailCache.clear()
+    prReviewsCache.clear()
     issueDetailCache.clear()
     currentPrCache.clear()
     viewerLoginCache.clear()
@@ -592,6 +905,7 @@ export function apply(ctx, config = {}) {
     sessionMentionsView.clear()
     sessionViewsHydrated.clear()
     linkRevisions.clear()
+    fetchFormatHintTracker.clear()
     materializer.clear()
   }, 'github-panel: cache and lifetime')
 
@@ -696,6 +1010,20 @@ export function apply(ctx, config = {}) {
         const detail = await fetchGitHubPrDetail(target, prNumber, sharedSignal(), { allowedHosts })
         await diskCache.writePrDetail(target, detail).catch(() => {})
         return detail
+      },
+      signal,
+    )
+  }
+
+  async function loadPrReviews(target, prNumber, force, signal) {
+    return prReviewsCache.load(
+      `${target.host}/${target.fullName}#${prNumber}`,
+      REVIEWS_TTL_MS,
+      force,
+      async () => {
+        const reviews = await fetchGitHubPrReviews(target, prNumber, sharedSignal(), { allowedHosts })
+        await diskCache.writePrReviews(target, prNumber, reviews).catch(() => {})
+        return reviews
       },
       signal,
     )
@@ -937,9 +1265,7 @@ export function apply(ctx, config = {}) {
         if (!cwd) return ''
         const machineId = resolveSessionMachineId(ctx, session.id ?? '', session)
         const target = detectCache.peek(detectCacheKey(cwd, machineId))
-        if (!target?.fullName) return ''
-        const hostNote = target.host && target.host !== 'github.com' ? `, host: ${target.host}` : ''
-        return `GitHub repository: ${target.fullName}${hostNote} (${target.url}).`
+        return formatGitHubRepoPromptContext(target)
       },
     }), 'github-panel: repo context')
   })
@@ -1283,9 +1609,11 @@ export function apply(ctx, config = {}) {
     if (validNum) {
       const prKeyLower = `${repoKeyLower}#${validNum}`
       prDetailCache.deleteMatching(key => key.toLowerCase() === prKeyLower)
+      prReviewsCache.deleteMatching(key => key.toLowerCase() === prKeyLower)
       checksCache.deleteMatching(key => key.toLowerCase() === prKeyLower)
     } else {
       prDetailCache.deleteMatching(key => key.toLowerCase().startsWith(`${repoKeyLower}#`))
+      prReviewsCache.deleteMatching(key => key.toLowerCase().startsWith(`${repoKeyLower}#`))
       checksCache.deleteMatching(key => key.toLowerCase().startsWith(`${repoKeyLower}#`))
     }
 
@@ -1784,6 +2112,7 @@ export function apply(ctx, config = {}) {
           mentionsCache.clear()
           checksCache.clear()
           prDetailCache.clear()
+          prReviewsCache.clear()
           issueDetailCache.clear()
           currentPrCache.clear()
           viewerLoginCache.clear()
@@ -1869,6 +2198,22 @@ export function apply(ctx, config = {}) {
         }
       },
     }), 'github-panel: resolve route')
+
+    scope.effect(() => scope.webServer.register({
+      kind: 'exact',
+      path: ITEM_DETAIL_PATH,
+      handler: createItemDetailHandler({
+        getAllowedHosts: () => allowedHosts,
+        resolveSessionContext,
+        resolveRepoForCwd,
+        writeSessionRepo: (sessionId, target) => diskCache.writeSessionRepo(sessionId, target),
+        makeSignal,
+        loadPrDetail,
+        loadPrReviews,
+        loadPrChecks,
+        loadIssueDetail,
+      }),
+    }), 'github-panel: item detail route')
   })
 
   async function resolveTargetDefaultRef(target, refArg, signal) {
@@ -1966,6 +2311,7 @@ export function apply(ctx, config = {}) {
             cacheRoot: { type: 'string' },
             indexPath: { type: 'string' },
             summary: { type: 'string' },
+            _formatHint: { type: 'string' },
           },
           required: ['kind', 'repo', 'host', 'cached', 'fetchedAt', 'ttlSeconds', 'path', 'cacheRoot', 'summary'],
         },
@@ -2043,7 +2389,9 @@ export function apply(ctx, config = {}) {
 
         const cacheRoot = resolveRepoCacheDir(target)
         const indexPath = resolveRepoIndexPath(target)
+        const effectiveSessionId = sessionId || sid
 
+        const runFetch = async () => {
         if (kind === 'overview') {
           if (!force) {
             const cached = await diskCache.readCachedOverview(target)
@@ -2556,6 +2904,14 @@ export function apply(ctx, config = {}) {
           const failure = classifyGhError(error, target.host)
           throw new Error(failure.loginCommand ? `${failure.message} (${failure.loginCommand})` : failure.message, { cause: error })
         }
+        }
+
+        const result = await runFetch()
+        return fetchFormatHintTracker.applyHint(result, {
+          sessionTarget,
+          sessionId: effectiveSessionId,
+          cwd,
+        })
           },
         )
       },

@@ -104,6 +104,7 @@ window.__ModuleLoader__.load({
         }
         return {
           hosts: values.join('\n'),
+          hostList: values,
           enableWrite: json.value.enableWriteActions !== false,
           accounts: formatAccountsMap(json.value.expectedAccountByHost),
           chatPreviewMode: normalizePreviewMode(json.value.chatPreviewMode),
@@ -150,7 +151,9 @@ window.__ModuleLoader__.load({
           setAccountsText(saved.accounts)
           setChatPreviewMode(saved.chatPreviewMode)
           if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-            window.dispatchEvent(new CustomEvent('dsh-github-panel:config-changed', { detail: { chatPreviewMode: saved.chatPreviewMode } }))
+            window.dispatchEvent(new CustomEvent('dsh-github-panel:config-changed', {
+              detail: { chatPreviewMode: saved.chatPreviewMode, hosts: saved.hostList },
+            }))
           }
           setStatus({ tone: 'ok', text: t('cfgSaved') })
         } catch (err) {

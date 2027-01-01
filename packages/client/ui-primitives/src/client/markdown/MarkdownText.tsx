@@ -29,6 +29,7 @@ function renderSettled(
   pathImages: MarkdownPathImages | undefined,
   omitHtml: boolean,
   renderInline: MarkdownDelegate['renderInline'],
+  renderLink: MarkdownDelegate['renderLink'],
   variant: 'body' | 'compact',
   textInteractionSource: boolean,
 ): ReactNode[] {
@@ -43,6 +44,7 @@ function renderSettled(
     omitHtml,
     variant,
     renderInline,
+    renderLink,
     textInteractionSource,
     targets,
     footnoteOrder: [],
@@ -124,6 +126,7 @@ class StreamingRenderer {
         omitHtml: this.omitHtml,
         variant: this.variant,
         renderInline: undefined,
+        renderLink: undefined,
         targets: frameTargets,
         footnoteOrder: this.frozenFootnoteOrder,
         footnoteCounts: this.frozenFootnoteCounts,
@@ -146,6 +149,7 @@ class StreamingRenderer {
       omitHtml: this.omitHtml,
       variant: this.variant,
       renderInline: undefined,
+      renderLink: undefined,
       targets: frameTargets,
       footnoteOrder: [...this.frozenFootnoteOrder],
       footnoteCounts: new Map(this.frozenFootnoteCounts),
@@ -208,13 +212,13 @@ export const MarkdownText = memo(function MarkdownText({
   omitHtml?: boolean
   textInteractionSource?: boolean
 }) {
-  const { renderInline } = useMarkdownDelegate()
+  const { renderInline, renderLink } = useMarkdownDelegate()
   const streamRef = useRef<StreamingRenderer | null>(null)
   const streamLabelsRef = useRef<MarkdownLabels>(labels)
   const children = useMemo(() => {
     if (!streaming) {
       streamRef.current = null
-      return renderSettled(text, labels, fileMentions, pathImages, omitHtml, renderInline, variant, textInteractionSource)
+      return renderSettled(text, labels, fileMentions, pathImages, omitHtml, renderInline, renderLink, variant, textInteractionSource)
     }
     if (
       streamRef.current === null
@@ -226,7 +230,7 @@ export const MarkdownText = memo(function MarkdownText({
       streamLabelsRef.current = labels
     }
     return streamRef.current.render(text)
-  }, [text, streaming, labels, fileMentions, pathImages, omitHtml, renderInline, variant, textInteractionSource])
+  }, [text, streaming, labels, fileMentions, pathImages, omitHtml, renderInline, renderLink, variant, textInteractionSource])
   return <div className={clsx(css.markdown, variant === 'compact' && css.compact)}
     data-text-interaction-source={textInteractionSource ? '' : undefined}
     data-markdown-variant={variant === 'compact' ? variant : undefined}

@@ -9,6 +9,7 @@ import type {
   TextInteractionGesture, TextInteractionSurface,
   ConversationGroupData, GroupSnapshot,
   MarkdownInlineSegment, MarkdownInlineSource, MarkdownInlineToken,
+  MarkdownLinkInput, MarkdownLinkMatch,
   MessageImageLoader, MessageImageSource, MessageImagesOwnerProps, RenderEntry, TurnLocation, UserTextFacts, UserTextInput,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {
@@ -349,6 +350,26 @@ export interface MarkdownInlineOwnerProps {
   readonly fallback: ReactNode
 }
 
+/** Owner currency of one settled Markdown link claimed by a `MarkdownLinkRule`. */
+export interface MarkdownLinkOwnerProps {
+  /** Sanitized absolute link destination. */
+  readonly href: string
+  /** Authored Markdown destination before URI normalization. */
+  readonly authoredUrl: string
+  /** Plain text extracted from the link's Markdown children. */
+  readonly text: string
+  /** Optional link title attribute authored in Markdown, when present. */
+  readonly title?: string | undefined
+  /** Rendered Markdown children inside the link. */
+  readonly children: ReactNode
+  /** Whether the link wraps only images without visible text. */
+  readonly imageOnly: boolean
+  /** Winning rule match naming the slot entry key and optional payload. */
+  readonly match: MarkdownLinkMatch
+  /** Default built-in anchor element when the renderer chooses to fall back. */
+  readonly defaultAnchor: ReactNode
+}
+
 /** Shared settings source for the performance row, composer, and turn tail. */
 export interface PerformanceUsageInjected {
   hooks: {
@@ -371,6 +392,13 @@ export interface ChatViewInjected {
     readonly getSnapshot: () => number
     readonly hasRules: () => boolean
     readonly evaluate: (text: string, source: MarkdownInlineSource) => readonly MarkdownInlineSegment[] | undefined
+  } | undefined
+  /** Optional reactive evaluator for settled Markdown link matcher rules. */
+  readonly markdownLink?: {
+    readonly subscribe: (listener: () => void) => () => void
+    readonly getSnapshot: () => number
+    readonly hasRules: () => boolean
+    readonly evaluate: (link: MarkdownLinkInput) => MarkdownLinkMatch | undefined
   } | undefined
   hooks: {
     /** Live plugin IDs; removed plugins dismiss their active surface. */
@@ -437,7 +465,7 @@ export type ChatFlowSlotProps =
 /** Full Chat view props. */
 export type ChatViewSlotProps =
   PropsRuntime<'conversation.view'>
-  & PropsRenderSlots<'conversation.chat.flow' | 'conversation.chat.text-interaction' | 'conversation.chat.markdown.fence' | 'conversation.chat.markdown.inline' | 'conversation.chat.aside'>
+  & PropsRenderSlots<'conversation.chat.flow' | 'conversation.chat.text-interaction' | 'conversation.chat.markdown.fence' | 'conversation.chat.markdown.inline' | 'conversation.chat.markdown.link' | 'conversation.chat.aside'>
   & PropsStore<ChatStore>
   & InjectFace<ChatViewInjected>
   & PropsLocale<'chat'>
@@ -501,6 +529,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
     'conversation.chat.markdown.fence': { kind: 'hoc'; scope: 'session'; owner: MarkdownDelegateFenceInfo }
     /** Keyed inline entity renderers for settled Markdown text and inline-code tokens in the Chat flow. */
     'conversation.chat.markdown.inline': { kind: 'keyed'; scope: 'session'; inline: true; owner: MarkdownInlineOwnerProps }
+    /** Keyed link renderers for settled Markdown links and link references in the Chat flow. */
+    'conversation.chat.markdown.link': { kind: 'keyed'; scope: 'session'; inline: true; owner: MarkdownLinkOwnerProps }
     /**
      * One Session-level occupant beside the transcript, such as a summary
      * panel. Every Chat View occurrence renders it in a zero-height layer at

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   buildGitEnv,
+  listGitHubRemotes,
   parseBranchRemoteConfig,
   parseGitHubRemoteUrl,
   parseGitRemotesOutput,
@@ -458,21 +459,34 @@ export async function detectRemoteGitHubRepo({ daemonRegistry, machineId, cwd, a
   }
 
   let selected = null
+  let remotes = []
   if (remotesRes.status === 'fulfilled' && remotesRes.value) {
     const remotesMap = parseGitRemotesOutput(remotesRes.value)
     const config = parseBranchRemoteConfig(configRes.status === 'fulfilled' ? configRes.value : '')
     const remoteHeadRemotes = parseRemoteHeadRemotes(remoteRefsRes.status === 'fulfilled' ? remoteRefsRes.value : '', remotesMap)
     const hints = resolveBranchRemoteHints(branch, config, remoteHeadRemotes, remotesMap)
     selected = selectGitHubRemote(remotesMap, upstream, allowedHosts, hints)
+    if (selected) remotes = listGitHubRemotes(remotesMap, allowedHosts, selected.remoteName)
   }
   if (!selected && probeOriginUrl) {
     const parsed = parseGitHubRemoteUrl(probeOriginUrl, allowedHosts)
-    if (parsed) selected = { ...parsed, remoteName: 'origin' }
+    if (parsed) {
+      selected = { ...parsed, remoteName: 'origin' }
+      remotes = [{
+        remoteName: 'origin',
+        host: parsed.host,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        fullName: parsed.fullName,
+        url: parsed.url,
+      }]
+    }
   }
   if (!selected) return null
 
   return {
     ...selected,
+    remotes,
     root,
     branch,
     shortSha,

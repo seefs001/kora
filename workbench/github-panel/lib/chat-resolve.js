@@ -4,6 +4,7 @@ import {
   buildItemRefKey,
   fetchGlobalAdvisory,
   fetchRepoAdvisory,
+  normalizeCommitEntity,
   normalizeIssueOrPrEntity,
   parseChatRefDescriptor,
 } from './advisories.js'
@@ -17,12 +18,14 @@ import {
 
 export const CHAT_PREVIEW_MODES = new Set(['auto', 'cached', 'off'])
 export const DEFAULT_CHAT_PREVIEW_MODE = 'auto'
+export const MAX_BATCH_REFS = 40
+export const GQL_CHUNK = 15
+export const MAX_GQL_CHUNK_CONCURRENCY = 2
 
-const MAX_BATCH_REFS = 20
-const MAX_ENTITY_CACHE_ENTRIES = 256
-const MAX_NEG_CACHE_ENTRIES = 256
+const MAX_ENTITY_CACHE_ENTRIES = 512
+const MAX_NEG_CACHE_ENTRIES = 512
 const MAX_ADVISORY_CONCURRENCY = 4
-const BATCH_TIMEOUT_MS = 6_000
+const BATCH_TIMEOUT_MS = 10_000
 
 const ISSUE_PR_TTL_MS = 3 * 60_000
 const ADVISORY_TTL_MS = 30 * 60_000
@@ -230,6 +233,7 @@ export function createChatResolver(deps = {}) {
   }
 
   const lookupCachedItem = async (ref, now) => {
+    if (ref.kind === 'commit') return null
     const overviewKey = `${ref.host}/${ref.fullName}`
     const memOverview = overviewCache?.peek?.(overviewKey)
     const fromOverview = findItemInOverview(memOverview, ref, now)
@@ -331,62 +335,104 @@ export function createChatResolver(deps = {}) {
       }
 
       if (toFetch.length > 0) {
-        const batchPromise = (async () => {
-          if (isCooldownActive()) return new Map()
-          const mentionInputs = toFetch.map(ref => ({
-            key: ref.key,
-            kind: ref.kind === 'pr' ? 'pr' : 'issue',
-            host: ref.host,
-            owner: ref.owner,
-            repo: ref.repo,
-            fullName: ref.fullName,
-            number: ref.number,
-            url: ref.url,
-            explicit: true,
-          }))
-          const resolvedList = await runWithGhContext(
-            {
-              caller: 'dsh-github-panel (对话预览)',
-              sessionId,
-              manual: false,
-            },
-            () => resolveMentionsFn(mentionInputs, batchSignal, { throwOnError: true }),
-          )
-          const map = new Map()
-          const fetchedAt = nowFn()
-          for (const item of Array.isArray(resolvedList) ? resolvedList : []) {
-            const normalized = normalizeIssueOrPrEntity(item, fetchedAt)
-            if (!normalized) continue
-            const refKey = item.refKey || normalized.key
-            map.set(refKey, normalized)
-            writeEntityCache(refKey, normalized, ISSUE_PR_TTL_MS, fetchedAt)
-          }
-          for (const ref of toFetch) {
-            if (!map.has(ref.key)) {
-              setNegativeEntry(ref.key, {
-                expiresAt: fetchedAt + NEG_NOT_FOUND_TTL_MS,
-                reason: 'not-found',
-                authRelated: false,
+        const byHost = new Map()
+        for (const ref of toFetch) {
+          const list = byHost.get(ref.host) ?? []
+          list.push(ref)
+          byHost.set(ref.host, list)
+        }
+
+        const chunkEntries = []
+        for (const hostRefs of byHost.values()) {
+          for (let i = 0; i < hostRefs.length; i += GQL_CHUNK) {
+            const chunkRefs = hostRefs.slice(i, i + GQL_CHUNK)
+            let settleChunk
+            const chunkPromise = new Promise(resolve => { settleChunk = resolve })
+            chunkEntries.push({ chunkRefs, settleChunk })
+            for (const ref of chunkRefs) {
+              const itemPromise = chunkPromise.then(map => map.get(ref.key) ?? null).finally(() => {
+                if (inflight.get(ref.key) === itemPromise) inflight.delete(ref.key)
               })
+              inflight.set(ref.key, itemPromise)
+              tasks.push(itemPromise.then(entity => { if (entity) entities[ref.key] = entity }))
             }
           }
-          return map
-        })().catch(error => {
-          const failNow = nowFn()
-          for (const ref of toFetch) {
-            const neg = classifyNegativeEntry(error, ref.host, failNow)
-            setNegativeEntry(ref.key, neg)
-          }
-          return new Map()
-        })
-
-        for (const ref of toFetch) {
-          const itemPromise = batchPromise.then(map => map.get(ref.key) ?? null).finally(() => {
-            if (inflight.get(ref.key) === itemPromise) inflight.delete(ref.key)
-          })
-          inflight.set(ref.key, itemPromise)
-          tasks.push(itemPromise.then(entity => { if (entity) entities[ref.key] = entity }))
         }
+
+        tasks.push(runWithConcurrency(chunkEntries, MAX_GQL_CHUNK_CONCURRENCY, async ({ chunkRefs, settleChunk }) => {
+          try {
+            if (isCooldownActive()) {
+              settleChunk(new Map())
+              return
+            }
+            const mentionInputs = chunkRefs.map(ref => (
+              ref.kind === 'commit'
+                ? {
+                  key: ref.key,
+                  kind: 'commit',
+                  host: ref.host,
+                  owner: ref.owner,
+                  repo: ref.repo,
+                  fullName: ref.fullName,
+                  sha: ref.sha,
+                  shortSha: ref.shortSha,
+                  url: ref.url,
+                  explicit: true,
+                }
+                : {
+                  key: ref.key,
+                  kind: ref.kind === 'pr' ? 'pr' : 'issue',
+                  host: ref.host,
+                  owner: ref.owner,
+                  repo: ref.repo,
+                  fullName: ref.fullName,
+                  number: ref.number,
+                  url: ref.url,
+                  explicit: true,
+                }
+            ))
+            const resolvedList = await runWithGhContext(
+              {
+                caller: 'dsh-github-panel (对话预览)',
+                sessionId,
+                manual: false,
+              },
+              () => resolveMentionsFn(mentionInputs, batchSignal, { throwOnError: true }),
+            )
+            const map = new Map()
+            const fetchedAt = nowFn()
+            for (const item of Array.isArray(resolvedList) ? resolvedList : []) {
+              const normalized = item?.kind === 'commit'
+                ? normalizeCommitEntity(item, fetchedAt)
+                : normalizeIssueOrPrEntity(item, fetchedAt)
+              if (!normalized) continue
+              const refKey = item.refKey || normalized.key
+              const entity = refKey === normalized.key ? normalized : { ...normalized, key: refKey }
+              map.set(refKey, entity)
+              writeEntityCache(refKey, entity, ISSUE_PR_TTL_MS, fetchedAt)
+              if (normalized.key !== refKey) {
+                writeEntityCache(normalized.key, normalized, ISSUE_PR_TTL_MS, fetchedAt)
+              }
+            }
+            for (const ref of chunkRefs) {
+              if (!map.has(ref.key)) {
+                setNegativeEntry(ref.key, {
+                  expiresAt: fetchedAt + NEG_NOT_FOUND_TTL_MS,
+                  reason: 'not-found',
+                  authRelated: false,
+                })
+              }
+            }
+            settleChunk(map)
+          } catch (error) {
+            const failNow = nowFn()
+            for (const ref of chunkRefs) {
+              const neg = classifyNegativeEntry(error, ref.host, failNow)
+              setNegativeEntry(ref.key, neg)
+            }
+            settleChunk(new Map())
+          }
+        }))
       }
 
       for (const ref of awaitingInflight) {

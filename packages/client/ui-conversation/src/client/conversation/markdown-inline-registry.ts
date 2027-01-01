@@ -1,6 +1,7 @@
 /** Effect-owned settled-Markdown inline entity rules, revision snapshot, and deterministic evaluator. */
 import type {
   MarkdownInlineRule, MarkdownInlineSegment, MarkdownInlineSource, MarkdownInlineToken,
+  MarkdownLinkInput, MarkdownLinkMatch, MarkdownLinkRule,
 } from '../contract/markdown-inline.ts'
 import { ConversationDefinitionRegistry } from './definition-registry.ts'
 
@@ -116,6 +117,66 @@ export class MarkdownInlineRegistry extends ConversationDefinitionRegistry<Markd
       left.order - right.order || compareStrings(left.id, right.id))
     this.textRules = this.rules.filter(rule => rule.sources === undefined || rule.sources.includes('text'))
     this.inlineCodeRules = this.rules.filter(rule => rule.sources === undefined || rule.sources.includes('inlineCode'))
+    this.revision++
+    super.refresh()
+  }
+}
+
+/** Observable registry of settled-Markdown link matcher rules. */
+export class MarkdownLinkRegistry extends ConversationDefinitionRegistry<MarkdownLinkRule> {
+  private rules: readonly MarkdownLinkRule[] = []
+  private revision = 0
+
+  /**
+   * Register a uniquely named link rule; invalid IDs, duplicate IDs, and non-finite orders throw before publication.
+   * @param rule - synchronous link matcher with a nonempty ID and finite priority order.
+   * @returns idempotent disposer; disposal synchronously publishes a new revision.
+   */
+  register(rule: MarkdownLinkRule): () => void {
+    if (rule.id.length === 0) throw new Error('markdown-link rule ID must not be empty')
+    if (!Number.isFinite(rule.order)) throw new Error(`markdown-link rule "${rule.id}" order must be finite`)
+    return this.registerDefinition(
+      rule.id,
+      rule,
+      `markdown-link rule "${rule.id}" is already registered`,
+      `uiConversation.markdownLink.register(${JSON.stringify(rule.id)})`,
+    )
+  }
+
+  /**
+   * Read the observable rule revision for `useSyncExternalStore`.
+   * @returns monotonic revision incremented on every successful registration or disposal.
+   */
+  getSnapshot(): number {
+    return this.revision
+  }
+
+  /**
+   * Evaluate registered rules in ascending `(order, id)` order against one settled Markdown link.
+   * The first rule returning a match with a nonempty `kind` wins.
+   * @param link - Settled Markdown link input.
+   * @returns winning match descriptor, or `undefined` when no rule claims the link.
+   */
+  evaluate(link: MarkdownLinkInput): MarkdownLinkMatch | undefined {
+    if (link.href.length === 0 || this.rules.length === 0) return undefined
+    for (const rule of this.rules) {
+      let matched: MarkdownLinkMatch | null | undefined
+      try {
+        matched = rule.match(link)
+      } catch (error: unknown) {
+        console.error(`[ui-conversation] markdown-link rule "${rule.id}" failed:`, error)
+        continue
+      }
+      if (matched !== undefined && matched !== null && matched.kind.length > 0) {
+        return matched
+      }
+    }
+    return undefined
+  }
+
+  protected override refresh(): void {
+    this.rules = [...this.definitions.values()].sort((left, right) =>
+      left.order - right.order || compareStrings(left.id, right.id))
     this.revision++
     super.refresh()
   }

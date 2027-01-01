@@ -469,6 +469,35 @@ function resolveBranchRemoteHints(branch, config, remoteHeadRemotes, remotesMap)
   }
 }
 
+export function listGitHubRemotes(remotesMap, allowedHosts, selectedRemoteName = '') {
+  if (!(remotesMap instanceof Map) || remotesMap.size === 0) return []
+  const parsedList = []
+  let index = 0
+  for (const [remoteName, entry] of remotesMap.entries()) {
+    const parsed = parseGitHubRemoteUrl(entry?.fetch, allowedHosts) ?? parseGitHubRemoteUrl(entry?.push, allowedHosts)
+    if (!parsed) continue
+    const rank = remoteName === 'upstream'
+      ? 0
+      : (selectedRemoteName && remoteName === selectedRemoteName
+        ? 1
+        : (remoteName === 'origin' ? 2 : 3))
+    parsedList.push({
+      rank,
+      index: index++,
+      remote: {
+        remoteName,
+        host: parsed.host,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        fullName: parsed.fullName,
+        url: parsed.url,
+      },
+    })
+  }
+  parsedList.sort((a, b) => a.rank - b.rank || a.index - b.index)
+  return parsedList.map(item => item.remote)
+}
+
 export function selectGitHubRemote(remotesMap, upstreamRef, allowedHosts, hints = {}) {
   const candidates = []
   const addCandidate = name => {
@@ -617,9 +646,11 @@ export async function detectGitHubRepo(cwd, allowedHosts, signal) {
   const hints = resolveBranchRemoteHints(branch, config, remoteHeadRemotes, remotesMap)
   const selected = selectGitHubRemote(remotesMap, upstream, allowedHosts, hints)
   if (!selected) return null
+  const remotes = listGitHubRemotes(remotesMap, allowedHosts, selected.remoteName)
 
   return {
     ...selected,
+    remotes,
     root,
     branch,
     shortSha,
@@ -772,6 +803,8 @@ query($owner: String!, $name: String!) {
         headRefName
         baseRefName
         reviewDecision
+        mergeable
+        mergeStateStatus
         additions
         deletions
         changedFiles
@@ -833,6 +866,8 @@ function mapPullRequest(node) {
     headRefName: node.headRefName,
     baseRefName: node.baseRefName,
     reviewDecision: node.reviewDecision ?? null,
+    mergeable: typeof node.mergeable === 'string' ? node.mergeable : null,
+    mergeStateStatus: typeof node.mergeStateStatus === 'string' ? node.mergeStateStatus : null,
     additions: node.additions ?? 0,
     deletions: node.deletions ?? 0,
     changedFiles: node.changedFiles ?? 0,
@@ -1141,8 +1176,57 @@ export function extractGitHubMentions(events, defaultTarget = null, allowedHosts
   }))
 }
 
-function buildMentionGraphqlQuery(refs) {
-  const fields = refs.map((ref, idx) => `
+function mapCommit(node, fallback = {}) {
+  const oid = typeof node?.oid === 'string' && /^[0-9a-f]{7,40}$/i.test(node.oid)
+    ? node.oid.toLowerCase()
+    : (typeof fallback.sha === 'string' ? fallback.sha.toLowerCase() : '')
+  const shortSha = typeof node?.abbreviatedOid === 'string' && /^[0-9a-f]{7,40}$/i.test(node.abbreviatedOid)
+    ? node.abbreviatedOid.toLowerCase()
+    : oid.slice(0, 7)
+  const title = typeof node?.messageHeadline === 'string' && node.messageHeadline.trim()
+    ? node.messageHeadline.trim()
+    : shortSha
+  const author = node?.author?.user?.login || node?.author?.name || 'ghost'
+  const committedAt = node?.committedDate ?? node?.authoredDate ?? null
+  return {
+    sha: oid,
+    shortSha,
+    title,
+    messageHeadline: title,
+    url: node?.commitUrl || node?.url || fallback.url || '',
+    author,
+    committedAt,
+    updatedAt: committedAt,
+    additions: typeof node?.additions === 'number' ? node.additions : 0,
+    deletions: typeof node?.deletions === 'number' ? node.deletions : 0,
+    changedFiles: typeof node?.changedFilesIfAvailable === 'number'
+      ? node.changedFilesIfAvailable
+      : (typeof node?.changedFiles === 'number' ? node.changedFiles : 0),
+    checksState: node?.statusCheckRollup?.state ?? null,
+  }
+}
+
+export function buildMentionGraphqlQuery(refs) {
+  const fields = refs.map((ref, idx) => {
+    if (ref.kind === 'commit') {
+      const sha = typeof ref.sha === 'string' && /^[0-9a-f]{7,40}$/i.test(ref.sha) ? ref.sha.toLowerCase() : ''
+      if (!sha) return ''
+      return `
+    c${idx}: repository(owner: ${JSON.stringify(ref.owner)}, name: ${JSON.stringify(ref.repo)}) {
+      nameWithOwner
+      commit: object(expression: ${JSON.stringify(sha)}) {
+        __typename
+        ... on Commit {
+          oid abbreviatedOid commitUrl messageHeadline
+          committedDate authoredDate additions deletions changedFilesIfAvailable
+          author { name user { login } }
+          statusCheckRollup { state }
+        }
+      }
+    }
+  `
+    }
+    return `
     m${idx}: repository(owner: ${JSON.stringify(ref.owner)}, name: ${JSON.stringify(ref.repo)}) {
       nameWithOwner
       item: issueOrPullRequest(number: ${ref.number}) {
@@ -1156,7 +1240,8 @@ function buildMentionGraphqlQuery(refs) {
         }
         ... on PullRequest {
           number title url state isDraft createdAt updatedAt
-          headRefName baseRefName reviewDecision additions deletions changedFiles
+          headRefName baseRefName reviewDecision mergeable mergeStateStatus
+          additions deletions changedFiles
           author { login }
           comments { totalCount }
           labels(first: 5) { nodes { name color } }
@@ -1164,15 +1249,20 @@ function buildMentionGraphqlQuery(refs) {
         }
       }
     }
-  `).join('\n')
+  `
+  }).filter(Boolean).join('\n')
   return `query {\n${fields}\n}`
 }
 
 export async function resolveGitHubMentions(refs, signal, options = {}) {
-  const { throwOnError = false } = options
+  const { throwOnError = false, runGraphql = runGhGraphqlTolerant } = options
   if (!Array.isArray(refs) || refs.length === 0) return []
 
-  const itemRefs = refs.filter(ref => ref.kind !== 'run')
+  const itemRefs = refs.filter(ref => {
+    if (!ref || ref.kind === 'run') return false
+    if (ref.kind === 'commit') return typeof ref.sha === 'string' && /^[0-9a-f]{7,40}$/i.test(ref.sha)
+    return Number.isSafeInteger(ref.number) && ref.number > 0
+  })
   if (itemRefs.length === 0) return []
 
   const resolvedByKey = new Map()
@@ -1187,13 +1277,29 @@ export async function resolveGitHubMentions(refs, signal, options = {}) {
   const hostTasks = [...itemsByHost.entries()].map(async ([host, hostRefs]) => {
     const query = buildMentionGraphqlQuery(hostRefs)
     try {
-      const payload = await runGhGraphqlTolerant([
+      const payload = await runGraphql([
         'api', 'graphql',
         '--hostname', host,
         '-f', `query=${query}`,
       ], signal)
       const data = payload?.data ?? {}
       hostRefs.forEach((ref, idx) => {
+        if (ref.kind === 'commit') {
+          const repoNode = data[`c${idx}`]
+          const commit = repoNode?.commit
+          if (!commit || commit.__typename !== 'Commit') return
+          const canonicalFull = repoNode.nameWithOwner || ref.fullName
+          const [canonicalOwner, canonicalRepo] = canonicalFull.includes('/') ? canonicalFull.split('/') : [ref.owner, ref.repo]
+          resolvedByKey.set(ref.key, {
+            kind: 'commit',
+            host: ref.host,
+            owner: canonicalOwner,
+            repo: canonicalRepo,
+            fullName: canonicalFull,
+            ...mapCommit(commit, ref),
+          })
+          return
+        }
         const repoNode = data[`m${idx}`]
         const item = repoNode?.item
         if (!item) return
@@ -1223,6 +1329,26 @@ export async function resolveGitHubMentions(refs, signal, options = {}) {
       if (throwOnError) throw error
       for (const ref of hostRefs) {
         if (!ref.explicit) continue
+        if (ref.kind === 'commit') {
+          const sha = ref.sha.toLowerCase()
+          const shortSha = sha.slice(0, 7)
+          resolvedByKey.set(ref.key, {
+            kind: 'commit',
+            host: ref.host,
+            owner: ref.owner,
+            repo: ref.repo,
+            fullName: ref.fullName,
+            sha,
+            shortSha,
+            title: `${ref.fullName}@${shortSha}`,
+            url: ref.url,
+            author: '',
+            committedAt: null,
+            updatedAt: null,
+            unresolved: true,
+          })
+          continue
+        }
         resolvedByKey.set(ref.key, {
           kind: ref.kind === 'pr' ? 'pr' : 'issue',
           host: ref.host,
@@ -1550,6 +1676,8 @@ query($owner: String!, $name: String!, $number: Int!) {
       headRefName
       baseRefName
       reviewDecision
+      mergeable
+      mergeStateStatus
       additions
       deletions
       changedFiles
@@ -1715,6 +1843,8 @@ export async function fetchGitHubPrDetail(target, prNumber, signal, options = {}
     headRefName: prNode.headRefName ?? '',
     baseRefName: prNode.baseRefName ?? '',
     reviewDecision: prNode.reviewDecision ?? null,
+    mergeable: typeof prNode.mergeable === 'string' ? prNode.mergeable : null,
+    mergeStateStatus: typeof prNode.mergeStateStatus === 'string' ? prNode.mergeStateStatus : null,
     checksState: lastCommit?.statusCheckRollup?.state ?? null,
     headSha: lastCommit?.oid ?? null,
     additions: prNode.additions ?? 0,

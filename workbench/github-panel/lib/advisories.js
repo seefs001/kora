@@ -8,6 +8,7 @@ import {
 
 export const DEFAULT_CHAT_REF_LIMIT = 16
 export const GHSA_ID_RE = /^GHSA-[2-9cfghjmpqrvwx]{4}-[2-9cfghjmpqrvwx]{4}-[2-9cfghjmpqrvwx]{4}$/i
+export const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i
 
 const ADVISORY_TIMEOUT_MS = 6_000
 const ADVISORY_MAX_BUFFER = 2 * 1024 * 1024
@@ -21,6 +22,7 @@ const VALID_REPO_STATES = new Set(['published', 'closed', 'withdrawn', 'draft', 
 const VALID_GLOBAL_TYPES = new Set(['reviewed', 'unreviewed', 'malware'])
 
 const URL_ITEM_RE = /https?:\/\/([a-z0-9.-]+)\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/(issues|pull)\/([1-9]\d{0,9})(?![0-9A-Za-z_-])/gi
+const URL_COMMIT_RE = /https?:\/\/([a-z0-9.-]+)\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/commit\/([0-9a-f]{7,40})(?![0-9A-Za-z_-])/gi
 const URL_GLOBAL_GHSA_RE = /https?:\/\/([a-z0-9.-]+)\/advisories\/(GHSA-[2-9cfghjmpqrvwx]{4}-[2-9cfghjmpqrvwx]{4}-[2-9cfghjmpqrvwx]{4})(?![A-Za-z0-9_-])/gi
 const URL_REPO_GHSA_RE = /https?:\/\/([a-z0-9.-]+)\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/security\/advisories\/(GHSA-[2-9cfghjmpqrvwx]{4}-[2-9cfghjmpqrvwx]{4}-[2-9cfghjmpqrvwx]{4})(?![A-Za-z0-9_-])/gi
 const STANDALONE_GHSA_RE = /(^|[^A-Za-z0-9_./:-])(GHSA-[2-9cfghjmpqrvwx]{4}-[2-9cfghjmpqrvwx]{4}-[2-9cfghjmpqrvwx]{4})(?![A-Za-z0-9_-])/gi
@@ -42,6 +44,13 @@ export function normalizeGhsaId(raw) {
   const trimmed = raw.trim()
   if (!GHSA_ID_RE.test(trimmed)) return null
   return `GHSA-${trimmed.slice(5).toLowerCase()}`
+}
+
+export function normalizeCommitSha(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!COMMIT_SHA_RE.test(trimmed)) return null
+  return trimmed.toLowerCase()
 }
 
 export function stripFencedCodeBlocks(text) {
@@ -70,6 +79,10 @@ export function stripFencedCodeBlocks(text) {
 
 export function buildItemRefKey(host, owner, repo, number) {
   return `item:${String(host).toLowerCase()}/${String(owner).toLowerCase()}/${String(repo).toLowerCase()}#${number}`
+}
+
+export function buildCommitRefKey(host, owner, repo, sha) {
+  return `commit:${String(host).toLowerCase()}/${String(owner).toLowerCase()}/${String(repo).toLowerCase()}@${String(sha).toLowerCase()}`
 }
 
 export function buildGlobalAdvisoryRefKey(host, ghsaId) {
@@ -120,6 +133,30 @@ export function extractChatGitHubRefs(text, allowedHosts = normalizeHosts(), opt
         fullName: target.fullName,
         number,
         url: `https://${target.host}/${target.owner}/${target.repo}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
+        explicit: true,
+        raw: m[0],
+      },
+    })
+  }
+
+  for (const m of cleaned.matchAll(URL_COMMIT_RE)) {
+    const host = m[1].toLowerCase()
+    const target = validateRepoTarget(host, m[2], m[3], hosts)
+    const sha = normalizeCommitSha(m[4])
+    if (!target || !sha) continue
+    hits.push({
+      index: m.index,
+      priority: 1,
+      ref: {
+        key: buildCommitRefKey(target.host, target.owner, target.repo, sha),
+        kind: 'commit',
+        host: target.host,
+        owner: target.owner,
+        repo: target.repo,
+        fullName: target.fullName,
+        sha,
+        shortSha: sha.slice(0, 7),
+        url: `https://${target.host}/${target.owner}/${target.repo}/commit/${sha}`,
         explicit: true,
         raw: m[0],
       },
@@ -275,6 +312,24 @@ export function parseChatRefDescriptor(input, allowedHosts = normalizeHosts()) {
       host,
       ghsaId,
       url: `https://${host}/advisories/${ghsaId}`,
+      explicit: true,
+    }
+  }
+
+  if (kind === 'commit') {
+    const target = validateRepoTarget(host, input.owner, input.repo, hosts)
+    const sha = normalizeCommitSha(input.sha ?? input.oid)
+    if (!target || !sha) return null
+    return {
+      key: buildCommitRefKey(target.host, target.owner, target.repo, sha),
+      kind: 'commit',
+      host: target.host,
+      owner: target.owner,
+      repo: target.repo,
+      fullName: target.fullName,
+      sha,
+      shortSha: sha.slice(0, 7),
+      url: `https://${target.host}/${target.owner}/${target.repo}/commit/${sha}`,
       explicit: true,
     }
   }
@@ -508,6 +563,8 @@ export function normalizeIssueOrPrEntity(item, fetchedAt = Date.now()) {
       headRefName: typeof item.headRefName === 'string' ? item.headRefName : '',
       baseRefName: typeof item.baseRefName === 'string' ? item.baseRefName : '',
       reviewDecision: typeof item.reviewDecision === 'string' ? item.reviewDecision : null,
+      mergeable: typeof item.mergeable === 'string' && item.mergeable ? item.mergeable : null,
+      mergeStateStatus: typeof item.mergeStateStatus === 'string' && item.mergeStateStatus ? item.mergeStateStatus : null,
       checksState: typeof item.checksState === 'string' ? item.checksState : null,
       additions: typeof item.additions === 'number' ? item.additions : 0,
       deletions: typeof item.deletions === 'number' ? item.deletions : 0,
@@ -518,6 +575,63 @@ export function normalizeIssueOrPrEntity(item, fetchedAt = Date.now()) {
     ...base,
     stateReason: typeof item.stateReason === 'string' ? item.stateReason : null,
     assignees: Array.isArray(item.assignees) ? item.assignees.filter(a => typeof a === 'string' && a).slice(0, 5) : [],
+  }
+}
+
+export function normalizeCommitEntity(item, fetchedAt = Date.now()) {
+  if (!item || typeof item !== 'object') return null
+  if (item.unresolved || item.state === 'UNKNOWN') return null
+  if (item.kind && item.kind !== 'commit') return null
+  const host = typeof item.host === 'string' && item.host.trim() ? item.host.trim().toLowerCase() : 'github.com'
+  const owner = typeof item.owner === 'string' ? item.owner.trim() : ''
+  const repo = typeof item.repo === 'string' ? item.repo.trim() : ''
+  const sha = normalizeCommitSha(item.sha ?? item.oid)
+  if (!owner || !repo || !sha) return null
+  const fullName = item.fullName || `${owner}/${repo}`
+  const shortSha = normalizeCommitSha(item.shortSha ?? item.abbreviatedOid) ?? sha.slice(0, 7)
+  const title = typeof item.title === 'string' && item.title.trim()
+    ? item.title.trim()
+    : (typeof item.messageHeadline === 'string' && item.messageHeadline.trim() ? item.messageHeadline.trim() : shortSha)
+  const author = typeof item.author === 'string'
+    ? item.author
+    : (item.author?.user?.login || item.author?.name || '')
+  const committedAt = typeof item.committedAt === 'string'
+    ? item.committedAt
+    : (typeof item.committedDate === 'string'
+      ? item.committedDate
+      : (typeof item.authoredDate === 'string' ? item.authoredDate : null))
+  const updatedAt = typeof item.updatedAt === 'string' ? item.updatedAt : committedAt
+  const key = typeof item.refKey === 'string' && item.refKey.startsWith('commit:')
+    ? item.refKey
+    : buildCommitRefKey(host, owner, repo, sha)
+  const url = typeof item.url === 'string' && /^https:\/\//i.test(item.url)
+    ? item.url
+    : (typeof item.commitUrl === 'string' && /^https:\/\//i.test(item.commitUrl)
+      ? item.commitUrl
+      : `https://${host}/${owner}/${repo}/commit/${sha}`)
+  return {
+    key,
+    kind: 'commit',
+    host,
+    owner,
+    repo,
+    fullName,
+    sha,
+    shortSha,
+    url,
+    title,
+    author,
+    committedAt,
+    updatedAt,
+    checksState: typeof item.checksState === 'string'
+      ? item.checksState
+      : (typeof item.statusCheckRollup?.state === 'string' ? item.statusCheckRollup.state : null),
+    additions: typeof item.additions === 'number' ? item.additions : 0,
+    deletions: typeof item.deletions === 'number' ? item.deletions : 0,
+    changedFiles: typeof item.changedFiles === 'number'
+      ? item.changedFiles
+      : (typeof item.changedFilesIfAvailable === 'number' ? item.changedFilesIfAvailable : 0),
+    fetchedAt,
   }
 }
 

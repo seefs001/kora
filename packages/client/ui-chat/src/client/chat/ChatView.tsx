@@ -7,7 +7,8 @@ import type {
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import {
   Button, FenceCodeBlock, IconChevronDownOutlineRegular, MarkdownDelegateProvider, Modal,
-  type MarkdownDelegateFenceInfo, type MarkdownDelegateInlineInfo, type MarkdownMenuTarget,
+  type MarkdownDelegateFenceInfo, type MarkdownDelegateInlineInfo, type MarkdownDelegateLinkInfo,
+  type MarkdownMenuTarget,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { isAtOrOutside } from '../contract/group-tree.ts'
 import type { ChatFlowHookContext, ChatViewSlotProps, OpenFileOptions } from '../contract/slots.ts'
@@ -56,7 +57,7 @@ export function ChatView({
   useSession, useChat, useConversation, renderSlot,
   sessionId, openFile, openExternalLink, resolveFilePath, useContextMenu,
   loadOlder, consumeOlder, loadThrough, loadImage, inspectCall, inspectRequest, chatScroll, forkAt,
-  usePresentation, useProjection, useInteractionIds, dispatchInteraction, markdownInline, t, fileDrag,
+  usePresentation, useProjection, useInteractionIds, dispatchInteraction, markdownInline, markdownLink, t, fileDrag,
 }: ChatViewSlotProps) {
   const { getTriggerProps } = useContextMenu()
   const execHost = useProjection('workingDirectoryHost') ?? undefined
@@ -147,6 +148,39 @@ export function ChatView({
       })
     }
   }, [markdownInline, markdownInlineRevision, renderSlot])
+  const markdownLinkRevision = useSyncExternalStore(
+    markdownLink?.subscribe ?? noopSubscribe,
+    markdownLink?.getSnapshot ?? zeroSnapshot,
+  )
+  const renderLink = useMemo(() => {
+    if (markdownLink === undefined || markdownLinkRevision === 0 || !markdownLink.hasRules()) {
+      return undefined
+    }
+    return (info: MarkdownDelegateLinkInfo) => {
+      const match = markdownLink.evaluate({
+        href: info.href,
+        authoredUrl: info.authoredUrl,
+        text: info.text,
+        ...(info.title === undefined ? {} : { title: info.title }),
+        imageOnly: info.imageOnly,
+      })
+      if (match === undefined) return undefined
+      const rendered = renderSlot('conversation.chat.markdown.link', {
+        href: info.href,
+        authoredUrl: info.authoredUrl,
+        text: info.text,
+        ...(info.title === undefined ? {} : { title: info.title }),
+        children: info.children,
+        imageOnly: info.imageOnly,
+        match,
+        defaultAnchor: info.defaultAnchor,
+      }, {
+        entryKey: match.kind,
+        fallback: info.defaultAnchor,
+      })
+      return rendered ?? undefined
+    }
+  }, [markdownLink, markdownLinkRevision, renderSlot])
   const running = useSession(s => s.running)
   // Fold transitions run while a Turn is live, while an input is pending, and briefly after settling.
   const [motionTail, setMotionTail] = useState(false)
@@ -308,6 +342,7 @@ export function ChatView({
               fileImages={fileImages}
               renderCode={renderCode}
               renderInline={renderInline}
+              renderLink={renderLink}
             >
               <CardNavigation.Provider value={resolveCard}>{chatFlow}</CardNavigation.Provider>
             </MarkdownDelegateProvider>

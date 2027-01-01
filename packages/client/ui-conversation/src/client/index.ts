@@ -26,8 +26,9 @@ export type {
 export type { UserTextRegistry } from './conversation/user-text-registry.ts'
 export type {
   MarkdownInlineRule, MarkdownInlineSegment, MarkdownInlineSource, MarkdownInlineToken,
+  MarkdownLinkInput, MarkdownLinkMatch, MarkdownLinkRule,
 } from './contract/markdown-inline.ts'
-export type { MarkdownInlineRegistry } from './conversation/markdown-inline-registry.ts'
+export type { MarkdownInlineRegistry, MarkdownLinkRegistry } from './conversation/markdown-inline-registry.ts'
 export { apply, inject } from './apply.ts'
 export { UiConversation } from './conversation/assembly.ts'
 export type { ConversationBinding } from './conversation/assembly.ts'

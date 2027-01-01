@@ -695,3 +695,10 @@
 .markdown .fenceSeat :is(:global(.md-code-block), :global(.katex-display)) {
   margin-block: 0;
 }
+
+.delegatedLink {
+  display: inline;
+  -webkit-user-drag: none;
+  -webkit-user-select: text;
+  user-select: text;
+}
