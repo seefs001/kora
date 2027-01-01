@@ -18,7 +18,7 @@ import type {
   RequestFinishAction,
 } from '@deepseek-ai/dsh-agent'
 import { AgentModel, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall, PromptTier, RequestManifest } from '@deepseek-ai/dsh-llm'
 import {
   LlmError,
   createAssistantMessage,
@@ -32,7 +32,11 @@ import { createScope } from '@deepseek-ai/dsh-scope'
 import type { EpochHeader, RequestContext, Session, SessionId, SessionSeq, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
 import { ToolCallRecovery } from '@deepseek-ai/dsh-session'
 import { canonicalHeader, headerEquals } from '@deepseek-ai/dsh-session-store'
-import { renderContextSections } from '@deepseek-ai/dsh-system-prompt'
+import {
+  compileRequestManifest,
+  orderStepMessagesByTier,
+  partitionContextSections,
+} from '@deepseek-ai/dsh-system-prompt'
 import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import { ToolBatchExecutionError } from '@deepseek-ai/dsh-tools'
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
@@ -125,7 +129,9 @@ export class ReactLoopAgent implements Agent {
   private requestHeaderLogged = false
   /** Surface generation at attachment or the preceding built request. */
   private requestSurfaceGeneration: number
+  private readonly workspaceStaticContext: RuntimeContextProjection
   private readonly runtimeContext: RuntimeContextProjection
+  private lastRequestManifest: RequestManifest | undefined
   /** Process-local revision of assistant frames for this attached Session. */
   private assistantStreamRevision = 0
   private assistantAttemptCounter = 0
@@ -148,7 +154,16 @@ export class ReactLoopAgent implements Agent {
     this.model = new AgentModel(projections.modelSelection, session, options)
     this.inbox = new ReactLoopInbox(projections.inbox, session, this.dispatch)
     this.phase = { kind: 'idle', lastTurn }
-    this.runtimeContext = new RuntimeContextProjection(this.ctx, session)
+    this.workspaceStaticContext = new RuntimeContextProjection(this.ctx, session, 'workspace-static-context')
+    this.runtimeContext = new RuntimeContextProjection(this.ctx, session, 'runtime-context')
+    // Restore the latest logged manifest so resumed sessions keep accurate prefix-diff continuity.
+    // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+    for (const event of session.snapshotEvents().toReversed()) {
+      if (event.type === 'request/manifest') {
+        this.lastRequestManifest = event.data
+        break
+      }
+    }
   }
 
   get status(): AgentStatus {
@@ -317,11 +332,17 @@ export class ReactLoopAgent implements Agent {
     const decision = await this.dispatch.waterfall(
       'agent/pre-step', { messages: claimed, ...position, signal, modelSelection: selection },
       (): Promise<PreStepDecision> => {
-        const sections = renderContextSections(assembly)
-        const context = this.runtimeContext.project(sections)
+        const { staticSections, sessionSections } = partitionContextSections(assembly)
+        const staticContext = this.workspaceStaticContext.project(staticSections)
+        const context = this.runtimeContext.project(sessionSections)
+        const messages = [
+          ...staticContext === undefined ? [] : [staticContext],
+          ...claimed,
+          ...context === undefined ? [] : [context],
+        ]
         return Promise.resolve<PreStepDecision>({
           kind: 'enter',
-          messages: context === undefined ? claimed : [...claimed, context],
+          messages,
         })
       },
     )
@@ -453,32 +474,58 @@ export class ReactLoopAgent implements Agent {
       const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, {
         ...assembleContextFor(this, signal), modelSelection: decision.selection, toolStep: decision.toolStep,
       })
-      const sections = renderContextSections(currentContext)
-      const context = this.runtimeContext.project(sections)
+      const { staticSections, sessionSections, sectionTiers, contextTiers } = partitionContextSections(currentContext)
+      const staticContext = this.workspaceStaticContext.project(staticSections)
+      const context = this.runtimeContext.project(sessionSections)
       signal.throwIfAborted()
       const startsRequestSeries = firstAttempt && decision.startsRequestSeries === true
+      let staticAdmitted = false
       let contextAdmitted = false
       // A retry writes only the rebuild that an intervening compaction requires.
       for (const { message, intent } of assembly.systemUpdates(!firstAttempt)) {
         this.session.append('system/message', { turn, step, message }, intent)
       }
+      const entering: UserMessage[] = []
       if (firstAttempt) {
         for (const message of decision.messages) {
-          if (message.source.kind === 'runtime-context') {
+          if (message.source.kind === 'workspace-static-context') {
+            if (staticContext !== undefined && !staticAdmitted) {
+              entering.push(staticContext)
+              staticAdmitted = true
+            }
+          } else if (message.source.kind === 'runtime-context') {
             if (context !== undefined && !contextAdmitted) {
-              this.session.append('user/message', context, { surfaceOp: 'append' })
+              entering.push(context)
               contextAdmitted = true
             }
           } else {
-            this.session.append('user/message', message, { surfaceOp: 'append' })
+            entering.push(message)
           }
         }
       }
+      if (staticContext !== undefined && !staticAdmitted) {
+        entering.push(staticContext)
+      }
       if (context !== undefined && !contextAdmitted) {
-        this.session.append('user/message', context, { surfaceOp: 'append' })
+        entering.push(context)
+      }
+      // Compile entering user-role messages in canonical 4-tier prefix order:
+      // Tier 1 (workspace-static: dsh-fs:contracts, AGENTS.md, skill-catalog)
+      // -> Tier 2 (session-header: runtime-context)
+      // -> Tier 3 (volatile-tail: claimed user prompt & tail reminders).
+      for (const message of orderStepMessagesByTier(entering)) {
+        this.session.append('user/message', message, { surfaceOp: 'append' })
       }
       firstAttempt = false
-      const request = this.buildRequest(config, preparedCall, assembly.tools, { turn, step }, startsRequestSeries, signal)
+      const request = this.buildRequest(
+        config,
+        preparedCall,
+        assembly.tools,
+        { turn, step },
+        startsRequestSeries,
+        signal,
+        { sectionTiers, contextTiers },
+      )
       const live = new AssistantStreamAttempt(
         this.session.id,
         ++this.assistantAttemptCounter,
@@ -679,6 +726,10 @@ export class ReactLoopAgent implements Agent {
     position: { turn: number; step: number },
     startsRequestSeries: boolean,
     signal: AbortSignal,
+    tierHints?: {
+      readonly sectionTiers: ReadonlyMap<string, PromptTier>
+      readonly contextTiers: ReadonlyMap<string, PromptTier>
+    },
   ): GenerateOptions {
     const { session } = this
     const surfaceGeneration = session.surface.contentGeneration
@@ -745,6 +796,27 @@ export class ReactLoopAgent implements Agent {
     // canonicalHeader is shallow; append logs a detached snapshot, not these local values.
     deepFreeze(header)
     const boundaryMessages = session.deriveMessages()
+    const manifest = compileRequestManifest({
+      turn: position.turn,
+      step: position.step,
+      sessionId: String(this.session.id),
+      messages: boundaryMessages,
+      ...header.tools === undefined ? {} : { tools: header.tools },
+      ...tierHints === undefined ? {} : { sectionTiers: tierHints.sectionTiers, contextTiers: tierHints.contextTiers },
+      ...this.lastRequestManifest === undefined ? {} : { previousManifest: this.lastRequestManifest },
+      compacted: startsSeries,
+    })
+    if (manifest.violations !== undefined && manifest.violations.length > 0) {
+      this.loopCtx.logger.warn(
+        'agent "%s": static prompt tier cache pollution detected (%d violation(s)): %s',
+        this.id,
+        manifest.violations.length,
+        manifest.violations.map(v => `${v.entryId}[${v.kind}]`).join(', '),
+      )
+    }
+    session.append('request/manifest', manifest)
+    this.lastRequestManifest = manifest
+    deepFreeze(manifest)
     for (const message of boundaryMessages) {
       if (this.frozenMessages.has(message)) continue
       deepFreeze(message)
@@ -757,6 +829,7 @@ export class ReactLoopAgent implements Agent {
       toolHistory: session.toolHistory(),
       ...header.tools !== undefined ? { tools: header.tools } : {},
       sessionId: this.session.id,
+      promptManifest: manifest,
       signal,
     }))
     return request

@@ -28,6 +28,8 @@ window.__ModuleLoader__.load({
         sourceReported: 'Reported input',
         sourceEstimated: 'Estimated',
         secCategories: 'Categories',
+        secManifest: 'Injection manifest (4 tiers)',
+        secManifestDiff: 'Step-to-step prefix diff',
         secByTool: 'Tool results by tool',
         secHeavyResults: 'Largest tool results',
         secSchemas: 'Largest tool schemas',
@@ -37,12 +39,21 @@ window.__ModuleLoader__.load({
         calls: '{n} calls',
         cat_system: 'System prompt',
         cat_tools: 'Tool schemas',
+        cat_hostContext: 'Host static & session context',
         cat_user: 'User messages',
         cat_assistant: 'Assistant text',
         cat_reasoning: 'Reasoning',
         cat_toolCalls: 'Tool calls',
         cat_toolResults: 'Tool results',
         free: 'Free headroom',
+        tier_immutable_global: 'Tier 0 · Immutable global',
+        tier_workspace_static: 'Tier 1 · Workspace static',
+        tier_session_header: 'Tier 2 · Session header',
+        tier_volatile_tail: 'Tier 3 · Volatile tail',
+        cache_cached: 'cached',
+        cache_uncached: 'uncached',
+        cache_busted: 'busted',
+        manifestAuthoritative: 'Authoritative manifest',
       },
       zh: {
         title: '上下文构成透视',
@@ -63,6 +74,8 @@ window.__ModuleLoader__.load({
         sourceReported: '上报输入',
         sourceEstimated: '估算值',
         secCategories: '分类占用',
+        secManifest: '注入清单（4 层前缀）',
+        secManifestDiff: '相邻步前缀 Diff',
         secByTool: '按工具汇总回传',
         secHeavyResults: '体积最大的工具输出',
         secSchemas: '体积最大的工具声明',
@@ -72,12 +85,21 @@ window.__ModuleLoader__.load({
         calls: '{n} 次',
         cat_system: '系统提示词',
         cat_tools: '工具声明',
+        cat_hostContext: '宿主静态与会话头',
         cat_user: '用户消息',
         cat_assistant: '助手正文',
         cat_reasoning: '思考推理',
         cat_toolCalls: '工具入参',
         cat_toolResults: '工具输出',
         free: '剩余余量',
+        tier_immutable_global: 'Tier 0 · 全局不可变层',
+        tier_workspace_static: 'Tier 1 · 工作区静态层',
+        tier_session_header: 'Tier 2 · 会话动态头',
+        tier_volatile_tail: 'Tier 3 · 易变对话尾',
+        cache_cached: '命中',
+        cache_uncached: '未缓存',
+        cache_busted: '失效',
+        manifestAuthoritative: '权威清单',
       },
     }
 
@@ -218,9 +240,38 @@ window.__ModuleLoader__.load({
                   : null,
                 h('div', { className: 'pi-ctx-tags' },
                   Tag ? h(Tag, { tone: 'neutral' }, data.reportedInput ? t('sourceReported') : t('sourceEstimated')) : null,
+                  data.manifestSource === 'authoritative' && Tag ? h(Tag, { tone: 'neutral' }, t('manifestAuthoritative')) : null,
                   Tag ? h(Tag, { tone: 'neutral' }, `${t('schemas')}: ${data.toolSchemaCount}`) : null,
                   data.freeTokens !== null && Tag ? h(Tag, { tone: 'neutral' }, `${t('free')}: ${fmtNum(data.freeTokens)}`) : null,
                   data.compactionCount > 0 && Tag ? h(Tag, { tone: 'neutral' }, `${t('compactions')}: ${data.compactionCount}`) : null),
+                data.manifestDiff
+                  ? h('div', { className: 'pi-ctx-section' },
+                    h('h4', { className: 'pi-ctx-sec-title' },
+                      `${t('secManifestDiff')} (T${data.manifestDiff.fromStep.turn}S${data.manifestDiff.fromStep.step} → T${data.manifestDiff.toStep.turn}S${data.manifestDiff.toStep.step})`),
+                    h('p', { className: `pi-ctx-diff-summary${data.manifestDiff.firstDivergence ? ' is-miss' : ' is-hit'}` },
+                      data.manifestDiff.summary),
+                    data.manifestDiff.changes?.length
+                      ? data.manifestDiff.changes.slice(0, 8).map(item => h('div', { key: `${item.index}-${item.id}`, className: 'pi-ctx-item' },
+                        h('span', { className: 'pi-ctx-item-name' }, `#${item.index} ${item.id}`),
+                        h('span', { className: 'pi-ctx-item-preview' }, `${item.tier} · ${item.change}${item.bustReason ? ` (${item.bustReason})` : ''}`),
+                        h('span', { className: 'pi-ctx-item-tok' }, `${fmtNum(item.currentTokens ?? item.previousTokens ?? 0)} tok`)))
+                      : null)
+                  : null,
+                data.manifestTiers?.some(tier => tier.entryCount > 0)
+                  ? h('div', { className: 'pi-ctx-section' },
+                    h('h4', { className: 'pi-ctx-sec-title' }, t('secManifest')),
+                    data.manifestTiers.filter(tier => tier.entryCount > 0).map(tier => h('div', { key: tier.tier, className: 'pi-ctx-tier' },
+                      h('div', { className: 'pi-ctx-tier-head' },
+                        h('span', { className: 'pi-ctx-tier-name' }, t(`tier_${tier.tier.replace('-', '_')}`)),
+                        h('span', { className: 'pi-ctx-row-val' }, `${fmtNum(tier.bytes)} B · ${fmtNum(tier.estimatedTokens)} tok`)),
+                      tier.entries.map(entry => h('div', { key: entry.id, className: 'pi-ctx-item' },
+                        h('span', { className: 'pi-ctx-item-name', title: entry.id }, entry.owner),
+                        h('span', { className: 'pi-ctx-item-preview' },
+                          `${fmtNum(entry.bytes)} B · `,
+                          h('span', { className: `pi-ctx-cache-badge is-${entry.cacheStatus}` },
+                            `${t(`cache_${entry.cacheStatus}`)}${entry.bustReason ? `:${entry.bustReason}` : ''}`)),
+                        h('span', { className: 'pi-ctx-item-tok' }, `${fmtNum(entry.estimatedTokens)} tok`))))))
+                  : null,
                 h('div', { className: 'pi-ctx-section' },
                   h('h4', { className: 'pi-ctx-sec-title' }, t('secCategories')),
                   data.categories.filter(c => c.tokens > 0).length
@@ -315,6 +366,16 @@ window.__ModuleLoader__.load({
 .pi-ctx-item-tok{font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary)}
 .pi-ctx-status,.pi-ctx-empty{margin:4px 0;font-size:13px;color:var(--dsw-alias-label-secondary)}
 .pi-ctx-error{margin:4px 0;font-size:13px;color:var(--dsw-alias-state-error-primary)}
+.pi-ctx-tier{display:flex;flex-direction:column;gap:4px;padding:6px 8px;border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm,6px);background:var(--dsw-alias-card-fill)}
+.pi-ctx-tier-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-size:12px;font-weight:600;color:var(--dsw-alias-label-primary)}
+.pi-ctx-tier-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pi-ctx-cache-badge{font-family:var(--ds-font-family-code,monospace);font-size:11px;padding:0 4px;border-radius:4px}
+.pi-ctx-cache-badge.is-cached{color:var(--dsw-alias-state-business-primary)}
+.pi-ctx-cache-badge.is-uncached{color:var(--dsw-alias-label-tertiary)}
+.pi-ctx-cache-badge.is-busted{color:var(--dsw-alias-state-error-primary);font-weight:600}
+.pi-ctx-diff-summary{margin:0;font-size:12px;line-height:17px;padding:6px 8px;border-radius:var(--dsw-radius-sm,6px);border:.5px solid var(--dsw-alias-border-l2)}
+.pi-ctx-diff-summary.is-hit{color:var(--dsw-alias-state-business-primary)}
+.pi-ctx-diff-summary.is-miss{color:var(--dsw-alias-state-error-primary)}
 ` },
     },
   }),

@@ -4,14 +4,12 @@ import { normalizePiArgs } from './claude-aliases.js'
 import { borrowRunnerPool } from './moe-runner.js'
 import { isDirectOnly, toolAccessor, withToolNameGuidance } from './loadout.js'
 import { HOST_PROMPT } from './prompt-policy.js'
-import { createCodemodeToolDefinition, formatCodemodeModelsContext, getNativeCodemodeDocsReference } from './codemode-budget.js'
+import { createCodemodeToolDefinition } from './codemode-budget.js'
 import { codemodeSession } from './state.js'
 import { rememberNestedSkill, nestedSkillProofs } from './skill-context.js'
 import { withCodemodeSyntaxGuidance } from './codemode-syntax.js'
 import { ReadTracker, formatBatchRepeatNote } from './read-tracker.js'
 import { PathRuleTracker } from './path-rules.js'
-
-const CODEMODE_MODELS_CONTEXT_NAME = 'pi-tools:codemode-models'
 
 function isAcpExecutionContext(session, scope, loadout, toolStep) {
   if (toolStep && typeof loadout?.isAcpExecution === 'function') {
@@ -186,17 +184,8 @@ export class PiExecutor {
       }
     }, { global: true })
     const disposePromptHooks = []
-    if (typeof ctx?.systemPrompt?.context === 'function') {
-      const disposeContext = ctx.systemPrompt.context({
-        name: CODEMODE_MODELS_CONTEXT_NAME,
-        order: 217,
-        interpolate: false,
-        text: ({ session, scope, toolStep }) => this.codemodeModelsContext(session, scope, toolStep),
-      })
-      if (typeof disposeContext === 'function') disposePromptHooks.push(disposeContext)
-    }
     if (typeof ctx?.on === 'function') {
-      const disposeAssemble = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+      const disposeAssemble = ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
         if (context?.toolStep) this.captureStepClassifiers(context.toolStep)
         if (this.config.codemode && this.modelRuntime?.enabled && typeof this.modelRuntime.warm === 'function') {
           const shouldWarm = typeof this.modelRuntime.isWarmed === 'function'
@@ -204,7 +193,6 @@ export class PiExecutor {
             : false
           if (shouldWarm) {
             await this.modelRuntime.warm().catch(() => {})
-            this.syncCodemodeModelsContext(assembly, context?.session, context?.scope, context?.toolStep)
           }
         }
         return next()
@@ -233,23 +221,6 @@ export class PiExecutor {
       return this.modelRuntime.getModelsOfType('classifier')
     }
     return []
-  }
-
-  codemodeModelsContext(session, scope, toolStep) {
-    if (!this.config.codemode) return ''
-    if (typeof this.loadout?.enabled === 'function' && !this.loadout.enabled('codemode', scope, toolStep)) return ''
-    if (isAcpExecutionContext(session, scope, this.loadout, toolStep)) return ''
-    const classifiers = this.availableClassifiers()
-    if (classifiers.length === 0) return ''
-    return formatCodemodeModelsContext(classifiers, { docsReference: getNativeCodemodeDocsReference() })
-  }
-
-  syncCodemodeModelsContext(assembly, session, scope, toolStep) {
-    if (!Array.isArray(assembly?.contexts)) return
-    const entry = assembly.contexts.find(item => item?.name === CODEMODE_MODELS_CONTEXT_NAME)
-    if (!entry) return
-    const nextText = this.codemodeModelsContext(session, scope, toolStep)
-    if (entry.text !== nextText) entry.text = nextText
   }
 
   register(tool) {

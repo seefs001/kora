@@ -51,7 +51,8 @@ import {
   attachDshFsHostRuntime,
   canonicalizeNearest,
   formatCommitReceipt,
-  formatDshFsIndex,
+  formatDshFsSessionHeader,
+  formatDshFsStaticContracts,
   formatValidationError,
   getDshFsBus,
   getDshHomeDir,
@@ -136,16 +137,65 @@ export function summarizeToolDescription(description) {
   return `${trimmed}…`
 }
 
+const CODEMODE_TOOL_GROUPS = [
+  { id: 'dsh', match: name => name.startsWith('dsh_') || name.startsWith('cos_') },
+  { id: 'session', match: name => name.startsWith('session_') },
+  { id: 'git', match: name => name === 'branch_switcher' || name.endsWith('_worktree') },
+  { id: 'web', match: name => name === 'web_fetch' || name.endsWith('_search') },
+  { id: 'agents', match: name => name.startsWith('job_') || name.includes('agent') },
+  { id: 'artifacts', match: name => name.startsWith('artifact_') },
+  { id: 'remote', match: name => name === 'compute_remote' || name === 'github_fetch' || name === 'herdr' || name === 'paseo_sync' },
+  { id: 'plugins', match: name => name.startsWith('plugin_') || name === 'cordis_inspect' },
+]
+const MAX_CODEMODE_TOOLS_CONTEXT_BYTES = 800
+
 export function formatCodemodeToolsContext(tools) {
   if (!Array.isArray(tools) || tools.length === 0) return ''
-  const lines = tools.map(tool => {
-    const summary = summarizeToolDescription(tool.description)
-    return summary ? `- ${tool.name}: ${summary}` : `- ${tool.name}`
-  })
-  return [
-    'Codemode-only tools: call await tools.<name>(args). Check unfamiliar tools and constraints together with await api(...):',
-    ...lines,
-  ].join('\n')
+  const names = [...new Set(tools.map(tool => tool?.name).filter(Boolean))].toSorted((a, b) => a.localeCompare(b))
+  if (names.length === 0) return ''
+  const grouped = new Map()
+  for (const name of names) {
+    const bucket = CODEMODE_TOOL_GROUPS.find(group => group.match(name))?.id ?? 'other'
+    let list = grouped.get(bucket)
+    if (!list) {
+      list = []
+      grouped.set(bucket, list)
+    }
+    list.push(name)
+  }
+  const header = 'Codemode tools (`await tools.<name>(args)`; inspect signatures via `tool_search` or `await api("<name>")`):'
+  const lines = [header]
+  const orderedIds = [...CODEMODE_TOOL_GROUPS.map(g => g.id), 'other']
+  let omitted = 0
+  for (const id of orderedIds) {
+    const list = grouped.get(id)
+    if (!list || list.length === 0) continue
+    const line = `- ${id}: ${list.join(', ')}`
+    const candidate = [...lines, line].join('\n')
+    if (Buffer.byteLength(candidate, 'utf8') <= MAX_CODEMODE_TOOLS_CONTEXT_BYTES - 48) {
+      lines.push(line)
+      continue
+    }
+    const prefix = `- ${id}: `
+    const kept = []
+    for (const item of list) {
+      const nextLine = `${prefix}${[...kept, item].join(', ')}`
+      const testText = [...lines, `${nextLine}, +1 more`].join('\n')
+      if (Buffer.byteLength(testText, 'utf8') > MAX_CODEMODE_TOOLS_CONTEXT_BYTES - 48) break
+      kept.push(item)
+    }
+    if (kept.length > 0) {
+      const rest = list.length - kept.length
+      lines.push(rest > 0 ? `${prefix}${kept.join(', ')} (+${rest} more)` : `${prefix}${kept.join(', ')}`)
+      omitted += rest
+    } else {
+      omitted += list.length
+    }
+  }
+  if (omitted > 0) {
+    lines.push(`- (+${omitted} more via tool_search / api())`)
+  }
+  return lines.join('\n')
 }
 
 const MAX_META_READ_LINES = 5000
@@ -401,7 +451,11 @@ export function createTools(ctx, config = normalizeConfig(), executor, toolOptio
           }
           const finalText = typeof validation?.normalizedText === 'string' ? validation.normalizedText : text
           const finalPath = typeof validation?.canonicalPath === 'string' ? validation.canonicalPath : canonicalPath
-          await origWrite(finalPath, finalText)
+          if (typeof bus.withValidatedWrite === 'function') {
+            await bus.withValidatedWrite(finalPath, finalText, () => origWrite(finalPath, finalText))
+          } else {
+            await origWrite(finalPath, finalText)
+          }
           const committed = await bus.commitWrite({
             path: targetPath,
             canonicalPath: finalPath,
@@ -1294,7 +1348,6 @@ export async function apply(ctx, rawConfig = {}) {
   ctx.effect(() => {
     const release = [
       registerPromptSectionRole('pi-tools:persona', PROMPT_SECTION_ROLES.runtimePreset),
-      registerPromptSectionRole('pi-tools:model', PROMPT_SECTION_ROLES.runtimePreset),
       registerPromptSectionRole('pi-tools:tools', PROMPT_SECTION_ROLES.runtimePreset),
     ]
     return () => {
@@ -1305,13 +1358,6 @@ export async function apply(ctx, rawConfig = {}) {
     name: 'pi-tools:persona',
     order: 0,
     text: () => personaPrompt(),
-    interpolate: false,
-  })
-  ctx.systemPrompt.section({
-    name: 'pi-tools:model',
-    order: 1,
-    replacement: 'The active model changed.',
-    text: ({ modelSelection }) => modelPrompt(modelSelection),
     interpolate: false,
   })
   ctx.systemPrompt.section({
@@ -1339,8 +1385,9 @@ export async function apply(ctx, rawConfig = {}) {
     return next()
   })
   ctx.systemPrompt.context({
-    name: 'dsh-fs:index',
+    name: 'dsh-fs:contracts',
     order: 214,
+    tier: 'workspace-static',
     interpolate: false,
     text: ({ session, scope, toolStep }) => {
       if (isAcpContext(session, scope, loadout, toolStep)) return ''
@@ -1348,12 +1395,7 @@ export async function apply(ctx, rawConfig = {}) {
       if (currentSession && typeof ctx.workingDirectory.host === 'function' && ctx.workingDirectory.host(currentSession)) {
         return ''
       }
-      const cwd = currentSession ? ctx.workingDirectory.get(currentSession) : ctx.workingDirectory.defaultDirectory
-      const mainRepoRoot = peekMainRepoRoot(cwd)
-      return formatDshFsIndex({
-        sessionId: currentSession?.id,
-        cwd,
-        mainRepoRoot,
+      return formatDshFsStaticContracts({
         includeCodemodeNote: Boolean(config.codemode && loadout.enabled('codemode', scope, toolStep)),
       })
     },
@@ -1383,5 +1425,31 @@ export async function apply(ctx, rawConfig = {}) {
         .toSorted((a, b) => a.name.localeCompare(b.name))
       return formatCodemodeToolsContext(deferred)
     },
+  })
+  ctx.systemPrompt.context({
+    name: 'dsh-fs:session',
+    order: 218,
+    tier: 'session-header',
+    interpolate: false,
+    text: ({ session, scope, toolStep }) => {
+      if (isAcpContext(session, scope, loadout, toolStep)) return ''
+      const currentSession = session ?? scope?.session
+      if (currentSession && typeof ctx.workingDirectory.host === 'function' && ctx.workingDirectory.host(currentSession)) {
+        return ''
+      }
+      const cwd = currentSession ? ctx.workingDirectory.get(currentSession) : ctx.workingDirectory.defaultDirectory
+      const mainRepoRoot = peekMainRepoRoot(cwd)
+      return formatDshFsSessionHeader({
+        sessionId: currentSession?.id,
+        cwd,
+        mainRepoRoot,
+      })
+    },
+  })
+  ctx.systemPrompt.context({
+    name: 'pi-tools:model',
+    order: 219,
+    interpolate: false,
+    text: ({ modelSelection }) => modelPrompt(modelSelection),
   })
 }

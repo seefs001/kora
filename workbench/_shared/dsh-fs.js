@@ -298,8 +298,17 @@ function createBus() {
   const subpaths = new Map()
   const changeListeners = new Set()
   const mountListeners = new Set()
+  const activeValidatedWrites = new Map()
   let writeTimer = null
   let writeChain = Promise.resolve()
+
+  const isActiveValidatedWrite = (canonicalTarget, afterText) => {
+    if (typeof canonicalTarget !== 'string' || !canonicalTarget || typeof afterText !== 'string') return false
+    const list = activeValidatedWrites.get(canonicalTarget)
+    if (!Array.isArray(list) || list.length === 0) return false
+    const digest = sha256(afterText)
+    return list.some(entry => entry.hash === digest)
+  }
 
   const normalizeSubpathPrefix = raw => {
     if (typeof raw !== 'string' || hasNulByte(raw)) return ''
@@ -502,6 +511,31 @@ function createBus() {
     listMounts: snapshotMounts,
     flushMountsFile,
     resolveHandler,
+    async withValidatedWrite(targetPath, normalizedText, fn) {
+      if (typeof fn !== 'function') return undefined
+      if (typeof targetPath !== 'string' || !targetPath || typeof normalizedText !== 'string') {
+        return await fn()
+      }
+      const expanded = expandTildePath(targetPath)
+      const canonicalTarget = await canonicalizeNearest(expanded).catch(() => resolve(expanded))
+      const token = { hash: sha256(normalizedText) }
+      let list = activeValidatedWrites.get(canonicalTarget)
+      if (!list) {
+        list = []
+        activeValidatedWrites.set(canonicalTarget, list)
+      }
+      list.push(token)
+      try {
+        return await fn()
+      } finally {
+        const cur = activeValidatedWrites.get(canonicalTarget)
+        if (cur) {
+          const idx = cur.indexOf(token)
+          if (idx >= 0) cur.splice(idx, 1)
+          if (cur.length === 0) activeValidatedWrites.delete(canonicalTarget)
+        }
+      }
+    },
     async validateWrite(input) {
       const rawTarget = input?.canonicalPath || input?.path
       if (typeof rawTarget !== 'string' || !rawTarget) return { ok: true }
@@ -541,6 +575,14 @@ function createBus() {
           },
         }
       }
+      if (isActiveValidatedWrite(canonicalTarget, input?.afterText)) {
+        return {
+          ok: true,
+          bypassed: true,
+          canonicalPath: canonicalTarget,
+          normalizedText: input.afterText,
+        }
+      }
       const subpath = resolveSubpathForMount(handler, canonicalTarget, target)
       if (subpath) {
         if (subpath.mode === 'ro') {
@@ -575,10 +617,12 @@ function createBus() {
       return { ok: true }
     },
     async commitWrite(input) {
+      if (input?.validation?.bypassed === true) return undefined
       const rawTarget = input?.canonicalPath || input?.path
       if (typeof rawTarget !== 'string' || !rawTarget) return undefined
       const target = expandTildePath(rawTarget)
       const canonicalTarget = await canonicalizeNearest(target).catch(() => resolve(target))
+      if (isActiveValidatedWrite(canonicalTarget, input?.afterText)) return undefined
       const handler = resolveHandler(canonicalTarget) ?? resolveHandler(target)
       if (!handler) return undefined
       const subpath = resolveSubpathForMount(handler, canonicalTarget, target)
@@ -1609,7 +1653,35 @@ export function attachDshFsHostRuntime(ctx) {
   return bus
 }
 
-export function formatDshFsIndex({ sessionId, cwd, mainRepoRoot, includeCodemodeNote = false } = {}) {
+export function formatDshFsStaticContracts({ includeCodemodeNote = false } = {}) {
+  const lines = [
+    '<dsh-fs>',
+    'DSH host state is exposed as local files under template roots (exact paths are in the session header):',
+    '- Global writable (cross-session): ~/.dsh/fs',
+    '- Global read-only projections (host-authoritative): ~/.dsh/ro',
+    '- Project shared (main repo, shared across worktrees): <project>/.dsh/shared',
+    '- Session scratch (writable): <run>/scratch',
+    '- Session read-only views: <run>/view',
+    '',
+    'Contracts:',
+    '1. Read the listed schema file once before creating or editing files governed by a writable area.',
+    '2. Never edit files under `~/.dsh/ro`, `<run>/view`, `_SCHEMA.md`, `*.error.json`, or `*.conflict.md`.',
+    '3. Keep existing `rev` intact when editing frontmatter; the host increments it on accept.',
+    '4. Prefer targeted edits over full-file rewrites. Create new numbered records as `new-<slug>.md`; the host assigns the canonical ID.',
+    '5. After writing via external tools without sync validation, check `<stem>.error.json`. If `*.conflict.md` appears, merge against the latest `rev`.',
+    '6. Use files for reading state, searching, and structured edits. Keep dedicated tools for side effects, blocking actions, and profile-scoped bridges (spawning/steering/interrupting agents, asking the user, plan approval, web search, image generation, Paseo sync/dispatch, adding writable project roots, switching Git branches, message-actions).',
+    '</dsh-fs>',
+  ]
+  if (includeCodemodeNote) {
+    lines.push(
+      '',
+      'In `codemode`, batch multi-file reads/edits with `Promise.allSettled`, filter large `.jsonl` files inside the script before returning summaries, and save large intermediate values under `<run>/scratch/<key>.json` instead of `store()`. Sync validation rejects invalid writes by throwing an Error containing a single-line `DSH_FS_ERROR <json>` envelope with `allowed` values that you can parse in `try/catch` and fix in the same script.',
+    )
+  }
+  return lines.join('\n')
+}
+
+export function formatDshFsSessionHeader({ sessionId, cwd, mainRepoRoot } = {}) {
   const bus = getDshFsBus()
   const roots = resolveDshFsRoots({ sessionId, cwd, mainRepoRoot })
   const normRoot = value => resolve(value).replace(/^\/private(\/(?:var|tmp)\b)/, '$1')
@@ -1628,31 +1700,21 @@ export function formatDshFsIndex({ sessionId, cwd, mainRepoRoot, includeCodemode
     return `- ${entry.id} ${tag} ${entry.root}${schemaHint}: ${entry.summary}`
   })
   const lines = [
-    '<dsh-fs>',
-    'DSH host state is exposed as local files under resolved absolute roots:',
-    `- Global writable (cross-session): ${roots.globalRwRoot}`,
-    `- Global read-only projections (host-authoritative): ${roots.globalRoRoot}`,
-    ...(roots.projectSharedRoot ? [`- Project shared (main repo, shared across worktrees): ${roots.projectSharedRoot}`] : []),
-    ...(roots.runScratchRoot ? [`- Session scratch (writable): ${roots.runScratchRoot}`] : []),
-    ...(roots.runViewRoot ? [`- Session read-only views: ${roots.runViewRoot}`] : []),
-    '',
-    'Mounted areas (read the listed schema file BEFORE your first write to files governed by an area):',
+    '<dsh-fs-session>',
+    'Session roots:',
+    `- Global rw: ${roots.globalRwRoot} | Global ro: ${roots.globalRoRoot}`,
+    ...(roots.projectSharedRoot ? [`- Project shared: ${roots.projectSharedRoot}`] : []),
+    ...(roots.runScratchRoot ? [`- Session scratch: ${roots.runScratchRoot}`] : []),
+    ...(roots.runViewRoot ? [`- Session view: ${roots.runViewRoot}`] : []),
+    'Active mounts:',
     ...(mountLines.length > 0 ? mountLines : ['- (no plugin areas mounted yet)']),
-    '',
-    'Contracts:',
-    '1. Read the listed schema file once before creating or editing files governed by a writable area.',
-    `2. Never edit files under \`${roots.globalRoRoot}\`${roots.runViewRoot ? `, \`${roots.runViewRoot}\`` : ''}, \`_SCHEMA.md\`, \`*.error.json\`, or \`*.conflict.md\`.`,
-    '3. Keep existing `rev` intact when editing frontmatter; the host increments it on accept.',
-    '4. Prefer targeted edits over full-file rewrites. Create new numbered records as `new-<slug>.md`; the host assigns the canonical ID.',
-    '5. After writing via external tools without sync validation, check `<stem>.error.json`. If `*.conflict.md` appears, merge against the latest `rev`.',
-    '6. Use files for reading state, searching, and structured edits. Keep dedicated tools for side effects, blocking actions, and profile-scoped bridges (spawning/steering/interrupting agents, asking the user, plan approval, web search, image generation, Paseo sync/dispatch, adding writable project roots, switching Git branches, message-actions).',
-    '</dsh-fs>',
+    '</dsh-fs-session>',
   ]
-  if (includeCodemodeNote && roots.runScratchRoot) {
-    lines.push(
-      '',
-      `In \`codemode\`, batch multi-file reads/edits with \`Promise.allSettled\`, filter large \`.jsonl\` files inside the script before returning summaries, and save large intermediate values under \`${roots.runScratchRoot}/<key>.json\` instead of \`store()\`. Sync validation rejects invalid writes by throwing an Error containing a single-line \`DSH_FS_ERROR <json>\` envelope with \`allowed\` values that you can parse in \`try/catch\` and fix in the same script.`,
-    )
-  }
   return lines.join('\n')
+}
+
+export function formatDshFsIndex({ sessionId, cwd, mainRepoRoot, includeCodemodeNote = false } = {}) {
+  const staticBlock = formatDshFsStaticContracts({ includeCodemodeNote: Boolean(includeCodemodeNote && sessionId) })
+  const sessionBlock = formatDshFsSessionHeader({ sessionId, cwd, mainRepoRoot })
+  return `${staticBlock}\n\n${sessionBlock}`
 }

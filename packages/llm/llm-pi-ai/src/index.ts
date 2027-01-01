@@ -46,6 +46,7 @@ export type {
   PiAiModality,
   PiAiModelOverride,
   PiAiModelProfile,
+  PiAiPromptCacheKeyScope,
   PiAiProviderProfile,
   PiAiReasoningEfforts,
   PiAiThinkingFormat,
@@ -54,6 +55,16 @@ export type {
 } from './config.ts'
 export type { PiAiProviderRegistration, PiAiProviders } from './registry.ts'
 export { supportedProtocols } from './provider.ts'
+export { PROMPT_CACHE_KEY_SCOPES } from './catalog.ts'
+export {
+  ANTHROPIC_MAX_CACHE_BREAKPOINTS,
+  alignAnthropicCacheBreakpoints,
+  alignGeminiDeterministicPrefix,
+  alignOpenAIPromptCacheKey,
+  alignProviderPromptCachePayload,
+  countAnthropicCacheBreakpoints,
+  resolveOpenAIPromptCacheKey,
+} from './prompt-cache.ts'
 
 export const name = 'llm-pi-ai'
 export const inject = ['llm']

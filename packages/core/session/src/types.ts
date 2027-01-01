@@ -7,6 +7,7 @@ import type {
   LlmCallConfig,
   LlmCallConfigAdapterDefaults,
   LlmFailure,
+  RequestManifest,
   SystemMessage,
   SystemPromptUpdate,
   TokenUsage,
@@ -400,6 +401,12 @@ export interface SessionEventMap {
    * prepared call's capabilities determine adapter representation.
    */
   'request/context': RequestContext
+  /**
+   * Authoritative compiled prompt injection manifest for the next request,
+   * emitted once per model step before dispatch for cache-prefix auditing and
+   * `/context` inspection. Log-only; does not alter derived conversation history.
+   */
+  'request/manifest': RequestManifest
   /**
    * Separates inherited or restored history from later lifecycle-owned work.
    * This log-only marker need not be at {@link Session.firstLiveSeq}: a fork

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Prompt Optimizer",
-    "description": "Optimize composer drafts inline with Poteto (/poteto-help), Sharpen, Clear, or custom skill-backed presets before sending."
+    "description": "Fast single-step inline prompt rewriting with streaming review, diff view, and undo before sending."
   }
 }

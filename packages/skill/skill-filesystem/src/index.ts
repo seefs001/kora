@@ -23,10 +23,12 @@ import { errorMessage } from '@deepseek-ai/dsh-error'
 import { AGENTS_HOME_DIR_NAME, canonicalizeWatchPath, DSH_HOME_DIR_NAME, resolveAgentsHome, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import {
   BUNDLED_SKILL_RANK,
+  isSkillExposure,
   isSkillName,
   SkillError,
   type SkillCandidate,
   type SkillDefinition,
+  type SkillExposure,
   type SkillInvocationPolicy,
   type SkillLookupOptions,
   type SkillProvider,
@@ -129,6 +131,8 @@ interface ParsedSkill extends SkillText {
   description: string
   whenToUse?: string
   invocation: SkillInvocationPolicy
+  exposure?: SkillExposure
+  domains?: readonly string[]
   metadata?: Record<string, unknown>
 }
 
@@ -272,6 +276,8 @@ export class FileSystemSkillProvider implements SkillProvider {
       provider: this.name,
       resourceBase: directoryBase(locator),
       path: parsed.path,
+      ...parsed.exposure !== undefined ? { exposure: parsed.exposure } : {},
+      ...parsed.domains !== undefined ? { domains: parsed.domains } : {},
       ...parsed.metadata !== undefined ? { metadata: parsed.metadata } : {},
       content: parsed.content,
     }
@@ -1052,6 +1058,8 @@ function buildSkillCandidate(
     locator,
     resourceBase: directoryBase(locator),
     path: parsed.path,
+    ...parsed.exposure !== undefined ? { exposure: parsed.exposure } : {},
+    ...parsed.domains !== undefined ? { domains: parsed.domains } : {},
     ...parsed.metadata !== undefined ? { metadata: parsed.metadata } : {},
   }
 }
@@ -1115,11 +1123,15 @@ function parseSkillContent(raw: SkillText, path: string, ctx: Context): ParsedSk
     ctx.logger.warn(`skill file ${path} ignored: invalid invocation frontmatter: ${errorMessage(error)}`)
     return undefined
   }
+  const exposure = parseExposureField(parsed.data, path, ctx)
+  const domains = parseDomainsField(parsed.data)
   return {
     name,
     description,
     ...optionalString(parsed.data, 'whenToUse'),
     invocation,
+    ...exposure !== undefined ? { exposure } : {},
+    ...domains !== undefined ? { domains } : {},
     ...optionalMetadata(parsed.data),
     path: raw.path,
     content: parsed.body.trim(),
@@ -1220,6 +1232,27 @@ function stringField(data: Record<string, unknown>, key: string): string | undef
 function optionalString(data: Record<string, unknown>, key: string): { [K in typeof key]?: string } {
   const value = data[key]
   return typeof value === 'string' && value.length > 0 ? { [key]: value } : {}
+}
+
+function parseExposureField(data: Record<string, unknown>, path: string, ctx: Context): SkillExposure | undefined {
+  const meta = typeof data.metadata === 'object' && data.metadata !== null && !Array.isArray(data.metadata)
+    ? data.metadata as Record<string, unknown>
+    : undefined
+  const raw = Object.hasOwn(data, 'exposure') ? data.exposure : meta?.exposure
+  if (raw === undefined) return undefined
+  if (isSkillExposure(raw)) return raw
+  ctx.logger.warn(`skill file ${path}: ignoring invalid exposure ${JSON.stringify(raw)}`)
+  return undefined
+}
+
+function parseDomainsField(data: Record<string, unknown>): readonly string[] | undefined {
+  const meta = typeof data.metadata === 'object' && data.metadata !== null && !Array.isArray(data.metadata)
+    ? data.metadata as Record<string, unknown>
+    : undefined
+  const raw = Object.hasOwn(data, 'domains') ? data.domains : meta?.domains
+  if (!Array.isArray(raw)) return undefined
+  const cleaned = raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map(item => item.trim().toLowerCase())
+  return cleaned.length > 0 ? cleaned : undefined
 }
 
 function parseInvocationPolicy(data: Record<string, unknown>): SkillInvocationPolicy {

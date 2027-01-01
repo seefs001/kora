@@ -10,13 +10,16 @@ import z from '@deepseek-ai/schemastery'
 import { AnonymousEntries, NamedEntries, ScopedLayers, scopeTarget } from '@deepseek-ai/dsh-scope'
 import type { ScopeKey, ScopeLayer, Scoped } from '@deepseek-ai/dsh-scope'
 import { createMessage } from '@deepseek-ai/dsh-llm'
-import type { ContextSnapshotSection, SystemMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { ContextSnapshotSection, PromptTier, SystemMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { Session, SurfaceIntent } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { assembleSystemAdmission, assertDistinctSections } from './admission.ts'
+import { classifyContextTier, classifySectionTier } from './compiler.ts'
 import { sectionAdmissionsDefinition } from './projection.ts'
 import type { RenderedSection } from './admission.ts'
 import type { SectionAdmissions } from './projection.ts'
+
+export * from './compiler.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -97,6 +100,8 @@ export interface PromptSection {
    * by the Session supplies the notice; omission uses a notice naming the section.
    * A remaining or newly registered definition is compared as ordinary source text.
    */
+  /** Optional explicit cache-stability tier; defaults to `immutable-global`. */
+  readonly tier?: PromptTier
   readonly retirement?: string
 }
 
@@ -122,6 +127,8 @@ export interface PromptContext {
   readonly interpolate?: boolean
   /** Keep this operational context when optional runtime context is disabled. */
   readonly required?: boolean
+  /** Optional explicit cache-stability tier (`workspace-static` splits ahead of session header). */
+  readonly tier?: PromptTier
 }
 
 /** One section of an assembly: {@link PromptSection} with its text resolved. */
@@ -140,6 +147,8 @@ export interface AssembledSection {
   text: string
   /** Whether to interpolate prompt variables. Defaults to true; false preserves literal text. */
   interpolate?: boolean
+  /** Optional explicit cache-stability tier. */
+  tier?: PromptTier
 }
 
 /** One resolved dynamic context contribution. */
@@ -150,6 +159,8 @@ export interface AssembledContext {
   text: string
   /** Whether to interpolate prompt variables. Defaults to true; false preserves literal text. */
   interpolate?: boolean
+  /** Optional explicit cache-stability tier. */
+  tier?: PromptTier
 }
 
 /** Tool schemas visible in one assembly and their pre-restriction name set. */
@@ -412,6 +423,34 @@ export function renderContextSections(assembly: PromptAssembly): ContextSnapshot
     .filter(section => section.text.length > 0)
 }
 
+/** Partition rendered context sections into static workspace prefix vs dynamic session header. */
+export function partitionContextSections(assembly: PromptAssembly): {
+  readonly staticSections: ContextSnapshotSection[]
+  readonly sessionSections: ContextSnapshotSection[]
+  readonly sectionTiers: Map<string, PromptTier>
+  readonly contextTiers: Map<string, PromptTier>
+} {
+  const staticSections: ContextSnapshotSection[] = []
+  const sessionSections: ContextSnapshotSection[] = []
+  const sectionTiers = new Map<string, PromptTier>()
+  const contextTiers = new Map<string, PromptTier>()
+  for (const section of assembly.sections) {
+    sectionTiers.set(section.name, classifySectionTier(section.name, section.tier))
+  }
+  for (const context of assembly.contexts) {
+    const tier = classifyContextTier(context.name, context.tier)
+    contextTiers.set(context.name, tier)
+    const text = context.interpolate === false ? context.text : interpolate(context, assembly.variables, 'context')
+    if (text.length === 0) continue
+    if (tier === 'immutable-global' || tier === 'workspace-static') {
+      staticSections.push({ name: context.name, text })
+    } else {
+      sessionSections.push({ name: context.name, text })
+    }
+  }
+  return { staticSections, sessionSections, sectionTiers, contextTiers }
+}
+
 /** Interpolate one section or context and attribute diagnostics to its owning input. */
 function interpolate(
   input: AssembledSection | AssembledContext,
@@ -458,6 +497,7 @@ function resolveContext(entry: PromptContext, context: AssembleContext): Assembl
     name: entry.name,
     text: typeof entry.text === 'function' ? entry.text(context) : entry.text,
     ...entry.interpolate !== undefined ? { interpolate: entry.interpolate } : {},
+    ...entry.tier !== undefined ? { tier: entry.tier } : {},
   }
 }
 
@@ -822,6 +862,7 @@ export class SystemPrompt extends Service {
       if (section.replacement !== undefined) assembled.replacement = section.replacement
       if (section.retire !== undefined) assembled.retire = section.retire
       if (section.complete !== undefined) assembled.complete = section.complete
+      if (section.tier !== undefined) assembled.tier = section.tier
       if (section.complete === true) completeSection = { ...assembled }
       sections.push(assembled)
     }

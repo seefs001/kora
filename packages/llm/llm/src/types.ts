@@ -9,6 +9,7 @@ import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-att
 import type { LocalizedText } from '@deepseek-ai/dsh-package-manifest'
 import type { MessageId, ToolCallId, ProviderRequestId, ProviderTraceId, ReasoningEffortId } from './brand.ts'
 import type { Message, UserMessage } from './message.ts'
+import type { RequestManifest } from './prompt-manifest.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -45,6 +46,16 @@ export type {
   ToolResultMessage,
   UserMessage,
 } from './message.ts'
+export type {
+  InjectionManifestEntry,
+  PromptCacheBustReason,
+  PromptCacheStatus,
+  PromptPlacement,
+  PromptTier,
+  RequestManifest,
+  StaticTierPollutionKind,
+  StaticTierPollutionViolation,
+} from './prompt-manifest.ts'
 export type { AssistantStreamRecord } from './assistant-stream.ts'
 export type { LlmCallConfig, LlmCallConfigAdapterDefaults } from './call-config.ts'
 
@@ -622,6 +633,12 @@ export interface GenerateOptions<Purpose extends string = LlmRequestPurpose> {
    * requests leave it unset.
    */
   purpose?: Purpose
+  /**
+   * Authoritative compiled prompt manifest for this request, when assembled by
+   * the loop's prompt compiler. Adapters may use tier boundaries and hashes for
+   * provider-specific prefix cache alignment without mutating message meaning.
+   */
+  promptManifest?: RequestManifest
 }
 
 export type { MessageId, ToolCallId, ProviderRequestId, ProviderTraceId, LlmAttemptId, ReasoningEffortId } from './brand.ts'

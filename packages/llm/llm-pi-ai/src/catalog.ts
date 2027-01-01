@@ -157,6 +157,16 @@ const PROMPT_CACHE_KEY_MODE_GATE: Record<PiAiPromptCacheKeyMode, true> = {
 /** The `prompt_cache_key` modes a profile may name. */
 export const PROMPT_CACHE_KEY_MODES = Object.keys(PROMPT_CACHE_KEY_MODE_GATE) as readonly PiAiPromptCacheKeyMode[]
 
+/**
+ * Harness-owned scope for OpenAI `prompt_cache_key` derivation.
+ * - `'session'` (default): keys cache by session id (safe, backwards-compatible).
+ * - `'workspace-hash'`: keys cache by the Tier 0 + Tier 1 workspace hash for cross-session hits.
+ */
+export type PiAiPromptCacheKeyScope = 'workspace-hash' | 'session'
+
+/** Configurable OpenAI `prompt_cache_key` scopes. */
+export const PROMPT_CACHE_KEY_SCOPES = ['workspace-hash', 'session'] as const satisfies readonly PiAiPromptCacheKeyScope[]
+
 /** The thinking controls pi-ai sends to a Gemini model. */
 export type PiAiGoogleThinkingConfig = NonNullable<GoogleCompat['thinkingConfig']>
 
@@ -395,6 +405,16 @@ const COMPAT_GATES: Readonly<Record<ApiWithCompat, Readonly<Record<string, Compa
   'google-vertex': GOOGLE_COMPAT_GATE,
 }
 
+/** Harness-owned compat switches enforced by `llm-pi-ai` outside upstream pi-ai's compat types. */
+const HARNESS_COMPAT_GATES: Readonly<Record<string, Readonly<Record<string, CompatDisposition>>>> = {
+  'openai-completions': { promptCacheKeyScope: 'offer' },
+  'openai-responses': { promptCacheKeyScope: 'offer' },
+  'azure-openai-responses': { promptCacheKeyScope: 'offer' },
+  'openai-codex-responses': { promptCacheKeyScope: 'offer' },
+}
+
+const HARNESS_COMPAT_FIELDS = new Set<string>(['promptCacheKeyScope'])
+
 /**
  * The compat gate of one resolved protocol. A `string` lookup rather than a
  * keyed read: a route's `api` is configuration, so it may name a protocol
@@ -403,7 +423,11 @@ const COMPAT_GATES: Readonly<Record<ApiWithCompat, Readonly<Record<string, Compa
  * @returns that protocol's field gate, or `undefined` when it takes no compat.
  */
 function compatGate(api: string): Readonly<Record<string, CompatDisposition>> | undefined {
-  return (COMPAT_GATES as Readonly<Record<string, Readonly<Record<string, CompatDisposition>>>>)[api]
+  const upstream = (COMPAT_GATES as Readonly<Record<string, Readonly<Record<string, CompatDisposition>>>>)[api]
+  const harness = HARNESS_COMPAT_GATES[api]
+  if (upstream === undefined) return harness
+  if (harness === undefined) return upstream
+  return { ...upstream, ...harness }
 }
 
 /** The field names a gate offers; a union of gates yields the names any of them offers. */
@@ -535,6 +559,13 @@ export interface PiAiCompatProfile {
    */
   promptCacheKeyMode?: PiAiPromptCacheKeyMode
   /**
+   * Harness-owned scope for OpenAI `prompt_cache_key` (`'session'` default, or
+   * `'workspace-hash'` for cross-session Tier 0 + Tier 1 prefix reuse);
+   * `openai-completions`, `openai-responses`, `azure-openai-responses`, and
+   * `openai-codex-responses`.
+   */
+  promptCacheKeyScope?: PiAiPromptCacheKeyScope
+  /**
    * Whether the endpoint accepts long prompt-cache retention;
    * `openai-completions`, the three Responses protocols, `anthropic-messages`.
    */
@@ -582,18 +613,21 @@ export interface PiAiCompatProfile {
 /** Compile-time constraint that `T` is `never`. */
 type AssertNever<T extends never> = T
 
+/** Upstream-backed profile fields verified directly against upstream pi-ai compat types. */
+type UpstreamPiAiCompatProfile = Omit<PiAiCompatProfile, 'promptCacheKeyScope'>
+
 /**
  * Proof that every documented field is one a gate offers. A field the profile
  * declares past the gates fails compilation with its own name in the error.
  */
-export type EveryProfileFieldIsOffered = AssertNever<Exclude<keyof PiAiCompatProfile, OfferedCompatField>>
+export type EveryProfileFieldIsOffered = AssertNever<Exclude<keyof UpstreamPiAiCompatProfile, OfferedCompatField>>
 
 /**
  * Proof that every offered field is documented. A gate entry flipped to
  * `offer` without a profile field fails compilation with its own name in the
  * error, which is the half a schema alone cannot catch.
  */
-export type EveryOfferedFieldIsDocumented = AssertNever<Exclude<OfferedCompatField, keyof PiAiCompatProfile>>
+export type EveryOfferedFieldIsDocumented = AssertNever<Exclude<OfferedCompatField, keyof UpstreamPiAiCompatProfile>>
 
 /** Compile-time constraint that `T` is `true`. */
 type AssertTrue<T extends true> = T
@@ -624,8 +658,8 @@ type OfferedUpstreamCompat = DefinedProperties<Partial<Pick<UpstreamCompat, Offe
  * union would otherwise leave configuration silently behind.
  */
 export type EveryProfileFieldMatchesUpstream = AssertTrue<
-  PiAiCompatProfile extends OfferedUpstreamCompat
-    ? OfferedUpstreamCompat extends PiAiCompatProfile ? true : false
+  UpstreamPiAiCompatProfile extends OfferedUpstreamCompat
+    ? OfferedUpstreamCompat extends UpstreamPiAiCompatProfile ? true : false
     : false
 >
 
@@ -650,7 +684,14 @@ function configuredCompatEntries(compat: PiAiCompatProfile | undefined): readonl
  *   is either a withheld field or a name no upstream compat type declares.
  */
 function compatProtocols(field: string): readonly string[] {
-  return Object.entries(COMPAT_GATES).flatMap(([api, gate]) => gate[field] === 'offer' ? [api] : [])
+  const protocols = new Set<string>()
+  for (const [api, gate] of Object.entries(COMPAT_GATES)) {
+    if (gate[field] === 'offer') protocols.add(api)
+  }
+  for (const [api, gate] of Object.entries(HARNESS_COMPAT_GATES)) {
+    if (gate[field] === 'offer') protocols.add(api)
+  }
+  return [...protocols]
 }
 
 /**
@@ -909,11 +950,16 @@ function resolveModelCompat(
   route: PiAiCompatProfile | undefined,
   base: Model<Api> | undefined,
   api: string,
-): { compat: ModelCompat } | Record<string, never> {
+): { compat?: ModelCompat; promptCacheKeyScope?: PiAiPromptCacheKeyScope } {
   const gate = compatGate(api)
   const configured: Record<string, unknown> = {}
+  let promptCacheKeyScope: PiAiPromptCacheKeyScope | undefined
   for (const [field, value] of configuredCompatEntries(route)) {
     if (gate?.[field] !== 'offer') continue
+    if (HARNESS_COMPAT_FIELDS.has(field)) {
+      if (field === 'promptCacheKeyScope') promptCacheKeyScope = value as PiAiPromptCacheKeyScope
+      continue
+    }
     configured[field] = value
   }
   for (const [field, value] of configuredCompatEntries(entry.compat)) {
@@ -923,9 +969,15 @@ function resolveModelCompat(
         + ` take it; that switch exists on ${compatProtocols(field).join(', ')}, and "${api}" offers`
         + ` ${offered.length === 0 ? 'no configurable compat' : offered.join(', ')}`)
     }
+    if (HARNESS_COMPAT_FIELDS.has(field)) {
+      if (field === 'promptCacheKeyScope') promptCacheKeyScope = value as PiAiPromptCacheKeyScope
+      continue
+    }
     configured[field] = value
   }
-  if (Object.keys(configured).length === 0) return {}
+  const result: { compat?: ModelCompat; promptCacheKeyScope?: PiAiPromptCacheKeyScope } = {}
+  if (promptCacheKeyScope !== undefined) result.promptCacheKeyScope = promptCacheKeyScope
+  if (Object.keys(configured).length === 0) return result
   // The installed entry's compat matches the entry's OWN api — a route-level
   // `api` repoint (an anthropic catalog served through an OpenAI-compatible
   // gateway) leaves `base.compat` in the other protocol's shape, so it is
@@ -933,7 +985,8 @@ function resolveModelCompat(
   // model starts from pi-ai's baseURL-derived detection instead, which is
   // what a protocol change means for every other compat field too.
   const inherited = base?.api === api ? base.compat : undefined
-  return { compat: { ...inherited, ...configured } as ModelCompat }
+  result.compat = { ...inherited, ...configured }
+  return result
 }
 
 /** One route's materialized catalog, plus the request caps its profile chose. */
@@ -953,6 +1006,8 @@ export interface RouteCatalog {
    * picked, so only an explicit configuration lands here.
    */
   configuredMaxTokens: ReadonlyMap<string, number>
+  /** Per-model harness OpenAI `prompt_cache_key` scope overrides, by model id. */
+  promptCacheKeyScopes: ReadonlyMap<string, PiAiPromptCacheKeyScope>
 }
 
 /**
@@ -1018,6 +1073,7 @@ export function resolveRouteModels(
   assertOfferedCompatFields(provider, 'route', request.compat)
   const seen = new Set<string>()
   const configuredMaxTokens = new Map<string, number>()
+  const promptCacheKeyScopes = new Map<string, PiAiPromptCacheKeyScope>()
   const resolveEntry = (entry: PiAiModelProfile): Model<Api> => {
     assertOfferedCompatFields(provider, `model "${entry.id}"`, entry.compat)
     if (entry.id.length === 0) invalid(provider, 'has a model with an empty id')
@@ -1056,6 +1112,10 @@ export function resolveRouteModels(
     // Only a value the profile named is a deployment choice; the catalog's is
     // the model's capability and stays out of request defaults.
     if (entry.maxTokens !== undefined) configuredMaxTokens.set(entry.id, entry.maxTokens)
+    const resolvedCompat = resolveModelCompat(provider, entry, request.compat, base, api)
+    if (resolvedCompat.promptCacheKeyScope !== undefined) {
+      promptCacheKeyScopes.set(entry.id, resolvedCompat.promptCacheKeyScope)
+    }
     return {
       // The installed entry lays the floor, and the fields below override it.
       // Enumerating instead would silently drop every `Model` field this
@@ -1073,7 +1133,7 @@ export function resolveRouteModels(
       contextWindow,
       maxTokens,
       ...resolveModelReasoning(provider, entry, base),
-      ...resolveModelCompat(provider, entry, request.compat, base, api),
+      ...resolvedCompat.compat === undefined ? {} : { compat: resolvedCompat.compat },
     }
   }
   const models: Model<Api>[] = []
@@ -1100,5 +1160,5 @@ export function resolveRouteModels(
     invalid(provider, `sets compat "${field}", but no model on the route speaks a protocol that takes it;`
       + ` it exists on ${takers.join(', ')}`)
   }
-  return { models: serviceableModels, configuredMaxTokens, modelErrors }
+  return { models: serviceableModels, configuredMaxTokens, promptCacheKeyScopes, modelErrors }
 }

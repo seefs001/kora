@@ -16,10 +16,12 @@ import { SessionSeq, type UserMessage } from '@deepseek-ai/dsh-session'
 import {
   escapeText,
   isModelInvocable,
+  isSkillExposure,
   isSkillName,
   isUserInvocable,
   renderSkillContent,
   SkillError,
+  type SkillExposure,
   type SkillInvocationSource,
   type SkillResourceBase,
   type SkillSummary,
@@ -30,6 +32,178 @@ export const name = 'tool-skill'
 export const inject = ['agents', 'tools', 'skills', 'workingDirectory']
 
 const DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH = 500
+const DEFAULT_MAX_CATALOG_SKILLS = 15
+
+const DEFAULT_MANUAL_PREFIXES = ['astrlink-'] as const
+const DEFAULT_MANUAL_SKILLS = new Set<string>([
+  'surge',
+  'telegram-message',
+  'rex',
+  'setup-pstack',
+  'wizard',
+  'install-anti-slop',
+  'dsh-upgrade-plugin',
+  'redaction-placeholders',
+  'humanizer',
+  'grilling',
+  'pr',
+  'prototype',
+  'theory-of-mind',
+  'ui-diff',
+  'eval-factory',
+  'research-figures',
+  'research-writing',
+  'research-depth',
+  'perfect-docs',
+])
+
+interface DomainRule {
+  readonly domain: string
+  readonly matchSkill: (name: string) => boolean
+  readonly pattern: RegExp
+}
+
+const DEFAULT_DOMAIN_RULES: readonly DomainRule[] = [
+  {
+    domain: 'artifacts',
+    matchSkill: name => name.startsWith('artifacts-'),
+    pattern: /\b(?:artifact|artifacts|foldwork|memorial|canvas|notebook)\b|叠作|画布|作品/iu,
+  },
+  {
+    domain: 'ui-browser',
+    matchSkill: name => name === 'ego-browser' || name === 'e2e' || name === 'control-ui' || name === 'control-cli' || name === 'live-ui',
+    pattern: /\b(?:browser|cdp|playwright|e2e|screenshot|live-ui|tui)\b|浏览器|截图/iu,
+  },
+  {
+    domain: 'delegation',
+    matchSkill: name => name === 'acp-delegate',
+    pattern: /\b(?:acpl|acp-delegate)\b|委派/iu,
+  },
+]
+
+/** Resolved exposure policy for a skill summary. */
+export interface ResolvedSkillExposure {
+  readonly exposure: SkillExposure
+  readonly domains: readonly string[]
+}
+
+/** Resolve a skill's effective catalog exposure mode and domain tags. */
+export function resolveSkillExposure(
+  skill: Pick<SkillSummary, 'name' | 'exposure' | 'domains'>,
+  overrides?: Readonly<Record<string, SkillExposure>>,
+): ResolvedSkillExposure {
+  const override = overrides?.[skill.name]
+  if (override !== undefined && isSkillExposure(override)) {
+    return { exposure: override, domains: skill.domains ?? [] }
+  }
+  if (skill.exposure !== undefined && isSkillExposure(skill.exposure)) {
+    return { exposure: skill.exposure, domains: skill.domains ?? [] }
+  }
+  if (DEFAULT_MANUAL_SKILLS.has(skill.name) || DEFAULT_MANUAL_PREFIXES.some(prefix => skill.name.startsWith(prefix))) {
+    return { exposure: 'manual', domains: [] }
+  }
+  for (const rule of DEFAULT_DOMAIN_RULES) {
+    if (rule.matchSkill(skill.name)) {
+      return { exposure: 'domain', domains: skill.domains && skill.domains.length > 0 ? skill.domains : [rule.domain] }
+    }
+  }
+  return { exposure: 'always', domains: skill.domains ?? [] }
+}
+
+function collectDomainCorpus(agent: Agent | undefined, incoming: readonly UserMessage[]): string {
+  const chunks: string[] = []
+  if (agent !== undefined) {
+    const visible = new Set(agent.session.surface.nodes)
+    for (let index = 0; index < agent.session.seq; index += 1) {
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      const event = agent.session.eventAt(SessionSeq(index))
+      if (event === undefined || !visible.has(event.seq) || event.type !== 'user/message') continue
+      if (event.data.source.kind !== 'user') continue
+      for (const block of event.data.content) {
+        if (block.type === 'text') chunks.push(block.text)
+      }
+    }
+  }
+  for (const message of incoming) {
+    if (message.source.kind !== 'user') continue
+    for (const block of message.content) {
+      if (block.type === 'text') chunks.push(block.text)
+    }
+  }
+  return chunks.join('\n')
+}
+
+function domainMatchesCorpus(domains: readonly string[], corpus: string): boolean {
+  if (!corpus || domains.length === 0) return false
+  const lowerCorpus = corpus.toLowerCase()
+  for (const domain of domains) {
+    const builtin = DEFAULT_DOMAIN_RULES.find(rule => rule.domain === domain)
+    if (builtin !== undefined) {
+      if (builtin.pattern.test(corpus)) return true
+      continue
+    }
+    const token = domain.trim().toLowerCase()
+    if (token.length > 0 && lowerCorpus.includes(token)) return true
+  }
+  return false
+}
+
+function compareNames(left: string, right: string): number {
+  if (left < right) return -1
+  if (left > right) return 1
+  return 0
+}
+
+/** Filter model-invocable skills according to exposure mode, active session domains, and catalog cap. */
+export function filterCatalogSkills(
+  skills: readonly SkillSummary[],
+  options: {
+    readonly corpus?: string | undefined
+    readonly maxCatalogSkills?: number | undefined
+    readonly overrides?: Readonly<Record<string, SkillExposure>> | undefined
+    readonly pinned?: ReadonlySet<string> | undefined
+  } = {},
+): { readonly visible: SkillSummary[]; readonly hiddenCount: number } {
+  const corpus = options.corpus ?? ''
+  const maxCatalogSkills = options.maxCatalogSkills ?? DEFAULT_MAX_CATALOG_SKILLS
+  const pinned = options.pinned
+  const prioritized: { readonly skill: SkillSummary; readonly priority: number }[] = []
+
+  for (const skill of skills) {
+    const isPinned = pinned?.has(skill.name) === true
+    const resolved = resolveSkillExposure(skill, options.overrides)
+    if (isPinned) {
+      prioritized.push({ skill, priority: 0 })
+      continue
+    }
+    if (resolved.exposure === 'manual') continue
+    if (resolved.exposure === 'domain') {
+      if (!domainMatchesCorpus(resolved.domains, corpus)) continue
+      prioritized.push({ skill, priority: 1 })
+      continue
+    }
+    const isProject = skill.source === 'project-dsh' || skill.source === 'project-agents'
+    prioritized.push({ skill, priority: isProject ? 2 : 3 })
+  }
+
+  let selected: SkillSummary[]
+  if (prioritized.length <= maxCatalogSkills) {
+    selected = prioritized.map(item => item.skill)
+  } else {
+    selected = prioritized
+      .toSorted((left, right) => (
+        left.priority - right.priority || compareNames(left.skill.name, right.skill.name)
+      ))
+      .slice(0, maxCatalogSkills)
+      .map(item => item.skill)
+      .toSorted((left, right) => compareNames(left.name, right.name))
+  }
+
+  return {
+    visible: selected,
+    hiddenCount: Math.max(0, skills.length - selected.length),
+  }
+}
 /**
  * Durable provider and item records for one published session skill catalog. The catalog is a
  * `catalog`-form context, so it records the entries it published beside the
@@ -78,12 +252,18 @@ export interface Config {
   catalogDescriptionMaxLength?: number
   /** Exact skill names omitted from this tool's catalog, named loads and user invocations. */
   excludedSkills?: string[]
+  /** Maximum number of skills included in the default always-exposed session catalog; default 15. */
+  maxCatalogSkills?: number
+  /** Optional per-skill exposure overrides keyed by skill name. */
+  skillExposure?: Record<string, SkillExposure>
 }
 
 /** Validate and default the model-facing skill catalog configuration. */
 export const Config: z<Config> = z.object({
   catalogDescriptionMaxLength: z.number().default(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH),
   excludedSkills: z.array(z.string()).default([]),
+  maxCatalogSkills: z.number().default(DEFAULT_MAX_CATALOG_SKILLS),
+  skillExposure: z.dict(z.union(['always', 'domain', 'manual'])).default({}),
 })
 
 /**
@@ -95,6 +275,9 @@ export const Config: z<Config> = z.object({
 export function apply(ctx: Context, config: Config = {}): void {
   const catalogDescriptionMaxLength = config.catalogDescriptionMaxLength ?? DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH
   assertPositiveInteger('catalogDescriptionMaxLength', catalogDescriptionMaxLength, 3)
+  const maxCatalogSkills = config.maxCatalogSkills ?? DEFAULT_MAX_CATALOG_SKILLS
+  assertPositiveInteger('maxCatalogSkills', maxCatalogSkills, 1)
+  const skillExposureOverrides = config.skillExposure
 
   const excludedSkills = new Set(config.excludedSkills)
   for (const name of excludedSkills) {
@@ -289,7 +472,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   // tool's registration scope: every Agent under it receives the catalog, including one whose
   // scope restricts or shadows the tool.
   ctx.on('agent/pre-step', async (
-    { agent, signal },
+    { agent, messages, signal },
     next,
   ): Promise<PreStepDecision> => {
     const decision = await next()
@@ -298,7 +481,13 @@ export function apply(ctx: Context, config: Config = {}): void {
     const lookup = await lookupFor(agent, signal)
     const snapshot = await ctx.skills.snapshot(lookup)
     signal.throwIfAborted()
-    const skills = snapshot.skills.filter(skill => isModelInvocable(skill) && !excludedSkills.has(skill.name) && usable(lookup, skill))
+    const modelSkills = snapshot.skills.filter(skill => isModelInvocable(skill) && !excludedSkills.has(skill.name) && usable(lookup, skill))
+    const corpus = collectDomainCorpus(agent, messages)
+    const { visible: skills, hiddenCount } = filterCatalogSkills(modelSkills, {
+      corpus,
+      maxCatalogSkills,
+      overrides: skillExposureOverrides,
+    })
     const entries = catalogSourceEntries(skills, catalogDescriptionMaxLength)
     const incomplete = !snapshot.complete
     const digest = digestCatalogEntries(entries, incomplete)
@@ -324,8 +513,8 @@ export function apply(ctx: Context, config: Config = {}): void {
         : { ...decision, messages: decision.messages.filter(message => message.id !== existing.message.id) }
     }
     const catalog = history.published
-      ? renderCatalogUpdate(entries, incomplete)
-      : renderCatalogMessage(entries, incomplete)
+      ? renderCatalogUpdate(entries, incomplete, hiddenCount)
+      : renderCatalogMessage(entries, incomplete, hiddenCount)
     return {
       ...decision,
       messages: existing === undefined
@@ -335,7 +524,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
 }
 
-function renderCatalogMessage(entries: SkillCatalogSource['entries'], incomplete: boolean): UserMessage {
+function renderCatalogMessage(entries: SkillCatalogSource['entries'], incomplete: boolean, hiddenCount = 0): UserMessage {
   return createUserMessage({
     content: [{
       type: 'text',
@@ -350,6 +539,7 @@ function renderCatalogMessage(entries: SkillCatalogSource['entries'], incomplete
         '</available_skills>',
         '',
         ...incomplete ? [incompleteCatalogNotice(), ''] : [],
+        ...hiddenCount > 0 ? [`(${hiddenCount} additional domain/manual skills are omitted from this default catalog and remain invocable via /name or skill({ name }).)`] : [],
         entries.length === 0
           ? 'Wait for an updated catalog before calling the `skill` tool. Do not infer skill instructions from an empty catalog.'
           : "If the user names a skill, or the task clearly matches a skill's description, call the `skill` tool with the exact skill name before taking task actions. Load all applicable skills, then follow their full instructions. This catalog contains summaries only; do not infer or follow a skill's instructions until it has been loaded.",
@@ -366,7 +556,7 @@ function renderCatalogMessage(entries: SkillCatalogSource['entries'], incomplete
   })
 }
 
-function renderCatalogUpdate(entries: SkillCatalogSource['entries'], incomplete: boolean): UserMessage {
+function renderCatalogUpdate(entries: SkillCatalogSource['entries'], incomplete: boolean, hiddenCount = 0): UserMessage {
   const availability = entries.length === 0
     ? [
       incomplete
@@ -392,6 +582,7 @@ function renderCatalogUpdate(entries: SkillCatalogSource['entries'], incomplete:
         '</available_skills>',
         '',
         ...incomplete ? [incompleteCatalogNotice(), ''] : [],
+        ...hiddenCount > 0 ? [`(${hiddenCount} additional domain/manual skills are omitted from this default catalog and remain invocable via /name or skill({ name }).)`] : [],
         ...availability,
         '</system-reminder>',
       ].join('\n'),

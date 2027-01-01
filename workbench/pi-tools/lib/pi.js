@@ -1,5 +1,4 @@
 import { readFile } from 'node:fs/promises'
-import { sep } from 'node:path'
 import { validateToolArguments } from '@earendil-works/pi-ai/utils/validation'
 import { CODEMODE_DESCRIPTION, codemodeSection, offeredToolsLine, searchCatalog } from '@earendil-works/pi-codemode/discovery'
 import { isMcpInputSchemaDeclarable, mcpServerSummary } from '@earendil-works/pi-mcp'
@@ -14,7 +13,7 @@ if (manifest.version !== PI_VERSION) {
 }
 
 // external: @earendil-works/pi-coding-agent does not export tool factories separately from its CLI
-const [read, bash, edit, write, editDiff, mutationQueue, textUtils, imageProcess, mime, prompt, shell, find, grep, ls, codemode, search, truncation, outputFiles, paths, mcp, mcpPrompt, config] = await Promise.all([
+const [read, bash, edit, write, editDiff, mutationQueue, textUtils, imageProcess, mime, prompt, shell, find, grep, ls, codemode, search, truncation, outputFiles, paths, mcp, mcpPrompt] = await Promise.all([
   'core/tools/read.js',
   'core/tools/bash.js',
   'core/tools/edit.js',
@@ -36,7 +35,6 @@ const [read, bash, edit, write, editDiff, mutationQueue, textUtils, imageProcess
   'core/tools/path-utils.js',
   'extensions/mcp/tools.js',
   'extensions/mcp/index.js',
-  'config.js',
 ].map(path => import(new URL(path, entry).href)))
 
 const factories = {
@@ -89,11 +87,7 @@ export function modelPrompt(model) {
   return prompt.buildSystemPromptSections({ cwd: '.', selectedTools: [], model: descriptor }).model ?? ''
 }
 
-function formatDocsSection(docs) {
-  if (!docs) return ''
-  const root = config.getPackageDir()
-  return docs.replaceAll(root + sep, '').replace('<docs>', () => `<docs>\nPi documentation root: ${root}`)
-}
+const DSH_DOCS_HINT = 'When asked about DSH harness internals, SDK, extensions, themes, skills, or configuration, load the `dsh-doc` skill on demand.'
 
 let cachedPersonaPrompt = ''
 
@@ -103,20 +97,26 @@ export function personaPrompt() {
     cachedPersonaPrompt = [
       sections.preamble,
       'Use the task and workspace as the source of truth for paths, versions and dates. Verify changes against the requested outcome and say what remains unverified.',
-      formatDocsSection(sections.docs),
+      DSH_DOCS_HINT,
     ].filter(Boolean).join('\n\n')
   }
   return cachedPersonaPrompt
 }
 
-export function toolsGuidePrompt(definitions) {
-  const sections = prompt.buildSystemPromptSections({
-    cwd: '.',
-    selectedTools: definitions.map(tool => tool.name),
-    toolSnippets: Object.fromEntries(definitions.map(tool => [tool.name, tool.promptSnippet])),
-    toolGuidelines: Object.fromEntries(definitions.map(tool => [tool.name, tool.promptGuidelines ?? []])),
-  })
-  return [sections.tools, sections.rules].filter(Boolean).join('\n\n')
+export function toolsGuidePrompt(definitions = []) {
+  const names = new Set((Array.isArray(definitions) ? definitions : []).map(tool => tool?.name).filter(Boolean))
+  const rules = []
+  if (names.has('read') || names.has('grep') || names.has('find') || names.has('ls')) {
+    rules.push('- Prefer read/grep/find/ls over shell cat/sed/grep/find.')
+  }
+  if (names.has('edit') || names.has('write')) {
+    rules.push('- Batch targeted edits in one edit call; use write only for new files or rewrites.')
+  }
+  if (names.has('codemode')) {
+    rules.push('- Use codemode to batch 2+ independent calls (Promise.allSettled) or filter large output.')
+  }
+  rules.push('- Be concise and cite file paths clearly.')
+  return `<rules>\n${rules.join('\n')}\n</rules>`
 }
 
 export function toolPrompt(definitions, { cwd = '.', mcpServers = [], mcpExposure = 'codemode', includeDynamicContext = false, model } = {}) {
@@ -130,7 +130,7 @@ export function toolPrompt(definitions, { cwd = '.', mcpServers = [], mcpExposur
     sections: servers ? { mcp_servers: servers } : {},
     ...descriptor ? { model: descriptor } : {},
   })
-  sections.docs = formatDocsSection(sections.docs)
+  delete sections.docs
   if (!includeDynamicContext) delete sections.cwd
   return Object.values(sections).filter(Boolean).join('\n\n')
 }

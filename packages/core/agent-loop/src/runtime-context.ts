@@ -12,17 +12,17 @@ import type { Context } from '@deepseek-ai/cordis'
 declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'runtime-context': { kind: 'runtime-context' } & ContextFormed
+    'workspace-static-context': { kind: 'workspace-static-context' } & ContextFormed
   }
 }
+
+export type ContextProjectionSourceKind = 'runtime-context' | 'workspace-static-context'
 
 const SOURCE = 'runtime-context'
 const DELTA_INTRO = 'The following session context sections changed. Unchanged sections from earlier runtime-context snapshots still apply:'
 const DELTA_PREFIX = `<system-reminder>\n${DELTA_INTRO}`
 const CLEARED = '<system-reminder>\nCurrent runtime context: none. Earlier runtime-context snapshots no longer apply.\n</system-reminder>'
-
-function isOwned(message: UserMessage): boolean {
-  return message.source.kind === SOURCE
-}
+const STATIC_CLEARED = '<system-reminder>\nCurrent workspace static context: none. Earlier workspace static context snapshots no longer apply.\n</system-reminder>'
 
 function isDeltaSnapshot(message: UserMessage): boolean {
   const first = message.content[0]
@@ -30,8 +30,8 @@ function isDeltaSnapshot(message: UserMessage): boolean {
 }
 
 /** Older runtime-context messages may omit the structured snapshot contributions. */
-function sectionsOf(message: UserMessage): readonly ContextSnapshotSection[] | undefined {
-  return message.source.kind === SOURCE && message.source.form === 'snapshot' ? message.source.sections : undefined
+function sectionsOf(message: UserMessage, sourceKind: ContextProjectionSourceKind): readonly ContextSnapshotSection[] | undefined {
+  return message.source.kind === sourceKind && message.source.form === 'snapshot' ? message.source.sections : undefined
 }
 
 /** Committed events from the newest backward; the restore scans stop at the first match. */
@@ -40,9 +40,10 @@ function eventsNewestFirst(session: Session): readonly SessionEvent[] {
   return session.snapshotEvents().toReversed()
 }
 
-/** Tracks the last retained runtime-context snapshot without owning its commit. */
+/** Tracks the last retained context snapshot without owning its commit. */
 export class RuntimeContextProjection {
   private readonly session: Session
+  private readonly sourceKind: ContextProjectionSourceKind
   /** `undefined` means no snapshot ever existed; `null` means none is retained. */
   private retained: {
     seq: SessionSeq
@@ -54,9 +55,12 @@ export class RuntimeContextProjection {
    * Restore projection state once, then follow authoritative session events.
    * @param ctx - agent-scoped event context.
    * @param session - session receiving projected messages.
+   * @param sourceKind - message source kind owned by this projection.
    */
-  constructor(ctx: Context, session: Session) {
+  constructor(ctx: Context, session: Session, sourceKind: ContextProjectionSourceKind = SOURCE) {
     this.session = session
+    this.sourceKind = sourceKind
+    const isOwned = (message: UserMessage): boolean => message.source.kind === this.sourceKind
     const surface = new Set(session.surface.nodes)
     let pendingDelta: {
       seq: SessionSeq
@@ -81,14 +85,14 @@ export class RuntimeContextProjection {
       if (isDeltaSnapshot(event.data)) {
         pendingDelta = {
           seq: event.seq,
-          sections: sectionsOf(event.data),
+          sections: sectionsOf(event.data, this.sourceKind),
           dependsOnSeqs: new Set([event.seq]),
         }
         continue
       }
       this.retained = {
         seq: event.seq,
-        sections: sectionsOf(event.data),
+        sections: sectionsOf(event.data, this.sourceKind),
         dependsOnSeqs: new Set([event.seq]),
       }
       break
@@ -97,7 +101,7 @@ export class RuntimeContextProjection {
     ctx.on('session/event', (subject, event) => {
       if (subject !== session) return
       if (event.type === 'user/message' && isOwned(event.data)) {
-        const sections = sectionsOf(event.data)
+        const sections = sectionsOf(event.data, this.sourceKind)
         if (isDeltaSnapshot(event.data)) {
           if (this.retained) {
             const dependsOnSeqs = new Set(this.retained.dependsOnSeqs)
@@ -144,7 +148,7 @@ export class RuntimeContextProjection {
     const previous = this.retained?.sections
     if (this.retained === undefined && sections.length === 0) return
     if (previous !== undefined && deepEqualJson(previous, sections)) return
-    if (previous !== undefined && sections.length > 0) {
+    if (previous !== undefined && sections.length > 0 && this.sourceKind === SOURCE) {
       const prevByName = new Map(previous.map(section => [section.name, section.text]))
       const nextNames = new Set(sections.map(section => section.name))
       const changed = sections.filter(section => prevByName.get(section.name) !== section.text)
@@ -163,17 +167,27 @@ export class RuntimeContextProjection {
         })
       }
     }
-    const intro = this.retained === undefined
-      ? 'The following information describes your current session:'
-      : 'The following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries.'
+    let intro: string
+    if (this.sourceKind === 'workspace-static-context') {
+      intro = this.retained === undefined
+        ? 'The following workspace contracts and static instructions apply across sessions:'
+        : 'The following workspace contracts and static instructions replace earlier versions of this static context:'
+    } else {
+      intro = this.retained === undefined
+        ? 'The following information describes your current session:'
+        : 'The following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries.'
+    }
     const body = sections.map(section => section.text).join('\n\n')
       .replace(/<\/system-reminder\s*>/gi, tag => `<\\${tag.slice(1)}`)
+    const cleared = this.sourceKind === 'workspace-static-context' ? STATIC_CLEARED : CLEARED
     const snapshot = sections.length === 0
-      ? CLEARED
+      ? cleared
       : `<system-reminder>\n${intro}\n\n${body}\n</system-reminder>`
     return createUserMessage({
       content: [{ type: 'text', text: snapshot }],
-      source: { kind: SOURCE, form: 'snapshot', sections },
+      source: this.sourceKind === 'workspace-static-context'
+        ? { kind: 'workspace-static-context', form: 'snapshot', sections }
+        : { kind: SOURCE, form: 'snapshot', sections },
     })
   }
 }

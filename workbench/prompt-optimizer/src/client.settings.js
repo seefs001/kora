@@ -20,35 +20,31 @@ window.__ModuleLoader__.load({
 
     const dict = {
       en: {
-        settingsDesc: 'Configure the default optimization style, model, and custom skill-backed presets.',
+        settingsDesc: 'Configure lightweight single-step prompt rewriting, model selection, and optional custom instruction presets.',
         defaultBehavior: 'Default behavior',
         defaultModeLabel: 'Default mode',
         defaultContextLabel: 'Include recent conversation context by default',
         defaultContextHint: 'Helps resolve references like “fix this bug” without writing anything to the main chat.',
-        defaultToolsLabel: 'Allow read-only tools & local skills by default',
-        defaultToolsHint: 'Lets Poteto, Sharpen, and skill-backed modes inspect workspace files, load skills, and read skill references (strictly read-only).',
         modelSection: 'Optimizer model',
-        modelHint: 'Use the current chat model or pick a faster dedicated model for prompt rewriting.',
-        followSession: 'Follow active session model',
+        modelHint: 'Automatically uses the host auxiliary lightweight model (or active session model), or pick a dedicated model.',
+        followSession: 'Auto (host auxiliary / active model)',
         searchModels: 'Filter models…',
         reasoningEffort: 'Reasoning effort',
         modelDefault: 'Model default',
         unavailable: '(unavailable)',
-        customModes: 'Custom modes',
-        customModesHint: 'Bind any installed local skill or write your own optimization instructions.',
-        newMode: 'New mode',
-        editMode: 'Edit mode',
+        customModes: 'Custom presets',
+        customModesHint: 'Add optional custom rewrite instructions (never loads tools or injects slash skills).',
+        newMode: 'New preset',
+        editMode: 'Edit preset',
         modeName: 'Name',
-        modeNamePlaceholder: 'e.g. Reframe / RFC Polish',
+        modeNamePlaceholder: 'e.g. Concise Bug Report / RFC Polish',
         modeDesc: 'Short description (optional)',
         modeDescPlaceholder: 'Shown in the mode menu',
-        bindSkill: 'Local skill (optional)',
-        noSkill: 'None (instructions only)',
-        customInstruction: 'Optimization instructions',
-        customInstructionPlaceholder: 'Describe how the prompt should be rewritten (optional if a skill is bound)',
+        customInstruction: 'Rewrite instructions',
+        customInstructionPlaceholder: 'Describe how the prompt should be rewritten',
         saveMode: 'Done',
         deleteMode: 'Delete',
-        noCustomModes: 'No custom modes yet.',
+        noCustomModes: 'No custom presets yet.',
         saveSettings: 'Save changes',
         saving: 'Saving…',
         saved: 'Settings saved',
@@ -56,35 +52,31 @@ window.__ModuleLoader__.load({
         loading: 'Loading…',
       },
       zh: {
-        settingsDesc: '配置默认优化模式、专用模型，以及绑定本机 Skill 或自定义规则的优化预设。',
+        settingsDesc: '配置单步轻量提示词改写、专用模型与可选的自定义指令预设。',
         defaultBehavior: '默认行为',
-        defaultModeLabel: '默认一键模式',
+        defaultModeLabel: '默认模式',
         defaultContextLabel: '默认参考最近几轮对话',
         defaultContextHint: '让“把这个 bug 修了”这类省略表达也能被准确理解，不污染主会话。',
-        defaultToolsLabel: '默认启用只读工具与 Skill 调用',
-        defaultToolsHint: '让 Poteto、深度锐化等模式可真实加载 Skill、阅读引用文档并检索工作区代码（严格只读，不修改任何文件）。',
         modelSection: '优化模型',
-        modelHint: '默认跟随当前会话模型，也可以单独指定更快的模型来重写提示词。',
-        followSession: '跟随当前会话模型',
+        modelHint: '默认优先复用宿主轻量辅助模型（不可用时回退当前会话模型），也可单独指定专用模型。',
+        followSession: '自动（优先宿主辅助模型）',
         searchModels: '筛选模型…',
         reasoningEffort: '推理强度',
         modelDefault: '模型默认',
         unavailable: '（不可用）',
-        customModes: '自定义模式',
-        customModesHint: '直接绑定本机已安装的任意 Skill，或填写自定义优化指令。',
-        newMode: '新建模式',
-        editMode: '编辑模式',
+        customModes: '自定义预设',
+        customModesHint: '可选填自定义改写指令（纯文本单步改写，不调用工具、不自动注入斜杠技能）。',
+        newMode: '新建预设',
+        editMode: '编辑预设',
         modeName: '名称',
-        modeNamePlaceholder: '例如：专业术语重构 / 文档润色',
+        modeNamePlaceholder: '例如：精简缺陷描述 / 文档润色',
         modeDesc: '简短说明（可选）',
         modeDescPlaceholder: '显示在模式切换菜单中',
-        bindSkill: '绑定本机 Skill（可选）',
-        noSkill: '不绑定（仅使用下方指令）',
-        customInstruction: '优化指令',
-        customInstructionPlaceholder: '描述希望如何重写提示词（已绑定 Skill 时可留空作为补充规则）',
+        customInstruction: '改写指令',
+        customInstructionPlaceholder: '描述希望如何改写提示词',
         saveMode: '完成',
         deleteMode: '删除',
-        noCustomModes: '暂无自定义模式。',
+        noCustomModes: '暂无自定义预设。',
         saveSettings: '保存设置',
         saving: '保存中…',
         saved: '设置已保存',
@@ -184,7 +176,7 @@ window.__ModuleLoader__.load({
         React.useEffect(() => {
           if (loadedRef.current) return
           loadedRef.current = true
-          void store.loadConfig({ includeCatalog: true, includeSkills: true, sessionId })
+          void store.loadConfig({ includeCatalog: true, sessionId })
         }, [sessionId, store])
 
         React.useEffect(() => {
@@ -238,9 +230,8 @@ window.__ModuleLoader__.load({
         const commitCustomMode = () => {
           if (!editingMode) return
           const name = editingMode.name.trim()
-          const skillName = editingMode.skillName.trim()
           const instruction = editingMode.instruction.trim()
-          if (!name || (!skillName && !instruction)) return
+          if (!name || !instruction) return
           patch(prev => {
             const list = [...(prev.customModes || [])]
             const item = {
@@ -248,7 +239,6 @@ window.__ModuleLoader__.load({
               builtin: false,
               name,
               description: editingMode.description.trim(),
-              skillName,
               instruction,
             }
             const idx = list.findIndex(m => m.id === item.id)
@@ -262,7 +252,7 @@ window.__ModuleLoader__.load({
         const removeCustomMode = id => {
           patch(prev => {
             const list = (prev.customModes || []).filter(m => m.id !== id)
-            const nextDefault = prev.defaultMode === id ? 'poteto' : prev.defaultMode
+            const nextDefault = prev.defaultMode === id ? 'clear' : prev.defaultMode
             return { ...prev, defaultMode: nextDefault, customModes: list }
           })
         }
@@ -293,15 +283,17 @@ window.__ModuleLoader__.load({
 
           h('section', { className: 'po-set-card' },
             h('h4', { className: 'po-set-heading' }, t('defaultBehavior')),
-            h('div', { className: 'po-set-row' },
-              h('span', { className: 'po-set-label' }, t('defaultModeLabel')),
-              h(MenuSelect, {
-                ariaLabel: t('defaultModeLabel'),
-                label: modeDisplayName(allModes.find(m => m.id === (form.defaultMode || 'poteto')) || allModes[0], parentT),
-                selectedId: form.defaultMode || 'poteto',
-                items: allModes.map(m => ({ id: m.id, label: modeDisplayName(m, parentT) })),
-                onSelect: id => patch({ defaultMode: id }),
-              })),
+            allModes.length > 1
+              ? h('div', { className: 'po-set-row' },
+                h('span', { className: 'po-set-label' }, t('defaultModeLabel')),
+                h(MenuSelect, {
+                  ariaLabel: t('defaultModeLabel'),
+                  label: modeDisplayName(allModes.find(m => m.id === (form.defaultMode || 'clear')) || allModes[0], parentT),
+                  selectedId: form.defaultMode || 'clear',
+                  items: allModes.map(m => ({ id: m.id, label: modeDisplayName(m, parentT) })),
+                  onSelect: id => patch({ defaultMode: id }),
+                }))
+              : null,
             h('div', { className: 'po-switch-row' },
               Switch
                 ? h(Switch, {
@@ -310,16 +302,7 @@ window.__ModuleLoader__.load({
                   onChange: next => patch({ includeContext: Boolean(next) }),
                 })
                 : h('span', { className: 'po-check-title' }, t('defaultContextLabel')),
-              h('p', { className: 'po-set-muted' }, t('defaultContextHint'))),
-            h('div', { className: 'po-switch-row' },
-              Switch
-                ? h(Switch, {
-                  checked: form.useTools !== false,
-                  label: t('defaultToolsLabel'),
-                  onChange: next => patch({ useTools: Boolean(next) }),
-                })
-                : h('span', { className: 'po-check-title' }, t('defaultToolsLabel')),
-              h('p', { className: 'po-set-muted' }, t('defaultToolsHint')))),
+              h('p', { className: 'po-set-muted' }, t('defaultContextHint')))),
 
           h('section', { className: 'po-set-card' },
             h('h4', { className: 'po-set-heading' }, t('modelSection')),
@@ -365,7 +348,7 @@ window.__ModuleLoader__.load({
                       }
                       try {
                         const [provider, model] = JSON.parse(id)
-                        patch({ provider, model, reasoningEffort: '' })
+                        patch({ provider: provider || '', model: model || '', reasoningEffort: '' })
                       } catch {}
                     },
                   })),
@@ -374,14 +357,13 @@ window.__ModuleLoader__.load({
                     h('span', { className: 'po-set-label' }, t('reasoningEffort')),
                     h(MenuSelect, {
                       ariaLabel: t('reasoningEffort'),
-                      label: (() => {
-                        const cur = efforts.find(ef => ef.id === form.reasoningEffort)
-                        return cur ? (cur.name || cur.label || cur.id) : (form.reasoningEffort || t('modelDefault'))
-                      })(),
+                      label: form.reasoningEffort
+                        ? (efforts.find(e => e.id === form.reasoningEffort)?.label || form.reasoningEffort)
+                        : t('modelDefault'),
                       selectedId: form.reasoningEffort || '__default__',
                       items: [
                         { id: '__default__', label: t('modelDefault') },
-                        ...efforts.map(ef => ({ id: ef.id, label: ef.name || ef.label || ef.id })),
+                        ...efforts.map(e => ({ id: e.id, label: e.label || e.id })),
                       ],
                       onSelect: id => patch({ reasoningEffort: id === '__default__' ? '' : id }),
                     }))
@@ -398,13 +380,13 @@ window.__ModuleLoader__.load({
                 size: 'sm',
                 className: 'po-nowrap-btn',
                 icon: renderIcon(IconPlusOutlineRegular, 14),
-                onClick: () => setEditingMode({ id: '', name: '', description: '', skillName: '', instruction: '' }),
+                onClick: () => setEditingMode({ id: '', name: '', description: '', instruction: '' }),
               }, t('newMode'))),
 
             editingMode
               ? h('div', { className: 'po-mode-editor' },
-                h('div', { className: 'po-field' },
-                  h('label', { className: 'po-set-label' }, t('modeName')),
+                h('label', { className: 'po-field' },
+                  h('span', { className: 'po-set-label' }, t('modeName')),
                   h('input', {
                     type: 'text',
                     className: 'po-text-input',
@@ -412,8 +394,8 @@ window.__ModuleLoader__.load({
                     placeholder: t('modeNamePlaceholder'),
                     onChange: e => setEditingMode(v => ({ ...v, name: e.target.value })),
                   })),
-                h('div', { className: 'po-field' },
-                  h('label', { className: 'po-set-label' }, t('modeDesc')),
+                h('label', { className: 'po-field' },
+                  h('span', { className: 'po-set-label' }, t('modeDesc')),
                   h('input', {
                     type: 'text',
                     className: 'po-text-input',
@@ -421,24 +403,8 @@ window.__ModuleLoader__.load({
                     placeholder: t('modeDescPlaceholder'),
                     onChange: e => setEditingMode(v => ({ ...v, description: e.target.value })),
                   })),
-                h('div', { className: 'po-field' },
-                  h('span', { className: 'po-set-label' }, t('bindSkill')),
-                  h(MenuSelect, {
-                    className: 'po-menu-trigger-wide',
-                    ariaLabel: t('bindSkill'),
-                    label: editingMode.skillName ? `/${editingMode.skillName}` : t('noSkill'),
-                    selectedId: editingMode.skillName || '__none__',
-                    items: [
-                      { id: '__none__', label: t('noSkill') },
-                      ...(cfg.availableSkills || []).map(s => ({
-                        id: s.name,
-                        label: `/${s.name}${s.description ? ` · ${s.description.slice(0, 48)}` : ''}`,
-                      })),
-                    ],
-                    onSelect: id => setEditingMode(v => ({ ...v, skillName: id === '__none__' ? '' : id })),
-                  })),
-                h('div', { className: 'po-field' },
-                  h('label', { className: 'po-set-label' }, t('customInstruction')),
+                h('label', { className: 'po-field' },
+                  h('span', { className: 'po-set-label' }, t('customInstruction')),
                   h('textarea', {
                     className: 'po-set-textarea',
                     rows: 3,
@@ -451,7 +417,7 @@ window.__ModuleLoader__.load({
                   renderButton({
                     variant: 'primary',
                     size: 'sm',
-                    disabled: !editingMode.name.trim() || (!editingMode.skillName.trim() && !editingMode.instruction.trim()),
+                    disabled: !editingMode.name.trim() || !editingMode.instruction.trim(),
                     onClick: commitCustomMode,
                   }, t('saveMode'))))
               : null,
@@ -460,7 +426,7 @@ window.__ModuleLoader__.load({
               ? h('p', { className: 'po-set-muted' }, t('noCustomModes'))
               : h('div', { className: 'po-mode-list' },
                 (form.customModes || []).map(m => {
-                  const descText = [m.skillName ? `/${m.skillName}` : '', m.description || m.instruction].filter(Boolean).join(' · ')
+                  const descText = m.description || m.instruction || ''
                   return h('div', { key: m.id, className: 'po-mode-item' },
                     h('div', { className: 'po-mode-item-body' },
                       h('div', { className: 'po-mode-item-name' }, m.name),
@@ -471,7 +437,7 @@ window.__ModuleLoader__.load({
                         size: 'sm',
                         'aria-label': t('editMode'),
                         icon: renderIcon(IconEditOutlineRegular, 14),
-                        onClick: () => setEditingMode({ ...m }),
+                        onClick: () => setEditingMode({ id: m.id, name: m.name, description: m.description || '', instruction: m.instruction || '' }),
                       }),
                       renderButton({
                         variant: 'ghost',

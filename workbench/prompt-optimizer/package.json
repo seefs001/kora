@@ -1,16 +1,14 @@
 {
   "name": "dsh-prompt-optimizer",
   "version": "0.1.0",
-  "description": "Optimize composer drafts inline before sending using built-in styles, local skills like /poteto-help and /sharpen, or custom rules.",
+  "description": "Lightweight single-step inline prompt optimizer for DeepSeek Harness composer drafts.",
   "keywords": [
     "dsh-plugin",
     "dsh",
     "deepseek-harness",
     "prompt-optimizer",
     "prompt",
-    "composer",
-    "poteto",
-    "skills"
+    "composer"
   ],
   "license": "MIT",
   "author": "seefs001",

@@ -1053,18 +1053,8 @@ export function registerMultiProjectFeature(ctx, { rejected, readBody, sendJson,
   ctx.inject(['systemPrompt'], scope => {
     scope.on('system-prompt/assemble', async (_assembly, context, next) => {
       const session = context?.agent?.session ?? context?.session
-      if (!session) return next()
-      await prepareSession(session)
-      const assembly = await next()
-      const text = renderAttachedProjectsContext(context)
-      const existing = assembly.contexts.find(entry => entry.name === 'workspace-manager:attached-projects')
-      if (existing) {
-        existing.text = text
-        existing.interpolate = false
-      } else if (text) {
-        assembly.contexts.push({ name: 'workspace-manager:attached-projects', text, interpolate: false })
-      }
-      return assembly
+      if (session) await prepareSession(session)
+      return next()
     }, { prepend: true })
     const baseOrder = typeof scope.systemPrompt.getContextOrder === 'function'
       ? scope.systemPrompt.getContextOrder('WORKING_DIRECTORY')

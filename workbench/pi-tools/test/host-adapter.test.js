@@ -865,7 +865,7 @@ test('concurrent modelRuntime.warm() and atomic hot-reload preserve zero-gap cod
     assert.equal(hotMissing, 0)
     assert.equal(ctx.tools.stats.includeCalls, 1)
     assert.equal(ctx.tools.stats.registerCalls, 0)
-    assert.ok(assembly.contexts[0].text.includes('Qwen4-35B-A3B-Spark'))
+    assert.equal(assembly.contexts[0].text, '')
 
     const postWarmCodemode = ctx.tools.get('codemode', agent)
     assert.ok(postWarmCodemode)

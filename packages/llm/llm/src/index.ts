@@ -53,6 +53,7 @@ export {
   CONTEXT_SUMMARY_MAX_CHARS, boundContextSummary, createAssistantMessage, createDeveloperMessage, createMessage,
   createSystemMessage, createToolResultMessage, createUserMessage, freezeMessage,
 } from './message.ts'
+export * from './prompt-manifest.ts'
 export * from './retry-policy.ts'
 export { BlockAssembler } from './assembler.ts'
 export { callConfigEquals, isAgentLoopRequest, markAgentLoopRequest } from './call-config.ts'

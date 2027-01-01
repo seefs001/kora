@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { loadClient } from '../../_test-utils/load-client.js'
 import {
+  STATIC_SYSTEM_PROMPT,
   buildOptimizationMessages,
   extractStreamPreview,
   normalizeSettings,
@@ -100,15 +101,15 @@ test('prompt-optimizer engine parses streaming tags, metadata chips, and fallbac
   )
 
   const parsed = parseOptimizeOutput(
-    '<prompt>\nFix mobile input clipping in side-chat.\nDone check: 390x844 input stays visible.\n</prompt>\n<meta>{"suggestedSkill":"/poteto-mode","suggestedSkillReason":"Needs full verification loop","missingChecks":[{"label":"Add target file","insertText":"Target: packages/side-chat/src/client.js"}],"summary":"Added concrete verification check"}</meta>',
+    '<prompt>\nFix mobile input clipping in side-chat.\nDone check: 390x844 input stays visible.\n</prompt>\n<meta>{"suggestedSkill":"/review","suggestedSkillReason":"Needs full verification loop","missingChecks":[{"label":"Add target file","insertText":"Target: packages/side-chat/src/client.js"}],"summary":"Added concrete verification check"}</meta>',
     'fix side-chat mobile input',
   )
   assert.equal(parsed.optimizedPrompt, 'Fix mobile input clipping in side-chat.\nDone check: 390x844 input stays visible.')
-  assert.equal(parsed.suggestedSkill, '/poteto-mode')
+  assert.equal(parsed.suggestedSkill, '/review')
   assert.equal(parsed.missingChecks.length, 1)
   assert.equal(parsed.summary, 'Added concrete verification check')
 
-  const plain = parseOptimizeOutput('```markdown\nClean prompt\n```', '/poteto-mode fix bug')
+  const plain = parseOptimizeOutput('```markdown\nClean prompt\n```', '/review fix bug')
   assert.equal(plain.optimizedPrompt, 'Clean prompt')
   assert.equal(plain.suggestedSkill, '')
 
@@ -120,18 +121,16 @@ test('prompt-optimizer engine parses streaming tags, metadata chips, and fallbac
   assert.equal(settings.customModes[0].skillName, 'reframe')
 
   const built = buildOptimizationMessages({
-    mode: { id: 'poteto', skillName: 'poteto-help', extraRefRel: 'references/prompting.md', routeSkills: true, fallbackRules: 'rules' },
-    skillContent: 'skill body',
-    extraReference: 'prompting ref',
-    availableSkills: [{ name: 'poteto-mode', description: 'Rigorous workflow' }],
+    mode: { id: 'custom-concise', instruction: 'Keep bullet points short.' },
     draft: 'fix bug',
     selectionOnly: false,
     contextTurns: [{ role: 'user', text: 'prev turn' }],
-    workspaceName: 'dsh-plugins',
+    workspaceName: 'dsh-repo',
     previousResult: '',
     refineInstruction: '',
   })
-  assert.ok(built.system.includes('Installed skill reference (poteto-help)'))
-  assert.ok(built.system.includes('Prompting reference (references/prompting.md)'))
-  assert.ok(built.messages[0].content[0].text.includes('Workspace: dsh-plugins'))
+  assert.equal(built.system, STATIC_SYSTEM_PROMPT)
+  assert.ok(Buffer.byteLength(built.system, 'utf8') <= 1000)
+  assert.ok(built.messages[0].content[0].text.includes('Custom rewrite instructions:\nKeep bullet points short.'))
+  assert.ok(built.messages[0].content[0].text.includes('Workspace: dsh-repo'))
 })

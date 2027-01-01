@@ -53,6 +53,17 @@ export type SkillResourceBase =
   | { readonly kind: 'url'; readonly url: string }
   | { readonly kind: 'opaque'; readonly description: string }
 
+/** Catalog exposure mode for a skill: always listed, domain-triggered, or manual-only (/name or explicit load). */
+export type SkillExposure = 'always' | 'domain' | 'manual'
+
+/** Valid values for {@link SkillExposure}. */
+export const SKILL_EXPOSURES = ['always', 'domain', 'manual'] as const
+
+/** Return whether a value is a valid {@link SkillExposure}. */
+export function isSkillExposure(value: unknown): value is SkillExposure {
+  return value === 'always' || value === 'domain' || value === 'manual'
+}
+
 /** Invocation controls shared by skill discovery consumers. */
 export interface SkillInvocationPolicy {
   /** Whether model-facing catalogs and loaders include this skill. */
@@ -79,6 +90,10 @@ export interface SkillSummary {
   readonly provider: string
   /** Provider-specific base for relative resources. */
   readonly resourceBase?: SkillResourceBase
+  /** Optional catalog visibility mode; defaults to tool-skill policy when omitted. */
+  readonly exposure?: SkillExposure
+  /** Optional domain tags used when `exposure` is `'domain'`. */
+  readonly domains?: readonly string[]
 }
 
 /** Provider catalog entry used by the registry to merge and later load skills. */
@@ -901,6 +916,8 @@ function runtimeCandidate(skill: SkillDefinition): SkillCandidate {
     rank: RUNTIME_RANK,
     locator: skill,
     ...skill.path !== undefined ? { path: skill.path } : {},
+    ...skill.exposure !== undefined ? { exposure: skill.exposure } : {},
+    ...skill.domains !== undefined ? { domains: skill.domains } : {},
     ...skill.metadata !== undefined ? { metadata: skill.metadata } : {},
   }
 }
@@ -937,12 +954,14 @@ function validateCandidate(candidate: SkillCandidate, providerName: string): voi
   if (candidate.path !== undefined && typeof candidate.path !== 'string') {
     throw new SkillError(`skill provider "${providerName}" returned skill "${candidate.name}" with a non-string path`, 'SKILL_INVALID_DEFINITION')
   }
+  validateExposure(candidate.exposure, candidate.domains, `skill provider "${providerName}" returned skill "${candidate.name}"`)
 }
 
 function validateRuntimeSkill(skill: SkillRegistration): void {
   if (!SKILL_NAME.test(skill.name)) throw new SkillError(`invalid skill name "${skill.name}"`, 'SKILL_INVALID_DEFINITION')
   if (skill.description.length === 0) throw new SkillError(`skill "${skill.name}" requires a description`, 'SKILL_INVALID_DEFINITION')
   validateInvocation(skill.invocation, `runtime skill "${skill.name}"`)
+  validateExposure(skill.exposure, skill.domains, `runtime skill "${skill.name}"`)
 }
 
 /** Validate a definition loaded from a provider-controlled parser or remote source. */
@@ -965,10 +984,22 @@ function validateDefinition(skill: SkillDefinition): void {
   if (typeof provider !== 'string') throw new SkillError(`loaded skill "${name}" provider must be a string`, 'SKILL_INVALID_DEFINITION')
   if (typeof content !== 'string') throw new SkillError(`loaded skill "${name}" content must be a string`, 'SKILL_INVALID_DEFINITION')
   if (path !== undefined && typeof path !== 'string') throw new SkillError(`loaded skill "${name}" path must be a string`, 'SKILL_INVALID_DEFINITION')
+  validateExposure(skill.exposure, skill.domains, `loaded skill "${name}"`)
+}
+
+function validateExposure(exposure: unknown, domains: unknown, subject: string): void {
+  if (exposure !== undefined && !isSkillExposure(exposure)) {
+    throw new SkillError(`${subject} with an invalid exposure ${JSON.stringify(exposure)}`, 'SKILL_INVALID_DEFINITION')
+  }
+  if (domains !== undefined) {
+    if (!Array.isArray(domains) || domains.some(entry => typeof entry !== 'string' || entry.length === 0)) {
+      throw new SkillError(`${subject} with invalid domains`, 'SKILL_INVALID_DEFINITION')
+    }
+  }
 }
 
 function toSummary(skill: SkillDefinition | SkillCandidate): SkillSummary {
-  const { name, description, whenToUse, invocation, source, provider, resourceBase } = skill
+  const { name, description, whenToUse, invocation, source, provider, resourceBase, exposure, domains } = skill
   return {
     name,
     ...skill.path === undefined ? {} : { path: skill.path },
@@ -978,6 +1009,8 @@ function toSummary(skill: SkillDefinition | SkillCandidate): SkillSummary {
     source,
     provider,
     ...resourceBase !== undefined ? { resourceBase } : {},
+    ...exposure !== undefined ? { exposure } : {},
+    ...domains !== undefined ? { domains } : {},
   }
 }
 

@@ -22,6 +22,7 @@ import {
   MODALITIES,
   PiAiCatalogError,
   PROMPT_CACHE_KEY_MODES,
+  PROMPT_CACHE_KEY_SCOPES,
   resolveRouteModels,
   SUPPORTED_THINKING_FORMATS,
   THINKING_LEVELS,
@@ -33,6 +34,7 @@ import type {
   PiAiModality,
   PiAiModelOverride,
   PiAiModelProfile,
+  PiAiPromptCacheKeyScope,
   PiAiReasoningEfforts,
   RouteCatalog,
 } from './catalog.ts'
@@ -95,6 +97,7 @@ export type {
   PiAiModality,
   PiAiModelOverride,
   PiAiModelProfile,
+  PiAiPromptCacheKeyScope,
   PiAiReasoningEfforts,
   PiAiThinkingFormat,
 } from './catalog.ts'
@@ -250,6 +253,8 @@ export interface ResolvedPiAiProviderProfile
    * own, so a catalog capability must not appear here.
    */
   configuredMaxTokens: ReadonlyMap<string, number>
+  /** Per-model harness OpenAI `prompt_cache_key` scope overrides, by model id. */
+  promptCacheKeyScopes: ReadonlyMap<string, PiAiPromptCacheKeyScope>
 }
 
 /** Plugin configuration: the provider routes this instance owns. */
@@ -329,6 +334,7 @@ const compatProfile: z<PiAiCompatProfile> = z.object({
   requiresToolCallId: z.boolean(),
   cacheControlFormat: z.union(CACHE_CONTROL_FORMATS),
   promptCacheKeyMode: z.union(PROMPT_CACHE_KEY_MODES),
+  promptCacheKeyScope: z.union(PROMPT_CACHE_KEY_SCOPES),
   supportsLongCacheRetention: z.boolean(),
   supportsEagerToolInputStreaming: z.boolean(),
   supportsCacheControlOnTools: z.boolean(),
@@ -609,6 +615,7 @@ export function resolveProfiles(
       ...rest.headers === undefined ? {} : { headers: { ...rest.headers } },
       ...rest.thinkingBudgets === undefined ? {} : { thinkingBudgets: { ...rest.thinkingBudgets } },
       configuredMaxTokens: catalog?.configuredMaxTokens ?? new Map(),
+      promptCacheKeyScopes: catalog?.promptCacheKeyScopes ?? new Map(),
       modelErrors: catalog?.modelErrors ?? new Map(),
       ...piProvider === undefined ? {} : { piProvider },
       ...catalogError === undefined ? {} : { catalogError },

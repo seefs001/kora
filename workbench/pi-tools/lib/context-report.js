@@ -7,6 +7,8 @@ const CJK_RE = /[\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/gu
 const liveModelWindows = new Map()
 const liveRequestSnapshots = new Map()
 const MAX_LIVE_SNAPSHOTS = 32
+const TIER_ORDER = ['immutable-global', 'workspace-static', 'session-header', 'volatile-tail']
+const PREFIX_USER_KINDS = new Set(['workspace-static-context', 'agent-instructions', 'skill-catalog', 'runtime-context'])
 
 function modelKey(provider, model) {
   const p = typeof provider === 'string' ? provider.trim() : ''
@@ -138,6 +140,147 @@ function isCompactionEvent(event) {
   return type.includes('compaction') || type === 'context/compacted' || type === 'session/compacted'
 }
 
+function normalizeManifestEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const tier = TIER_ORDER.includes(raw.tier) ? raw.tier : 'volatile-tail'
+  return {
+    id: typeof raw.id === 'string' ? raw.id : 'unknown',
+    owner: typeof raw.owner === 'string' ? raw.owner : 'unknown',
+    tier,
+    bytes: Number.isFinite(raw.bytes) ? raw.bytes : 0,
+    estimatedTokens: Number.isFinite(raw.estimatedTokens) ? raw.estimatedTokens : 0,
+    contentHash: typeof raw.contentHash === 'string' ? raw.contentHash : '',
+    placement: typeof raw.placement === 'string' ? raw.placement : 'history',
+    cacheStatus: raw.cacheStatus === 'cached' || raw.cacheStatus === 'busted' ? raw.cacheStatus : 'uncached',
+    ...(typeof raw.bustReason === 'string' ? { bustReason: raw.bustReason } : {}),
+  }
+}
+
+function normalizeManifest(raw) {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.entries)) return null
+  const entries = raw.entries.map(normalizeManifestEntry).filter(Boolean)
+  return {
+    turn: Number.isFinite(raw.turn) ? raw.turn : 0,
+    step: Number.isFinite(raw.step) ? raw.step : 0,
+    staticPrefixHash: typeof raw.staticPrefixHash === 'string' ? raw.staticPrefixHash : '',
+    fullPrefixHash: typeof raw.fullPrefixHash === 'string' ? raw.fullPrefixHash : '',
+    workspaceHash: typeof raw.workspaceHash === 'string' ? raw.workspaceHash : '',
+    entries,
+    violations: Array.isArray(raw.violations) ? raw.violations : [],
+  }
+}
+
+function groupManifestByTier(manifest) {
+  if (!manifest) return []
+  const byTier = new Map(TIER_ORDER.map(tier => [tier, []]))
+  for (const entry of manifest.entries) {
+    byTier.get(entry.tier)?.push(entry)
+  }
+  return TIER_ORDER.map(tier => {
+    const entries = byTier.get(tier) ?? []
+    const bytes = entries.reduce((sum, e) => sum + e.bytes, 0)
+    const estimatedTokens = entries.reduce((sum, e) => sum + e.estimatedTokens, 0)
+    const cachedCount = entries.filter(e => e.cacheStatus === 'cached').length
+    const bustedCount = entries.filter(e => e.cacheStatus === 'busted').length
+    return {
+      tier,
+      bytes,
+      estimatedTokens,
+      entryCount: entries.length,
+      cachedCount,
+      bustedCount,
+      entries,
+    }
+  })
+}
+
+export function diffManifestSteps(previous, current) {
+  if (!previous || !current) return null
+  const staticPrefixChanged = previous.staticPrefixHash !== current.staticPrefixHash
+  const fullPrefixChanged = previous.fullPrefixHash !== current.fullPrefixHash
+  const changes = []
+  const minLen = Math.min(previous.entries.length, current.entries.length)
+  let firstDivergenceIndex = null
+  let preservedPrefixTokens = 0
+
+  for (let i = 0; i < minLen; i++) {
+    const prev = previous.entries[i]
+    const curr = current.entries[i]
+    const polluted = curr.bustReason === 'cache-pollution'
+    if (!polluted && prev.id === curr.id && prev.tier === curr.tier && prev.contentHash === curr.contentHash) {
+      if (firstDivergenceIndex === null) preservedPrefixTokens += curr.estimatedTokens
+      continue
+    }
+    if (firstDivergenceIndex === null) firstDivergenceIndex = i
+    const change = polluted
+      ? 'polluted'
+      : (prev.id !== curr.id || prev.tier !== curr.tier ? 'reordered' : 'modified')
+    changes.push({
+      index: i,
+      id: curr.id,
+      owner: curr.owner,
+      tier: curr.tier,
+      change,
+      previousHash: prev.contentHash,
+      currentHash: curr.contentHash,
+      previousTokens: prev.estimatedTokens,
+      currentTokens: curr.estimatedTokens,
+      ...(curr.bustReason ? { bustReason: curr.bustReason } : {}),
+    })
+  }
+  for (let i = minLen; i < current.entries.length; i++) {
+    const curr = current.entries[i]
+    const polluted = curr.bustReason === 'cache-pollution'
+    if (polluted && firstDivergenceIndex === null) firstDivergenceIndex = i
+    changes.push({
+      index: i,
+      id: curr.id,
+      owner: curr.owner,
+      tier: curr.tier,
+      change: polluted ? 'polluted' : 'added',
+      currentHash: curr.contentHash,
+      currentTokens: curr.estimatedTokens,
+      ...(curr.bustReason ? { bustReason: curr.bustReason } : {}),
+    })
+  }
+  for (let i = minLen; i < previous.entries.length; i++) {
+    const prev = previous.entries[i]
+    if (firstDivergenceIndex === null) firstDivergenceIndex = i
+    changes.push({
+      index: i,
+      id: prev.id,
+      owner: prev.owner,
+      tier: prev.tier,
+      change: 'removed',
+      previousHash: prev.contentHash,
+      previousTokens: prev.estimatedTokens,
+    })
+  }
+
+  const invalidatedTokens = firstDivergenceIndex === null
+    ? 0
+    : current.entries.slice(firstDivergenceIndex).reduce((sum, e) => sum + e.estimatedTokens, 0)
+  const firstDivergence = firstDivergenceIndex === null
+    ? null
+    : (changes.find(c => c.index === firstDivergenceIndex) ?? null)
+  const summary = firstDivergence === null
+    ? `Prefix intact (${preservedPrefixTokens} tok preserved; ${Math.max(0, current.entries.length - previous.entries.length)} tail block(s) appended).`
+    : `Cache diverged at #${firstDivergence.index} ${firstDivergence.id} [${firstDivergence.tier}]: ${firstDivergence.change}${firstDivergence.bustReason ? ` (${firstDivergence.bustReason})` : ''}; ${preservedPrefixTokens} tok preserved, ${invalidatedTokens} tok invalidated.`
+
+  return {
+    fromStep: { turn: previous.turn, step: previous.step },
+    toStep: { turn: current.turn, step: current.step },
+    staticPrefixChanged,
+    fullPrefixChanged,
+    firstDivergenceIndex,
+    firstDivergence,
+    preservedPrefixTokens,
+    invalidatedTokens,
+    changes,
+    summary,
+  }
+}
+
 export function buildContextReport(sessionId, events = []) {
   const live = liveRequestSnapshots.get(sessionId) ?? null
   let sliceStart = 0
@@ -156,10 +299,12 @@ export function buildContextReport(sessionId, events = []) {
   let lastUsage = null
   let turns = 0
   let toolCallCount = 0
+  const manifests = []
 
   const callNameById = new Map()
   const callArgsById = new Map()
   let userTokens = 0
+  let hostPrefixTokens = 0
   let assistantTextTokens = 0
   let reasoningTokens = 0
   let toolCallTokens = 0
@@ -171,7 +316,10 @@ export function buildContextReport(sessionId, events = []) {
     const ev = events[i]
     if (!ev || typeof ev !== 'object') continue
     const data = ev.data
-    if (ev.type === 'request/context' && data) {
+    if (ev.type === 'request/manifest' && data) {
+      const parsed = normalizeManifest(data)
+      if (parsed) manifests.push(parsed)
+    } else if (ev.type === 'request/context' && data) {
       if (typeof data.provider === 'string') provider = data.provider
       if (typeof data.model === 'string') model = data.model
     } else if (ev.type === 'request/header' && data?.header) {
@@ -198,7 +346,13 @@ export function buildContextReport(sessionId, events = []) {
     if (ev.type === 'turn/start') {
       turns++
     } else if (ev.type === 'user/message' && data) {
-      userTokens += estimateContentTokens(data.content)
+      const tokens = estimateContentTokens(data.content)
+      const kind = data.source?.kind
+      if (typeof kind === 'string' && PREFIX_USER_KINDS.has(kind)) {
+        hostPrefixTokens += tokens
+      } else {
+        userTokens += tokens
+      }
     } else if (ev.type === 'assistant/message' && data) {
       if (data.usage && typeof data.usage === 'object') lastUsage = data.usage
       const blocks = Array.isArray(data.message?.content) ? data.message.content : []
@@ -237,16 +391,28 @@ export function buildContextReport(sessionId, events = []) {
     }
   }
 
+  const latestManifest = manifests.length > 0 ? manifests[manifests.length - 1] : null
+  const previousManifest = manifests.length > 1 ? manifests[manifests.length - 2] : null
+  const manifestTiers = groupManifestByTier(latestManifest)
+  const manifestDiff = diffManifestSteps(previousManifest, latestManifest)
+
   const effectiveSystemText = live?.systemPromptText && live.systemPromptText.length >= latestSystemText.length
     ? live.systemPromptText
     : latestSystemText
-  const systemTokens = estimateTokens(effectiveSystemText)
+  const systemTokens = latestManifest
+    ? latestManifest.entries.filter(e => e.placement === 'system').reduce((sum, e) => sum + e.estimatedTokens, 0)
+    : estimateTokens(effectiveSystemText)
   const toolsList = Array.isArray(live?.tools)
     ? live.tools.map(t => ({ name: t.name, tokens: Math.max(1, Math.ceil(t.chars / 4)) }))
     : latestTools
-  const toolsTokens = toolsList.reduce((sum, item) => sum + item.tokens, 0)
+  const toolsTokens = latestManifest
+    ? (latestManifest.entries.filter(e => e.placement === 'tools').reduce((sum, e) => sum + e.estimatedTokens, 0) || toolsList.reduce((sum, item) => sum + item.tokens, 0))
+    : toolsList.reduce((sum, item) => sum + item.tokens, 0)
+  const prefixContextTokens = latestManifest
+    ? latestManifest.entries.filter(e => e.placement === 'user-prefix').reduce((sum, e) => sum + e.estimatedTokens, 0)
+    : hostPrefixTokens
 
-  const estimatedTotal = systemTokens + toolsTokens + userTokens + assistantTextTokens + reasoningTokens + toolCallTokens + toolResultTokens
+  const estimatedTotal = systemTokens + toolsTokens + prefixContextTokens + userTokens + assistantTextTokens + reasoningTokens + toolCallTokens + toolResultTokens
   const reportedInput = lastUsage
     ? (Number.isFinite(lastUsage.inputTokens) ? lastUsage.inputTokens : 0)
       + (Number.isFinite(lastUsage.cacheReadTokens) ? lastUsage.cacheReadTokens : 0)
@@ -263,6 +429,7 @@ export function buildContextReport(sessionId, events = []) {
   const categories = [
     { key: 'system', tokens: systemTokens },
     { key: 'tools', tokens: toolsTokens },
+    ...(prefixContextTokens > 0 ? [{ key: 'hostContext', tokens: prefixContextTokens }] : []),
     { key: 'user', tokens: userTokens },
     { key: 'assistant', tokens: assistantTextTokens },
     { key: 'reasoning', tokens: reasoningTokens },
@@ -276,7 +443,21 @@ export function buildContextReport(sessionId, events = []) {
   const topTools = toolsList.toSorted((a, b) => b.tokens - a.tokens).slice(0, MAX_TOP_ITEMS)
   const topToolResults = heavyResults.toSorted((a, b) => b.tokens - a.tokens).slice(0, MAX_TOP_ITEMS)
   const resultsByTool = [...resultByTool.values()].toSorted((a, b) => b.tokens - a.tokens).slice(0, MAX_TOP_ITEMS)
-  const systemSections = splitSystemSections(effectiveSystemText)
+  const systemSections = latestManifest
+    ? latestManifest.entries
+      .filter(e => e.tier !== 'volatile-tail' && e.placement !== 'tools')
+      .map(e => ({
+        label: e.owner,
+        id: e.id,
+        tier: e.tier,
+        bytes: e.bytes,
+        tokens: e.estimatedTokens,
+        cacheStatus: e.cacheStatus,
+        ...(e.bustReason ? { bustReason: e.bustReason } : {}),
+        count: 1,
+      }))
+      .toSorted((a, b) => b.tokens - a.tokens)
+    : splitSystemSections(effectiveSystemText)
 
   const report = {
     sessionId,
@@ -294,6 +475,10 @@ export function buildContextReport(sessionId, events = []) {
     toolSchemaCount: toolsList.length,
     compactionCount,
     liveSnapshot: Boolean(live),
+    manifestSource: latestManifest ? 'authoritative' : 'legacy',
+    manifest: latestManifest,
+    manifestTiers,
+    manifestDiff,
     usage: lastUsage ? {
       inputTokens: Number.isFinite(lastUsage.inputTokens) ? lastUsage.inputTokens : 0,
       outputTokens: Number.isFinite(lastUsage.outputTokens) ? lastUsage.outputTokens : 0,
@@ -321,6 +506,24 @@ function formatContextMarkdown(report) {
   for (const cat of report.categories) {
     if (cat.tokens === 0) continue
     lines.push(`- ${cat.key}: ${cat.tokens.toLocaleString()} tokens (${cat.percent}%)`)
+  }
+  if (Array.isArray(report.manifestTiers) && report.manifestTiers.length > 0) {
+    lines.push('', '## Injection Manifest (by Tier)')
+    for (const tier of report.manifestTiers) {
+      if (tier.entryCount === 0) continue
+      lines.push(`### ${tier.tier} (${tier.bytes.toLocaleString()} B · ${tier.estimatedTokens.toLocaleString()} tok)`)
+      for (const entry of tier.entries) {
+        const status = entry.bustReason ? `${entry.cacheStatus}:${entry.bustReason}` : entry.cacheStatus
+        lines.push(`- ${entry.id} [${entry.owner}]: ${entry.bytes.toLocaleString()} B · ${entry.estimatedTokens.toLocaleString()} tok · ${status}`)
+      }
+    }
+  }
+  if (report.manifestDiff) {
+    lines.push('', `## Step Prefix Diff (T${report.manifestDiff.fromStep.turn}S${report.manifestDiff.fromStep.step} -> T${report.manifestDiff.toStep.turn}S${report.manifestDiff.toStep.step})`)
+    lines.push(`- ${report.manifestDiff.summary}`)
+    for (const change of report.manifestDiff.changes.slice(0, MAX_TOP_ITEMS)) {
+      lines.push(`- #${change.index} ${change.id} [${change.tier}]: ${change.change}${change.bustReason ? ` (${change.bustReason})` : ''}`)
+    }
   }
   if (report.resultsByTool.length > 0) {
     lines.push('', '## Tool Results by Tool')

@@ -51,6 +51,7 @@ import { conversationUpdates, createModels, getSupportedThinkingLevels } from '.
 import { toStreamChunks } from './stream.ts'
 import { bindThinkingToPrefix } from './prefix-binding.ts'
 import type { PrefixDigests } from './prefix-binding.ts'
+import { alignProviderPromptCachePayload } from './prompt-cache.ts'
 import type { PiAiRequestHeaderContext } from './types.ts'
 
 /**
@@ -492,12 +493,23 @@ export class PiAiAdapter extends LlmAdapter {
       // The last response decides: pi-ai reports each one, and a call it
       // resends ends on the response to the request it sent last.
       let lastResponse: ProviderResponse | undefined
+      const promptCacheKeyScope = profile.promptCacheKeyScopes.get(model.id) ?? profile.compat?.promptCacheKeyScope
+      const onPayload = (payload: unknown, payloadModel: Model<Api>): unknown => {
+        const aligned = alignProviderPromptCachePayload(payload, request, payloadModel, {
+          ...profile.cacheRetention === undefined ? {} : { cacheRetention: profile.cacheRetention },
+          ...promptCacheKeyScope === undefined ? {} : { promptCacheKeyScope },
+        })
+        if (this.config.onPayload === undefined) {
+          return aligned === payload ? undefined : aligned
+        }
+        const transformed = this.config.onPayload(aligned, payloadModel, options.provider)
+        if (transformed !== undefined) return transformed
+        return aligned === payload ? undefined : aligned
+      }
       const events = snapshot.models.streamSimple(model, context, {
         ...profileOptions(profile, reasoning, apiKey),
         onResponse: (response) => { lastResponse = response },
-        ...this.config.onPayload === undefined
-          ? {}
-          : { onPayload: (payload: unknown, payloadModel: Model<Api>) => this.config.onPayload?.(payload, payloadModel, options.provider) },
+        onPayload,
         ...options.temperature === undefined ? {} : { temperature: options.temperature },
         ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
         ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },

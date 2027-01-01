@@ -20,6 +20,7 @@
               required: false
           - id: latest-reminder
             name: '@deepseek-ai/dsh-latest-reminder'
+            disabled: true
           - id: tool-registry-native
             name: '@deepseek-ai/dsh-tool-registry-native'
             config:

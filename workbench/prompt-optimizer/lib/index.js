@@ -1,5 +1,5 @@
-import { randomBytes, randomUUID } from 'node:crypto'
-import { access, chmod, mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import {
@@ -13,18 +13,18 @@ import {
   normalizeSettings,
   parseOptimizeOutput,
 } from './engine.js'
-import {
-  OPTIMIZER_TOOL_SCHEMAS,
-  createOptimizerToolbox,
-  formatSkillBlock,
-  isSensitivePath,
-  isWithinDir,
-} from './tools.js'
 
 export const name = 'prompt-optimizer'
 export const inject = ['webServer', 'connection', 'llm']
 export const OP_PATH = '/prompt-optimizer/op'
 export const PROMPT_OPTIMIZER_PURPOSE = 'prompt-optimizer'
+
+const MAX_BODY_BYTES = 128 * 1024
+const MAX_CONTEXT_TURNS = 4
+const MAX_TURN_CHARS = 480
+const MAX_CONTEXT_TOTAL_CHARS = 1800
+const LLM_TIMEOUT_MS = 60_000
+const PREVIEW_THROTTLE_MS = 60
 
 export function isAcpProvider(provider) {
   return typeof provider === 'string' && provider.trim().toLowerCase().startsWith('acp-')
@@ -58,16 +58,6 @@ function isCompletionProvider(llm, provider) {
   if (isNonCompletionProviderInfo(byId.get(id))) return false
   return true
 }
-
-const MAX_BODY_BYTES = 128 * 1024
-const MAX_REF_BYTES = 16 * 1024
-const MAX_CONTEXT_TURNS = 4
-const MAX_TURN_CHARS = 480
-const MAX_CONTEXT_TOTAL_CHARS = 1800
-const SKILL_TIMEOUT_MS = 8_000
-const LLM_TIMEOUT_MS = 120_000
-const MAX_AGENT_STEPS = 4
-const PREVIEW_THROTTLE_MS = 60
 
 function getDshHomeDir() {
   const custom = typeof process.env.DSH_HOME === 'string' ? process.env.DSH_HOME.trim() : ''
@@ -202,51 +192,6 @@ export function routeFromEvents(events) {
   return null
 }
 
-function isProjectSkillSummary(item, cwd) {
-  if (!item || typeof item !== 'object') return false
-  if (item.source === 'project-dsh' || item.source === 'project-agents') return true
-  return Boolean(cwd && typeof item.path === 'string' && item.path && isWithinDir(cwd, item.path))
-}
-
-function deriveProjectSkillState(availableSkills) {
-  const projectVerifySkills = []
-  const projectFormalSkills = []
-  for (const item of availableSkills ?? []) {
-    if (!item?.isProject || typeof item.name !== 'string') continue
-    const lower = item.name.toLowerCase()
-    const descLower = String(item.description ?? '').toLowerCase()
-    const isFormal = lower.includes('formal') || lower.includes('tla') || lower.includes('lean') || descLower.includes('formal') || descLower.includes('tla+')
-    if (isFormal) {
-      projectFormalSkills.push(item.name)
-    } else if (lower.startsWith('verify-') || lower.includes('verification')) {
-      projectVerifySkills.push(item.name)
-    }
-  }
-  return { projectVerifySkills, projectFormalSkills }
-}
-
-async function detectPstackEnvState(ctx, availableSkills, signal) {
-  let hasPstackModels = false
-  const targetPath = join(getDshHomeDir(), 'pstack-models.md')
-  const hostFs = typeof ctx?.get === 'function' ? ctx.get('fs') : null
-  if (typeof hostFs?.resolve === 'function' && typeof hostFs?.stat === 'function') {
-    try {
-      const target = await hostFs.resolve(targetPath, { signal })
-      const info = await hostFs.stat(target, signal)
-      hasPstackModels = info?.type === 'file'
-    } catch {}
-  } else {
-    try {
-      await access(targetPath)
-      hasPstackModels = true
-    } catch {}
-  }
-  return {
-    hasPstackModels,
-    ...deriveProjectSkillState(availableSkills),
-  }
-}
-
 function extractModelConfig(raw) {
   if (!raw || typeof raw !== 'object') return null
   const cfg = raw.next ?? raw.lastUsed ?? raw
@@ -271,7 +216,7 @@ function readWorkspaceMainDir(wsReg, ws) {
 }
 
 function resolveWorkspaceCwd(ctx, sessionId, liveSession = null, parentHint = '') {
-  const wsReg = ctx.get('workspaceRegistry')
+  const wsReg = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : null
   if (!wsReg || !sessionId) return ''
   const findFor = sid => {
     if (typeof wsReg.resolveBySession === 'function') {
@@ -321,13 +266,10 @@ function hasPersistedFields(obj) {
 async function runSingleLlmStep(llm, request, signal, onPreview) {
   const assembled = new Map()
   const textParts = new Map()
-  const toolDrafts = new Map()
   let finish = null
-  let replayState
   let lastEmittedPreview = ''
   let pendingPreview = ''
   let lastEmitAt = 0
-  let sawToolCall = false
 
   const computePreview = () => {
     const combined = [...textParts.entries()]
@@ -338,7 +280,6 @@ async function runSingleLlmStep(llm, request, signal, onPreview) {
   }
 
   const flushPreview = force => {
-    if (sawToolCall) return
     const preview = computePreview()
     if (!preview || preview === lastEmittedPreview) return
     pendingPreview = preview
@@ -360,60 +301,44 @@ async function runSingleLlmStep(llm, request, signal, onPreview) {
         textParts.set(idx, (textParts.get(idx) ?? '') + piece)
         flushPreview(false)
       }
-    } else if (chunk.type === 'tool-call-delta') {
-      sawToolCall = true
-      const idx = typeof chunk.index === 'number' ? chunk.index : 0
-      const prev = toolDrafts.get(idx) ?? { type: 'tool-call', id: chunk.id || `call_${idx}`, name: '', arguments: '' }
-      if (chunk.id) prev.id = chunk.id
-      if (chunk.name) prev.name = chunk.name
-      if (typeof chunk.argumentsDelta === 'string') prev.arguments += chunk.argumentsDelta
-      toolDrafts.set(idx, prev)
     } else if (chunk.type === 'block-end' && chunk.block && typeof chunk.block === 'object') {
       const idx = typeof chunk.index === 'number' ? chunk.index : assembled.size
       assembled.set(idx, chunk.block)
-      if (chunk.block.type === 'tool-call') {
-        sawToolCall = true
-      } else if (chunk.block.type === 'text' && typeof chunk.block.text === 'string') {
+      if (chunk.block.type === 'text' && typeof chunk.block.text === 'string') {
         textParts.set(idx, chunk.block.text)
         flushPreview(true)
       }
     } else if (chunk.type === 'finish') {
       finish = chunk.reason
-      if (chunk.replayState !== undefined) replayState = chunk.replayState
     } else if (chunk.type === 'error') {
       throw new Error(chunk.error?.message ?? 'Model stream failed')
     }
   }
 
   signal?.throwIfAborted()
-  if (!sawToolCall && pendingPreview && pendingPreview !== lastEmittedPreview) {
+  if (pendingPreview && pendingPreview !== lastEmittedPreview) {
     lastEmittedPreview = pendingPreview
     onPreview(pendingPreview)
-  } else if (!sawToolCall) {
+  } else {
     flushPreview(true)
   }
 
-  const allIndexes = new Set([...assembled.keys(), ...textParts.keys(), ...toolDrafts.keys()])
-  const blocks = [...allIndexes]
+  const allIndexes = new Set([...assembled.keys(), ...textParts.keys()])
+  const textOutput = [...allIndexes]
     .toSorted((a, b) => a - b)
     .map(idx => {
-      if (assembled.has(idx)) return assembled.get(idx)
-      if (toolDrafts.has(idx)) return toolDrafts.get(idx)
-      return { type: 'text', text: textParts.get(idx) ?? '' }
+      const block = assembled.get(idx)
+      if (block?.type === 'text' && typeof block.text === 'string') return block.text
+      return textParts.get(idx) ?? ''
     })
     .filter(Boolean)
-
-  const toolCalls = blocks.filter(b => b.type === 'tool-call' && typeof b.name === 'string' && b.name)
-  const textOutput = blocks
-    .filter(b => b.type === 'text' && typeof b.text === 'string')
-    .map(b => b.text)
     .join('\n\n')
 
-  if (finish && finish.kind !== 'stop' && finish.kind !== 'tool-calls' && finish.kind !== 'max-tokens') {
+  if (finish && finish.kind !== 'stop' && finish.kind !== 'max-tokens') {
     throw new Error(finish.failure?.message ?? `Generation did not complete (${finish.kind})`)
   }
 
-  return { blocks, toolCalls, textOutput, finish, replayState }
+  return { textOutput, finish }
 }
 
 export class PromptOptimizerService {
@@ -445,20 +370,21 @@ export class PromptOptimizerService {
 
   async readSessionMeta(sessionId) {
     const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
-    if (!sid) return { live: null, agent: null, cwd: '', agentPreset: '', headerConfig: null, readEvents: null }
-    const agents = this.ctx.get('agents')
+    if (!sid) return { live: null, cwd: '', headerConfig: null, readEvents: null }
+    const getService = typeof this.ctx?.get === 'function' ? key => this.ctx.get(key) : () => undefined
+    const agents = getService('agents')
     const agent = typeof agents?.get === 'function' ? agents.get(sid) ?? null : null
-    const sessions = this.ctx.get('sessions')
+    const sessions = getService('sessions')
     const live = agent?.session ?? (typeof sessions?.get === 'function' ? sessions.get(sid) ?? null : null)
     if (live) {
       let reqHeader = null
       try { reqHeader = live.requestHeader?.() ?? null } catch {}
       let projValues = null
-      const projections = this.ctx.get('sessionProjections')
+      const projections = getService('sessionProjections')
       if (typeof projections?.getProjections === 'function') {
         try {
           const data = typeof live.readonlyView === 'function' ? live.readonlyView() : live
-          projValues = projections.getProjections(data, new Set(['workingDirectory', 'agentPreset', 'modelSelection']))?.values ?? null
+          projValues = projections.getProjections(data, new Set(['workingDirectory', 'modelSelection']))?.values ?? null
         } catch {}
       }
       let cwd = ''
@@ -475,7 +401,7 @@ export class PromptOptimizerService {
         cwd = resolveWorkspaceCwd(this.ctx, sid, live, live.header?.parentSession)
       }
       if (!cwd) {
-        const wd = this.ctx.get('workingDirectory')
+        const wd = getService('workingDirectory')
         if (typeof wd?.get === 'function') {
           try {
             const fallbackDir = wd.get(live)
@@ -483,210 +409,48 @@ export class PromptOptimizerService {
           } catch {}
         }
       }
-      const agentPreset = (typeof projValues?.agentPreset === 'string' && projValues.agentPreset)
-        || (typeof live.header?.agentPreset === 'string' && live.header.agentPreset)
-        || ''
       const headerConfig = extractModelConfig(reqHeader?.config)
         ?? extractModelConfig(projValues?.modelSelection)
         ?? extractModelConfig(live.header?.config)
-      return { live, agent, cwd, agentPreset, headerConfig, readEvents: null }
+      return { live, cwd, headerConfig, readEvents: null }
     }
-    const query = this.ctx.get('sessionQuery')
-    let cwd = ''
-    let agentPreset = ''
-    let headerConfig = null
-    let parentSession = ''
-    if (typeof query?.observeSession === 'function') {
-      let obs = null
-      try {
-        obs = await query.observeSession(sid)
-        const projValues = obs?.projections?.values ?? null
-        if (typeof projValues?.workingDirectory === 'string' && projValues.workingDirectory) {
-          cwd = projValues.workingDirectory
-        } else if (typeof obs?.header?.cwd === 'string' && obs.header.cwd) {
-          cwd = obs.header.cwd
-        }
-        if (typeof projValues?.agentPreset === 'string' && projValues.agentPreset) {
-          agentPreset = projValues.agentPreset
-        } else if (typeof obs?.header?.agentPreset === 'string' && obs.header.agentPreset) {
-          agentPreset = obs.header.agentPreset
-        }
-        headerConfig = extractModelConfig(projValues?.modelSelection)
-          ?? extractModelConfig(obs?.header?.config)
-          ?? extractModelConfig(obs?.header?.modelSelection)
-        if (typeof obs?.header?.parentSession === 'string') parentSession = obs.header.parentSession
-      } catch {} finally {
-        try { obs?.[Symbol.dispose]?.() } catch {}
-      }
-    }
-    if (!cwd) {
-      cwd = resolveWorkspaceCwd(this.ctx, sid, null, parentSession)
-    }
-    return {
-      live: null,
-      agent: null,
-      cwd,
-      agentPreset,
-      headerConfig,
-      readEvents: typeof query?.readSession === 'function' ? query.readSession.bind(query, sid) : null,
-    }
-  }
 
-  async withSkillScope(sessionId, fn, cachedMeta = null) {
-    const meta = cachedMeta ?? await this.readSessionMeta(sessionId)
-    const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
-    const liveAgent = meta.agent ?? (sid && typeof this.ctx.get('agents')?.get === 'function' ? this.ctx.get('agents').get(sid) ?? null : null)
-    const presets = this.ctx.get('agentPresets')
-    const scopedRegistry = liveAgent && typeof presets?.serviceFor === 'function'
-      ? presets.serviceFor(liveAgent, 'skills')
-      : undefined
-    const registry = scopedRegistry ?? this.ctx.get('skills')
-    if (!registry) return null
-    let lease = null
-    if (!liveAgent && typeof presets?.acquireScope === 'function') {
-      try {
-        lease = await presets.acquireScope(meta.agentPreset || undefined)
-      } catch {
-        if (meta.agentPreset) {
-          try { lease = await presets.acquireScope() } catch { lease = null }
-        }
-      }
-    }
-    try {
-      const scope = liveAgent ?? lease?.key
-      return await fn(registry, { cwd: meta.cwd, scope })
-    } finally {
-      await lease?.[Symbol.asyncDispose]?.()
-    }
-  }
-
-  async listAvailableSkillsInScope(registry, cwd, scope, signal) {
-    if (!registry || typeof registry.list !== 'function') return []
-    const listSignal = signal
-      ? AbortSignal.any([signal, AbortSignal.timeout(SKILL_TIMEOUT_MS)])
-      : AbortSignal.timeout(SKILL_TIMEOUT_MS)
-    const items = await registry.list({
-      ...(cwd ? { cwd } : {}),
-      ...(scope !== undefined ? { scope } : {}),
-      signal: listSignal,
-    })
-    if (!Array.isArray(items)) return []
-    return items
-      .filter(item => item && typeof item.name === 'string' && item.name && item.invocation?.userInvocable !== false)
-      .map(item => ({
-        name: item.name,
-        description: typeof item.description === 'string' ? item.description.trim().slice(0, 140) : '',
-        source: typeof item.source === 'string' ? item.source : '',
-        isProject: isProjectSkillSummary(item, cwd),
-      }))
-      .toSorted((a, b) => a.name.localeCompare(b.name))
-  }
-
-  async listAvailableSkills(sessionId, signal, cachedMeta = null) {
-    const result = await this.withSkillScope(sessionId, async (registry, { cwd, scope }) => {
-      return this.listAvailableSkillsInScope(registry, cwd, scope, signal)
-    }, cachedMeta).catch(() => [])
-    return Array.isArray(result) ? result : []
-  }
-
-  async loadSkillBundleInScope(registry, cwd, scope, skillName, extraRefRel, signal, extraRefRels = []) {
-    const emptyBundle = { skill: null, invokedSkillBlock: '', skillContent: '', extraReference: '', extraReferences: [], loadedName: null }
-    if (!skillName || !registry || typeof registry.get !== 'function') {
-      return emptyBundle
-    }
-    const getSignal = signal
-      ? AbortSignal.any([signal, AbortSignal.timeout(SKILL_TIMEOUT_MS)])
-      : AbortSignal.timeout(SKILL_TIMEOUT_MS)
-    const skill = await registry.get(skillName, {
-      ...(cwd ? { cwd } : {}),
-      ...(scope !== undefined ? { scope } : {}),
-      signal: getSignal,
-    })
-    if (!skill || typeof skill.content !== 'string' || !skill.content.trim()) {
-      return emptyBundle
-    }
-    const relTargets = []
-    for (const rel of [extraRefRel, ...(Array.isArray(extraRefRels) ? extraRefRels : [])]) {
-      if (typeof rel === 'string' && rel.trim() && !relTargets.includes(rel.trim())) {
-        relTargets.push(rel.trim())
-      }
-    }
-    const extraReferences = []
-    if (relTargets.length > 0) {
-      const baseDir = skill.resourceBase?.kind === 'directory' && typeof skill.resourceBase.path === 'string'
-        ? skill.resourceBase.path
-        : (typeof skill.path === 'string' && skill.path ? dirname(skill.path) : '')
-      if (baseDir && !isSensitivePath(baseDir)) {
-        const hostFs = typeof this.ctx?.get === 'function' ? this.ctx.get('fs') : null
-        const useHostFs = hostFs
-          && typeof hostFs.resolve === 'function'
-          && typeof hostFs.contains === 'function'
-          && typeof hostFs.readBytes === 'function'
+    const query = getService('sessionQuery')
+    if (typeof query?.read === 'function') {
+      let cwd = ''
+      let headerConfig = null
+      let parentSession = ''
+      if (typeof query.list === 'function') {
         try {
-          if (useHostFs) {
-            const baseTarget = await hostFs.resolve(resolve(baseDir), { signal })
-            const loadedRefs = await Promise.all(relTargets.map(async rel => {
-              try {
-                if (isSensitivePath(rel)) return null
-                const refTarget = await hostFs.resolve(resolve(baseDir, rel), { signal })
-                if (!hostFs.contains(baseTarget, refTarget)) return null
-                const procPath = typeof hostFs.processPath === 'function' ? hostFs.processPath(refTarget) : ''
-                if (procPath && isSensitivePath(procPath)) return null
-                const rawBytes = await hostFs.readBytes(refTarget, signal, MAX_REF_BYTES)
-                const rawRef = Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength).toString('utf8')
-                const content = rawRef.slice(0, MAX_REF_BYTES).trim()
-                return content ? { rel, content } : null
-              } catch {
-                return null
-              }
-            }))
-            for (const item of loadedRefs) {
-              if (item) extraReferences.push(item)
-            }
-          } else {
-            const realBase = await realpath(resolve(baseDir))
-            const loadedRefs = await Promise.all(relTargets.map(async rel => {
-              try {
-                if (isSensitivePath(rel)) return null
-                const realRef = await realpath(resolve(baseDir, rel))
-                if (!isWithinDir(realBase, realRef) || isSensitivePath(realRef)) return null
-                const rawRef = await readFile(realRef, 'utf8')
-                const content = rawRef.slice(0, MAX_REF_BYTES).trim()
-                return content ? { rel, content } : null
-              } catch {
-                return null
-              }
-            }))
-            for (const item of loadedRefs) {
-              if (item) extraReferences.push(item)
-            }
-          }
+          const list = await query.list()
+          const entry = Array.isArray(list) ? list.find(item => item?.id === sid || item?.sessionId === sid) : null
+          if (typeof entry?.cwd === 'string' && entry.cwd) cwd = entry.cwd
+          if (typeof entry?.parentSession === 'string' && entry.parentSession) parentSession = entry.parentSession
+          headerConfig = extractModelConfig(entry?.config ?? entry?.modelSelection)
         } catch {}
       }
+      if (!cwd) cwd = resolveWorkspaceCwd(this.ctx, sid, null, parentSession)
+      return {
+        live: null,
+        cwd,
+        headerConfig,
+        readEvents: () => query.read(sid),
+      }
     }
-    return {
-      skill,
-      invokedSkillBlock: formatSkillBlock(skill),
-      skillContent: skill.content.trim(),
-      extraReference: extraReferences[0]?.content ?? '',
-      extraReferences,
-      loadedName: skill.name || skillName,
-    }
-  }
 
-  async loadSkillBundle(skillName, extraRefRel, sessionId, signal, cachedMeta = null, extraRefRels = []) {
-    const emptyBundle = { skill: null, invokedSkillBlock: '', skillContent: '', extraReference: '', extraReferences: [], loadedName: null }
-    if (!skillName) return emptyBundle
-    const bundle = await this.withSkillScope(sessionId, async (registry, { cwd, scope }) => {
-      return this.loadSkillBundleInScope(registry, cwd, scope, skillName, extraRefRel, signal, extraRefRels)
-    }, cachedMeta).catch(() => null)
-    return bundle ?? emptyBundle
+    return {
+      live: null,
+      cwd: resolveWorkspaceCwd(this.ctx, sid),
+      headerConfig: null,
+      readEvents: null,
+    }
   }
 
   async resolveRoute(sessionId, signal, cachedMeta = null, cachedSnap = null) {
     await this.ensureHydrated()
     const llm = this.ctx.llm
     const providers = getProviderRegistry(llm)
+    const getService = typeof this.ctx?.get === 'function' ? key => this.ctx.get(key) : () => undefined
 
     const tryResolve = async (candidate, { fastReasoning = false } = {}) => {
       signal?.throwIfAborted()
@@ -728,6 +492,8 @@ export class PromptOptimizerService {
     }
 
     let sawAcpOrigin = false
+
+    // 1. Explicit user optimizer model setting (highest priority, backwards compatible)
     if (this.settings.provider && this.settings.model) {
       if (isAcpProvider(this.settings.provider)) {
         sawAcpOrigin = true
@@ -750,25 +516,7 @@ export class PromptOptimizerService {
       }
     }
 
-    const sessionMeta = cachedMeta ?? await this.readSessionMeta(sessionId)
-    if (sessionMeta.headerConfig) {
-      if (isAcpProvider(sessionMeta.headerConfig.provider)) sawAcpOrigin = true
-      const fromLive = await tryResolve(sessionMeta.headerConfig, { fastReasoning: true })
-      if (fromLive) return fromLive
-    }
-
-    if (cachedSnap || sessionMeta.readEvents) {
-      try {
-        const snap = cachedSnap ?? await sessionMeta.readEvents()
-        const evRoute = routeFromEvents(snap?.events)
-        if (isAcpProvider(evRoute?.provider)) sawAcpOrigin = true
-        const fromEvents = await tryResolve(evRoute, { fastReasoning: true })
-        if (fromEvents) return fromEvents
-      } catch {}
-    }
-
-    // Consult host AuxiliaryModel first before generic fallbacks (especially for ACP sessions)
-    const getService = typeof this.ctx?.get === 'function' ? key => this.ctx.get(key) : () => undefined
+    // 2. Host packages/llm/auxiliary-model lightweight fast model (preferred default)
     const aux = getService('auxiliaryModel')
     try {
       const auxModel = typeof aux?.config?.model?.get === 'function' ? aux.config.model.get() : undefined
@@ -841,6 +589,26 @@ export class PromptOptimizerService {
         } catch {}
       }
     }
+
+    // 3. Active session model fallback (with lowest/fast reasoning effort)
+    const sessionMeta = cachedMeta ?? await this.readSessionMeta(sessionId)
+    if (sessionMeta.headerConfig) {
+      if (isAcpProvider(sessionMeta.headerConfig.provider)) sawAcpOrigin = true
+      const fromLive = await tryResolve(sessionMeta.headerConfig, { fastReasoning: true })
+      if (fromLive) return fromLive
+    }
+
+    if (cachedSnap || sessionMeta.readEvents) {
+      try {
+        const snap = cachedSnap ?? await sessionMeta.readEvents()
+        const evRoute = routeFromEvents(snap?.events)
+        if (isAcpProvider(evRoute?.provider)) sawAcpOrigin = true
+        const fromEvents = await tryResolve(evRoute, { fastReasoning: true })
+        if (fromEvents) return fromEvents
+      } catch {}
+    }
+
+    // 4. Generic host defaults & completion catalog fallback
     if (catalog?.default && typeof catalog.default === 'object') {
       const fromCatalogDefault = await tryResolve(catalog.default, { fastReasoning: true })
       if (fromCatalogDefault) return fromCatalogDefault
@@ -901,15 +669,13 @@ export class PromptOptimizerService {
     return { turns: [], workspaceName, cwd }
   }
 
-  async getState(op, signal) {
+  async getState(op) {
     await this.ensureHydrated()
     const includeCatalog = Boolean(op?.includeCatalog)
-    const includeSkills = Boolean(op?.includeSkills)
-    const sessionId = typeof op?.sessionId === 'string' ? op.sessionId : ''
     let groups = []
     let failures = []
     if (includeCatalog) {
-      const modelController = this.ctx.get('modelController')
+      const modelController = typeof this.ctx?.get === 'function' ? this.ctx.get('modelController') : null
       if (typeof modelController?.catalog === 'function') {
         try {
           const cat = await modelController.catalog()
@@ -920,11 +686,9 @@ export class PromptOptimizerService {
         } catch {}
       }
     }
-    const availableSkills = includeSkills ? await this.listAvailableSkills(sessionId, signal) : []
     return {
       settings: this.settings,
       modes: listModes(this.settings),
-      availableSkills,
       groups,
       failures,
       canSave: true,
@@ -935,13 +699,13 @@ export class PromptOptimizerService {
     await this.ensureHydrated()
     const next = normalizeSettings(op?.settings ?? op)
     if (Boolean(next.provider) !== Boolean(next.model)) {
-      throw new Error('Select both a provider and a model, or clear both to follow the active session.')
+      throw new Error('Select both a provider and a model, or clear both to use the default lightweight model.')
     }
     if (next.provider && next.model) {
       if (isAcpProvider(next.provider)) {
         throw new Error('ACP routes are conversation execution engines and cannot be selected as an optimizer model.')
       }
-      const modelController = this.ctx.get('modelController')
+      const modelController = typeof this.ctx?.get === 'function' ? this.ctx.get('modelController') : null
       if (typeof modelController?.catalog === 'function') {
         const { groups } = await modelController.catalog()
         const selected = groups?.find(g => g.id === next.provider)?.models?.find(m => m.id === next.model)
@@ -956,7 +720,7 @@ export class PromptOptimizerService {
     signal?.throwIfAborted()
     const run = this.saveQueue.then(async () => {
       const entry = this.ctx.fiber?.entry
-      const editor = this.ctx.get('configEditor')
+      const editor = typeof this.ctx?.get === 'function' ? this.ctx.get('configEditor') : null
       let persistedInProfile = false
       if (entry !== undefined && typeof editor?.edit === 'function') {
         try {
@@ -978,7 +742,7 @@ export class PromptOptimizerService {
     return run
   }
 
-  async optimize(op, signal, emit) {
+  async optimize(op, signal, emit = () => {}) {
     await this.ensureHydrated()
     const draft = typeof op?.draft === 'string' ? op.draft : ''
     if (!draft.trim()) throw new Error('Enter a prompt draft before optimizing.')
@@ -994,73 +758,22 @@ export class PromptOptimizerService {
     const selectionOnly = Boolean(op?.selectionOnly)
     const includeContext = typeof op?.includeContext === 'boolean' ? op.includeContext : this.settings.includeContext
     const mode = findMode(this.settings, op?.modeId)
-    const useTools = typeof op?.useTools === 'boolean'
-      ? op.useTools
-      : (this.settings.useTools !== false && mode.defaultUseTools !== false)
 
     const llmSignal = signal
       ? AbortSignal.any([signal, AbortSignal.timeout(LLM_TIMEOUT_MS)])
       : AbortSignal.timeout(LLM_TIMEOUT_MS)
 
     const sessionMeta = await this.readSessionMeta(sessionId)
-    let coldSnapPromise = null
-    const getColdSnap = () => {
-      if (!coldSnapPromise && !sessionMeta.live && sessionMeta.readEvents) {
-        coldSnapPromise = sessionMeta.readEvents().catch(() => null)
-      }
-      return coldSnapPromise ?? Promise.resolve(null)
-    }
+    const needColdSnap = !sessionMeta.live && Boolean(sessionMeta.readEvents)
+      && (includeContext || (!this.settings.provider && !sessionMeta.headerConfig))
+    const coldSnap = needColdSnap ? await sessionMeta.readEvents().catch(() => null) : null
 
-    const loadSkillsInOneScope = async () => {
-      const emptySkillBundle = { skill: null, invokedSkillBlock: '', skillContent: '', extraReference: '', extraReferences: [], loadedName: null }
-      if (!mode.skillName && !mode.routeSkills) {
-        return {
-          skillBundle: emptySkillBundle,
-          availableSkills: [],
-        }
-      }
-      const res = await this.withSkillScope(sessionId, async (registry, { cwd, scope }) => {
-        const [skillBundle, availableSkills] = await Promise.all([
-          mode.skillName
-            ? this.loadSkillBundleInScope(registry, cwd, scope, mode.skillName, mode.extraRefRel, llmSignal, mode.extraRefRels)
-            : Promise.resolve(emptySkillBundle),
-          mode.routeSkills
-            ? this.listAvailableSkillsInScope(registry, cwd, scope, llmSignal)
-            : Promise.resolve([]),
-        ])
-        return { skillBundle, availableSkills }
-      }, sessionMeta).catch(() => null)
-      return res ?? {
-        skillBundle: emptySkillBundle,
-        availableSkills: [],
-      }
-    }
-
-    const needColdSnap = !sessionMeta.live && sessionMeta.readEvents && (includeContext || (!this.settings.provider && !sessionMeta.headerConfig))
-    const coldSnap = needColdSnap ? await getColdSnap() : null
-
-    const [route, skillData, contextData] = await Promise.all([
+    const [route, contextData] = await Promise.all([
       this.resolveRoute(sessionId, llmSignal, sessionMeta, coldSnap),
-      loadSkillsInOneScope(),
       this.extractContext(sessionId, includeContext, sessionMeta, coldSnap),
     ])
-    const { skillBundle, availableSkills } = skillData
-    const envState = mode.routeSkills ? await detectPstackEnvState(this.ctx, availableSkills, llmSignal) : null
 
     llmSignal.throwIfAborted()
-
-    const toolbox = useTools
-      ? createOptimizerToolbox({
-        ctx: this.ctx,
-        session: sessionMeta.live,
-        cwd: contextData.cwd,
-        sessionId,
-        withSkillScope: (sid, fn) => this.withSkillScope(sid, fn, sid === sessionId ? sessionMeta : null),
-      })
-      : null
-    if (toolbox && skillBundle.skill) {
-      await toolbox.registerSkillBase(skillBundle.skill, llmSignal)
-    }
 
     const contextUsed = contextData.turns.length > 0
     const routeMeta = {
@@ -1074,132 +787,35 @@ export class PromptOptimizerService {
       modeId: mode.id,
       route: routeMeta,
       contextUsed,
-      toolsEnabled: useTools,
-      skillLoaded: skillBundle.loadedName,
     })
-
-    const toolTrace = []
-    if (skillBundle.loadedName) {
-      const preloadId = 'preload-skill'
-      const loadedRefs = Array.isArray(skillBundle.extraReferences) && skillBundle.extraReferences.length > 0
-        ? skillBundle.extraReferences.map(ref => basename(ref.rel)).join(', ')
-        : (skillBundle.extraReference && mode.extraRefRel ? basename(mode.extraRefRel) : '')
-      const entry = {
-        id: preloadId,
-        name: 'skill',
-        detail: `/${skillBundle.loadedName}`,
-        ok: true,
-        summary: loadedRefs ? `+ ${loadedRefs}` : '',
-        meta: { kind: 'skill', extraRef: loadedRefs },
-      }
-      toolTrace.push(entry)
-      emit({ type: 'tool-start', id: preloadId, name: 'skill', detail: entry.detail })
-      emit({ type: 'tool-end', ...entry })
-    }
 
     const built = buildOptimizationMessages({
       mode,
-      invokedSkillBlock: skillBundle.invokedSkillBlock,
-      skillContent: skillBundle.skillContent,
-      extraReference: skillBundle.extraReference,
-      extraReferences: skillBundle.extraReferences,
-      availableSkills,
-      envState,
       draft,
       selectionOnly,
       contextTurns: contextData.turns,
       workspaceName: contextData.workspaceName,
       cwd: contextData.cwd,
-      useTools,
       previousResult,
       refineInstruction,
     })
 
-    const messages = [...built.messages]
-    let finalText = ''
+    const stepRes = await runSingleLlmStep(
+      this.ctx.llm,
+      {
+        ...route,
+        system: built.system,
+        messages: built.messages,
+        maxTokens: 2048,
+        purpose: PROMPT_OPTIMIZER_PURPOSE,
+      },
+      llmSignal,
+      preview => emit({ type: 'preview', text: preview }),
+    )
 
-    for (let step = 0; step < (useTools ? MAX_AGENT_STEPS : 1); step += 1) {
-      const allowToolsThisStep = Boolean(useTools && step < MAX_AGENT_STEPS - 1)
-      const stepRes = await runSingleLlmStep(
-        this.ctx.llm,
-        {
-          ...route,
-          system: built.system,
-          messages,
-          ...(allowToolsThisStep ? { tools: OPTIMIZER_TOOL_SCHEMAS } : {}),
-          maxTokens: 4096,
-          purpose: PROMPT_OPTIMIZER_PURPOSE,
-        },
-        llmSignal,
-        preview => emit({ type: 'preview', text: preview }),
-      )
-
-      if (!allowToolsThisStep || stepRes.toolCalls.length === 0) {
-        finalText = stepRes.textOutput
-        break
-      }
-
-      messages.push({
-        id: randomUUID(),
-        role: 'assistant',
-        content: stepRes.blocks,
-        source: {
-          kind: 'model',
-          provider: route.provider,
-          model: route.model,
-          ...(stepRes.replayState !== undefined ? { replayState: stepRes.replayState } : {}),
-        },
-      })
-
-      const callEntries = stepRes.toolCalls.map((call, i) => {
-        let parsedArgs = {}
-        try { parsedArgs = JSON.parse(call.arguments || '{}') } catch {}
-        const detail = toolbox.describeCall(call.name, parsedArgs)
-        const id = call.id || `call_${step}_${toolTrace.length + i}`
-        if (!call.id) call.id = id
-        emit({ type: 'tool-start', id, name: call.name, detail })
-        return { call, id, detail }
-      })
-
-      const executed = await Promise.all(callEntries.map(async ({ call, id, detail }) => {
-        try {
-          const out = await toolbox.execute(call.name, call.arguments, llmSignal)
-          const traceItem = { id, name: call.name, detail, ok: !out.isError, summary: out.summary || '', ...(out.meta ? { meta: out.meta } : {}) }
-          toolTrace.push(traceItem)
-          emit({ type: 'tool-end', ...traceItem })
-          return { call, id, isError: Boolean(out.isError), text: out.text }
-        } catch (error) {
-          if (error?.name === 'AbortError') throw error
-          const msg = error?.message || String(error)
-          const traceItem = { id, name: call.name, detail, ok: false, summary: msg.slice(0, 64) }
-          toolTrace.push(traceItem)
-          emit({ type: 'tool-end', ...traceItem })
-          return { call, id, isError: true, text: `Error: ${msg}` }
-        }
-      }))
-
-      for (const item of executed) {
-        messages.push({
-          id: randomUUID(),
-          role: 'tool',
-          toolCallId: item.id,
-          isError: item.isError,
-          content: [{ type: 'text', text: item.text }],
-          source: { kind: 'tool', callId: item.id },
-        })
-      }
-
-      if (step === MAX_AGENT_STEPS - 2) {
-        messages.push({
-          role: 'user',
-          content: [{ type: 'text', text: 'You have gathered enough context. Now output ONLY the final <prompt>...</prompt> and <meta>...</meta> blocks.' }],
-        })
-      }
-    }
-
-    const parsed = parseOptimizeOutput(finalText, draft)
+    const parsed = parseOptimizeOutput(stepRes.textOutput, draft)
     if (!parsed.optimizedPrompt) {
-      throw new Error('The model returned an empty prompt. Try again or switch modes.')
+      throw new Error('The model returned an empty prompt. Try again or check your model settings.')
     }
 
     return {
@@ -1207,9 +823,6 @@ export class PromptOptimizerService {
       modeId: mode.id,
       route: routeMeta,
       contextUsed,
-      toolsEnabled: useTools,
-      skillLoaded: skillBundle.loadedName,
-      toolTrace,
     }
   }
 }
@@ -1260,7 +873,7 @@ export function apply(ctx, config) {
         } else {
           const signal = AbortSignal.any([controller.signal, lifetime.signal])
           const task = body.action === 'get_state'
-            ? service.getState(body, signal)
+            ? service.getState(body)
             : body.action === 'optimize'
               ? service.optimize(body, signal, send)
               : Promise.reject(new Error(`Unsupported action: ${String(body.action ?? '')}`))
