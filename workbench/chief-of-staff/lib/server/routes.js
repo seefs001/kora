@@ -9,6 +9,7 @@ import {
   taskBelongsToDesk,
 } from '../state.js'
 import { detectInboundWebhookScheme, redactRemoteAddr, redactUserAgent } from '../subscriptions.js'
+import { executeCosActionBatch } from './action-cards.js'
 import {
   cleanOptStr,
   CosHttpError,
@@ -56,6 +57,28 @@ import {
 
 export function registerCosRoutes(cosRt) {
   const { ctx, store } = cosRt
+
+  cosRt.extensions?.bindActionBatchExecutor?.(({
+    desk,
+    item,
+    actions,
+    selectedActionIds,
+    actionOverrides,
+    allowedEditableFields,
+    displayTokens,
+    callerSessionId,
+  }) => executeCosActionBatch(cosRt, {
+    actions,
+    deskId: desk?.id || '',
+    desk,
+    requestedDeskId: desk?.id || '',
+    callerSessionId,
+    runId: item?.id ? `decision:${item.id}` : '',
+    selectedActionIds,
+    actionOverrides,
+    allowedEditableFields,
+    displayTokens,
+  }))
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',

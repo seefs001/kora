@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { basename, join } from 'node:path'
+import {
+  applyCosActionOverrides,
+  parseDecisionActionOverrides,
+  parseSelectedActionIds,
+} from './server/parsers.js'
 import { resolveRemoteExecutionPlan } from './server/remote-daemon.js'
 import {
   DEFAULT_DESK_ID,
@@ -112,6 +117,14 @@ export function createCosExtensions(deps) {
   const MAX_GITHUB_SNAPSHOTS = 64
   let execTargetCache = { at: 0, items: null }
   let githubOverviewsCache = { at: 0, items: [] }
+  let decisionActionExecutor = typeof deps.executeDecisionAction === 'function' ? deps.executeDecisionAction : null
+  let decisionBatchExecutor = typeof deps.executeDecisionBatch === 'function' ? deps.executeDecisionBatch : null
+  const bindActionExecutor = fn => {
+    decisionActionExecutor = typeof fn === 'function' ? fn : null
+  }
+  const bindActionBatchExecutor = fn => {
+    decisionBatchExecutor = typeof fn === 'function' ? fn : null
+  }
 
   const setGithubSnapshot = (repoKey, snapshot) => {
     if (!repoKey) return
@@ -380,7 +393,7 @@ export function createCosExtensions(deps) {
     throw new CosHttpError(`Unsupported grant kind "${grantKind}"`, 400, 'unsupported_grant')
   }
 
-  const actOnNeedsYou = async (body = {}) => {
+  const actOnNeedsYou = async (body = {}, opts = {}) => {
     await ensureReady()
     const targetDesk = resolveTargetDesk(body, null)
     const action = cleanStr(body.action, 40)
@@ -395,6 +408,9 @@ export function createCosExtensions(deps) {
         kind,
         title,
         summary: cleanStr(body.summary, 4000),
+        tradeoffs: body.tradeoffs,
+        detailsRef: body.detailsRef,
+        cardId: body.cardId,
         options: body.options,
         recommendedOptionId: body.recommendedOptionId,
         grant: body.grant,
@@ -445,6 +461,9 @@ export function createCosExtensions(deps) {
     }
 
     if (action === 'dismiss') {
+      if (existing.kind === 'decision' && existing.status === 'resolved') {
+        throw new CosHttpError(`Needs You item "${existing.id}" is already ${existing.status}`, 409, 'already_resolved')
+      }
       const nextSummary = cleanStr(body.summary, 4000) || existing.summary
       const nextPr = body.pr ?? existing.pr
       const stateFingerprint = cleanStr(body.stateFingerprint, 320)
@@ -528,6 +547,221 @@ export function createCosExtensions(deps) {
       return typeof withDeskGuardrailLock === 'function'
         ? withDeskGuardrailLock(lockKey, runGrantAction)
         : runGrantAction()
+    }
+
+    const isStallItem = Boolean(existing.sourceKey?.startsWith('stall:'))
+    const isStructuredDecision = existing.kind === 'decision'
+      && !isStallItem
+      && (action === 'resolve_decision' || (action === 'resolve' && Array.isArray(existing.options) && existing.options.length > 0))
+
+    if (isStructuredDecision) {
+      const runDecisionAction = async () => {
+        const fresh = await store.getNeedsYouItems(targetDesk.id)
+        const current = fresh.find(it => it.id === existing.id) ?? null
+        if (!current) throw new CosHttpError(`Needs You item "${itemId}" not found`, 404, 'item_not_found')
+        if (current.status !== 'open') {
+          throw new CosHttpError(`Needs You item "${current.id}" is already ${current.status}`, 409, 'already_resolved')
+        }
+        const optionId = cleanStr(body.optionId, 48) || null
+        const optsList = Array.isArray(current.options) ? current.options : []
+        const pickedOpt = optionId ? (optsList.find(o => o.id === optionId) ?? null) : null
+        if (optsList.length > 0 && !pickedOpt) {
+          throw new CosHttpError(`Unknown decision option "${optionId || ''}"`, 400, 'invalid_option')
+        }
+        const note = cleanStr(body.note ?? body.message, 1500)
+        const boundActions = Array.isArray(pickedOpt?.actions) ? pickedOpt.actions : []
+        const selectedActionIds = parseSelectedActionIds(body.selectedActionIds, boundActions)
+        const actionOverrides = parseDecisionActionOverrides(
+          body.actionOverrides,
+          boundActions,
+          pickedOpt?.editableFields,
+        )
+        const hasOverrides = Object.keys(actionOverrides).length > 0
+        const selectedSet = selectedActionIds ? new Set(selectedActionIds) : null
+        const actionNow = Date.now()
+        let executionResults = []
+
+        if (boundActions.length > 0) {
+          const singleExec = typeof opts?.executeAction === 'function' ? opts.executeAction : null
+          const batchExec = typeof opts?.executeBatch === 'function' ? opts.executeBatch : decisionBatchExecutor
+          const fallbackSingle = !singleExec && !batchExec && typeof decisionActionExecutor === 'function'
+            ? decisionActionExecutor
+            : null
+
+          if (singleExec || fallbackSingle) {
+            const execFn = singleExec || fallbackSingle
+            for (const act of boundActions) {
+              const actLabel = cleanStr(act.label || act.title || act.identifier || act.op, 120)
+              if (selectedSet && !selectedSet.has(act.id)) {
+                executionResults.push({
+                  actionId: cleanStr(act.id, 64),
+                  op: cleanStr(act.op, 32),
+                  ...(actLabel ? { label: actLabel } : {}),
+                  ok: true,
+                  skipped: true,
+                  summary: 'Skipped by owner',
+                })
+                continue
+              }
+              const itemOv = actionOverrides[act.id] ?? null
+              const effectiveAct = itemOv ? applyCosActionOverrides(act, itemOv) : act
+              const effLabel = cleanStr(effectiveAct.label || effectiveAct.title || effectiveAct.identifier || effectiveAct.op, 120)
+              try {
+                const res = await execFn({
+                  desk: targetDesk,
+                  item: current,
+                  option: pickedOpt,
+                  action: effectiveAct,
+                  overrides: itemOv,
+                  callerSessionId: targetDesk.activeSessionId || null,
+                })
+                const ok = res?.ok !== false
+                executionResults.push({
+                  actionId: cleanStr(effectiveAct.id, 64),
+                  op: cleanStr(effectiveAct.op, 32),
+                  ...(effLabel ? { label: effLabel } : {}),
+                  ok,
+                  ...(res?.skipped === true ? { skipped: true } : {}),
+                  ...(cleanStr(res?.code, 64) ? { code: cleanStr(res.code, 64) } : {}),
+                  ...(cleanStr(res?.summary, 240) ? { summary: cleanStr(res.summary, 240) } : {}),
+                  ...(!ok && cleanStr(res?.error, 320) ? { error: cleanStr(res.error, 320) } : {}),
+                  ...(cleanStr(res?.taskId, 80) ? { taskId: cleanStr(res.taskId, 80) } : {}),
+                  ...(cleanStr(res?.identifier, 40) ? { identifier: cleanStr(res.identifier, 40) } : {}),
+                  ...(cleanStr(res?.sessionId, 120) ? { sessionId: cleanStr(res.sessionId, 120) } : {}),
+                  ...(cleanStr(res?.artifactId, 160) ? { artifactId: cleanStr(res.artifactId, 160) } : {}),
+                  ...(cleanStr(res?.chainId, 80) ? { chainId: cleanStr(res.chainId, 80) } : {}),
+                  ...(cleanStr(res?.url, 320) ? { url: cleanStr(res.url, 320) } : {}),
+                })
+              } catch (err) {
+                executionResults.push({
+                  actionId: cleanStr(effectiveAct.id, 64),
+                  op: cleanStr(effectiveAct.op, 32),
+                  ...(effLabel ? { label: effLabel } : {}),
+                  ok: false,
+                  ...(err instanceof CosHttpError && err.code ? { code: err.code } : {}),
+                  error: cleanStr(err?.message || String(err), 320) || 'Action execution failed',
+                })
+              }
+            }
+          } else if (batchExec) {
+            const batchOut = await batchExec({
+              desk: targetDesk,
+              item: current,
+              option: pickedOpt,
+              actions: boundActions,
+              selectedActionIds,
+              actionOverrides,
+              allowedEditableFields: pickedOpt?.editableFields ?? null,
+              displayTokens: body.displayTokens ?? null,
+              callerSessionId: targetDesk.activeSessionId || null,
+            })
+            executionResults = Array.isArray(batchOut?.executionResults) ? batchOut.executionResults : []
+          } else {
+            throw new CosHttpError('Decision action executor is not available', 503, 'executor_unavailable')
+          }
+        }
+
+        const anyFailed = executionResults.some(r => !r.ok && !r.skipped)
+        const allSkipped = boundActions.length > 0 && executionResults.every(r => r.skipped === true)
+        const hasNote = Boolean(note)
+        const isPureDecision = boundActions.length === 0
+        const shouldWake = isPureDecision
+          ? body.wakeDesk !== false
+          : (anyFailed || hasNote || allSkipped || pickedOpt?.wakeDeskAfterExecute === true || body.wakeDesk === true)
+
+        const updated = await store.updateNeedsYouItem(targetDesk.id, current.id, {
+          status: 'resolved',
+          resolvedAt: actionNow,
+          snoozedUntil: null,
+          ...(executionResults.length > 0 ? { executionResults } : null),
+          resolution: {
+            action: 'resolve_decision',
+            ...(optionId ? { optionId } : null),
+            ...(pickedOpt ? { optionLabel: pickedOpt.label } : null),
+            ...(note ? { note } : null),
+            ...(selectedActionIds ? { selectedActionIds } : null),
+            ...(hasOverrides ? { overrides: actionOverrides } : null),
+            by: 'owner',
+            at: actionNow,
+            wokeDesk: shouldWake,
+            ...(boundActions.length > 0 ? { allSucceeded: !anyFailed } : null),
+          },
+        })
+
+        const resultLines = executionResults.map(r => (
+          r.skipped
+            ? `- ${r.label || r.op}: SKIPPED`
+            : (r.ok
+                ? `- ${r.label || r.op}: ${r.summary || 'ok'}${r.identifier ? ` (${r.identifier})` : ''}`
+                : `- ${r.label || r.op}: FAILED (${r.error || 'unknown error'})`)
+        ))
+        const replyText = [
+          pickedOpt ? `Selected option: ${pickedOpt.label} (${pickedOpt.id})` : '',
+          note ? `Owner note: ${note}` : '',
+          ...resultLines,
+        ].filter(Boolean).join('\n')
+        await enqueueDeskEvent(targetDesk.id, {
+          kind: 'needs_you_resolution',
+          source: 'chief-of-staff',
+          audience: 'coordinator_only',
+          summary: `Owner decided "${current.title}": ${cleanStr(pickedOpt?.label || note || 'Resolved', 160)}`,
+          body: replyText || 'Resolved by owner.',
+          delivery: shouldWake ? 'wake_once' : 'inbox',
+          ...(current.refs?.taskId ? { taskId: current.refs.taskId } : null),
+        }).catch(() => {})
+        invalidateStateCache()
+        return {
+          ok: true,
+          item: updated,
+          wokeDesk: shouldWake,
+          executionResults,
+        }
+      }
+      const lockKey = `ny:${targetDesk.id}:${existing.id}`
+      return typeof withDeskGuardrailLock === 'function'
+        ? withDeskGuardrailLock(lockKey, runDecisionAction)
+        : runDecisionAction()
+    }
+
+    if (action === 'custom_reply') {
+      const runCustomReply = async () => {
+        const fresh = await store.getNeedsYouItems(targetDesk.id)
+        const current = fresh.find(it => it.id === existing.id) ?? null
+        if (!current) throw new CosHttpError(`Needs You item "${itemId}" not found`, 404, 'item_not_found')
+        if (current.status !== 'open') {
+          throw new CosHttpError(`Needs You item "${current.id}" is already ${current.status}`, 409, 'already_resolved')
+        }
+        const note = cleanStr(body.note ?? body.message, 1500)
+        if (!note) throw new CosHttpError('custom_reply requires a non-empty note or message', 400, 'missing_note')
+        const actionNow = Date.now()
+        const updated = await store.updateNeedsYouItem(targetDesk.id, current.id, {
+          status: 'resolved',
+          resolvedAt: actionNow,
+          snoozedUntil: null,
+          resolution: {
+            action: 'custom_reply',
+            note,
+            by: 'owner',
+            at: actionNow,
+            wokeDesk: true,
+          },
+        })
+        await enqueueDeskEvent(targetDesk.id, {
+          kind: 'needs_you_resolution',
+          source: 'chief-of-staff',
+          audience: 'coordinator_only',
+          summary: `Owner replied to "${current.title}": ${cleanStr(note, 160)}`,
+          body: note,
+          delivery: 'wake_once',
+          ...(current.refs?.taskId ? { taskId: current.refs.taskId } : null),
+        }).catch(() => {})
+        invalidateStateCache()
+        return { ok: true, item: updated, wokeDesk: true }
+      }
+      const lockKey = `ny:${targetDesk.id}:${existing.id}`
+      return typeof withDeskGuardrailLock === 'function'
+        ? withDeskGuardrailLock(lockKey, runCustomReply)
+        : runCustomReply()
     }
 
     if (action === 'resolve' || action === 'reply') {
@@ -1956,6 +2190,8 @@ export function createCosExtensions(deps) {
     getNeedsYouQueueForDesk,
     createNeedsYouItem,
     actOnNeedsYou,
+    bindActionExecutor,
+    bindActionBatchExecutor,
     listSubscriptionsForDesk,
     proposeOrCreateSubscription,
     manageSubscription,

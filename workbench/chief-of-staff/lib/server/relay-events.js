@@ -12,11 +12,13 @@ import {
   buildWorkerFinalReply,
   capabilitiesForGrantTier,
   cleanSingleLine,
+  DEFAULT_PROJECT_ID,
   evaluateAutoDoneEligibility,
   eventSeqOf,
   extractEventText,
   extractObservedWorkerVerification,
   extractToolResultCallId,
+  isShelvedStage,
   isToolResultError,
   fenceQuotedText,
   findDeskByActiveSession,
@@ -321,20 +323,108 @@ export function registerCosRelayEvents(cosRt) {
     } catch (err) {
       pendingTurnModesByRpcId.delete(requestId)
       await store.markWorkerRelay(desk.id, deliveredInboxIds, { relayOutcome: 'failed' })
+      for (const e of batchEntries) {
+        if (e?.workerReceipt?.nextAction === 'owner_decision') {
+          void ensureOwnerDecisionFallback(desk.id, e).catch(() => {})
+        }
+      }
       ctx.logger?.warn?.(`chief-of-staff: auto-relay prompt failed (${desk.id}): ${err?.message ?? err}`)
     }
   }
 
+  const ensureOwnerDecisionFallback = async (deskId, info = {}) => {
+    if (cosRt.closed || !deskId || !info) return null
+    const receipt = info.workerReceipt && typeof info.workerReceipt === 'object' ? info.workerReceipt : null
+    const nextAction = cleanOptStr(info.nextAction ?? receipt?.nextAction, 40)
+    if (nextAction !== 'owner_decision') return null
+    const taskId = cleanOptStr(info.taskId, 80) || null
+    const identifier = cleanOptStr(info.identifier, 40) || null
+    const sessionId = cleanOptStr(info.sessionId, 120) || null
+    const keyTarget = taskId || sessionId || identifier
+    if (!keyTarget) return null
+    const sourceKey = `owner_decision:${keyTarget}`
+    const existingItems = await store.getNeedsYouItems(deskId).catch(() => [])
+    if (existingItems.some(it => it.sourceKey === sourceKey)) return null
+    if (taskId && existingItems.some(it => it.kind === 'decision' && it.status === 'open' && it.refs?.taskId === taskId)) {
+      return null
+    }
+    const label = identifier || taskId || 'Task'
+    const rawTitle = cleanSingleLine(info.title || '', 120)
+    const title = cleanSingleLine(rawTitle ? `${label} ${rawTitle}` : `${label} needs your decision`, 180)
+    const summary = cleanSingleLine(
+      receipt?.summary || info.summary || 'Worker completed and requested owner decision.',
+      600,
+    )
+    const refs = {
+      ...(taskId ? { taskId } : {}),
+      ...(identifier ? { identifier } : {}),
+      ...(sessionId ? { sessionId } : {}),
+    }
+    const rawItem = {
+      kind: 'decision',
+      status: 'open',
+      title,
+      summary,
+      sourceKey,
+      refs,
+      options: [
+        {
+          id: 'proceed',
+          label: 'Proceed with worker proposal',
+          summary: 'Notify coordinator to continue based on the worker output.',
+          recommended: true,
+        },
+        {
+          id: 'hold',
+          label: 'Hold for manual review',
+          summary: 'Keep the task in review until further instructions.',
+        },
+      ],
+      recommendedOptionId: 'proceed',
+    }
+    if (typeof cosRt.extensions?.createNeedsYouItem === 'function') {
+      return cosRt.extensions.createNeedsYouItem(deskId, rawItem).catch(() => null)
+    }
+    if (typeof store.upsertNeedsYouItem === 'function') {
+      const saved = await store.upsertNeedsYouItem(deskId, { ...rawItem, id: `ny_${randomUUID().slice(0, 12)}` }).catch(() => null)
+      if (saved) {
+        cosRt.cachedFullState = null
+        cosRt.bumpRuntimeMetaRev(deskId, 'owner_decision_fallback')
+      }
+      return saved
+    }
+    return null
+  }
+
   function scheduleAutoRelay(desk, entryId, watched = false, meta = null) {
-    if (cosRt.closed || !desk || desk.paused) return
-    if (!desk.activeSessionId || desk.autoWakePolicy === 'passive_only') return
+    const triggerSkippedFallback = () => {
+      if (!desk?.id || !entryId) return
+      void store.getInbox(desk.id).then(inbox => {
+        const hit = inbox.find(e => e.id === entryId)
+        if (hit?.workerReceipt?.nextAction === 'owner_decision') {
+          return ensureOwnerDecisionFallback(desk.id, hit)
+        }
+        return null
+      }).catch(() => {})
+    }
+    if (cosRt.closed || !desk || desk.paused) {
+      triggerSkippedFallback()
+      return
+    }
+    if (!desk.activeSessionId || desk.autoWakePolicy === 'passive_only') {
+      triggerSkippedFallback()
+      return
+    }
     const sourceKind = meta?.sourceKind || (watched ? 'turn_ready' : 'default')
     const check = checkAutoWakeAllowance(desk.id, {
       sourceKind,
       entityKey: meta?.entityKey ?? null,
       bypassRateLimit: Boolean(watched || meta?.force),
     })
-    if (!check.allowed) return
+    if (!check.allowed) {
+      triggerSkippedFallback()
+      return
+    }
     const list = autoRelayReasonsByDesk.get(desk.id) ?? []
     list.push(entryId)
     autoRelayReasonsByDesk.set(desk.id, list)
@@ -473,7 +563,7 @@ export function registerCosRelayEvents(cosRt) {
       : null
 
     let gitFact = dispatch
-      ? await probeWorkerGitFact(dispatch.remoteWorktreePath || dispatch.remoteCwd || dispatch.cwd, dispatch.baseHeadSha ?? null, dispatch.executionTarget ?? null, {
+      ? await probeWorkerGitFact(dispatch.remoteWorktreePath || dispatch.remoteCwd || dispatch.repoCwd || dispatch.cwd, dispatch.baseHeadSha ?? null, dispatch.executionTarget ?? null, {
         ctx,
         machineId: dispatch.machineId ?? (dispatch.bindingMode === 'dshd' ? dispatch.targetHost : null),
         targetHost: dispatch.targetHost ?? null,
@@ -624,8 +714,26 @@ export function registerCosRelayEvents(cosRt) {
     let stageCategory = typeof payload.stageCategory === 'string'
       ? payload.stageCategory
       : (taskInfo?.stage?.category ?? null)
-    const isClosedTask = stageCategory === 'completed' || stageCategory === 'cancelled'
+    const isClosedTask = stageCategory === 'completed' || stageCategory === 'cancelled' || isShelvedStage(taskInfo?.stage)
     if (isClosedTask && !deskDispatched) return
+
+    const blockedDependents = []
+    if (boardState && taskInfo?.task?.id) {
+      const depStageById = new Map((boardState.stages ?? []).map(s => [s.id, s]))
+      const depProjectById = new Map((boardState.projects ?? []).map(p => [p.id, p]))
+      for (const candidate of boardState.tasks ?? []) {
+        if (!candidate || candidate.id === taskInfo.task.id) continue
+        if (!Array.isArray(candidate.dependsOn) || !candidate.dependsOn.includes(taskInfo.task.id)) continue
+        const st = depStageById.get(candidate.statusId)
+        if (!st || st.category !== 'unstarted' || isShelvedStage(st)) continue
+        const proj = depProjectById.get(candidate.projectId)
+        const depIdent = proj?.key && candidate.number != null
+          ? `${proj.key}-${candidate.number}`
+          : (candidate.identifier || candidate.id)
+        blockedDependents.push(depIdent)
+      }
+    }
+    const hasWaitingDependents = blockedDependents.length > 0
 
     let completionSnap = null
     let autoStageTransition = null
@@ -943,6 +1051,7 @@ export function registerCosRelayEvents(cosRt) {
             && stageCategory === 'completed'
             && targetDesk.autoWakePolicy !== 'active_relay'
             && !requiresTerminalReceipt
+            && !(hasWaitingDependents && !chainHandledId)
           ) {
             silentArchiveByJudge = true
           }
@@ -995,15 +1104,28 @@ export function registerCosRelayEvents(cosRt) {
     }, nextState)
 
     const ident = payload.identifier ?? payload.taskId ?? 'task'
+    const isReviewStageNow = Boolean(
+      autoStageTransition?.to === 'stg_review'
+      || /\breview\b/i.test(autoStageTransition?.toName ?? '')
+      || (!autoStageTransition && (taskInfo?.stage?.id === 'stg_review' || /\breview\b/i.test(taskInfo?.stage?.name ?? '')))
+    )
+    const wakeForWaitingDependents = Boolean(
+      nextState === 'ready'
+      && deskDispatched
+      && !chainHandledId
+      && hasWaitingDependents
+      && isReviewStageNow
+    )
     const autoTag = autoStageTransition ? `; autoStage=${autoStageTransition.toName || autoStageTransition.to}` : ''
     const anomalyTag = anomaly ? `; anomaly=${anomaly}` : ''
+    const blockedDepsTag = wakeForWaitingDependents ? `; blockedDependents=${blockedDependents.join(', ')}` : ''
     const summary = nextState === 'needs_attention'
       ? `${ident} needs attention (${attentionReason ?? 'blocked'}${payload.detail ? `: ${cleanSingleLine(payload.detail, 80)}` : ''})`
       : (terminalReceiptLine
-          ? terminalReceiptLine
+          ? `${terminalReceiptLine}${blockedDepsTag}`
           : (completionSnap?.parsedReceipt?.summary
-              ? `${ident}: ${cleanSingleLine(completionSnap.parsedReceipt.summary, 180)} (worker=${evidence.workerOutcome}; receipt=${evidence.receipt}${autoTag}${anomalyTag})`
-              : `${ident} finished a turn (${payload.audience === 'coordinator_only' ? 'coordinator-only' : 'ready'}; worker=${evidence.workerOutcome}; receipt=${evidence.receipt}${autoTag}${anomalyTag})`))
+              ? `${ident}: ${cleanSingleLine(completionSnap.parsedReceipt.summary, 180)} (worker=${evidence.workerOutcome}; receipt=${evidence.receipt}${autoTag}${anomalyTag}${blockedDepsTag})`
+              : `${ident} finished a turn (${payload.audience === 'coordinator_only' ? 'coordinator-only' : 'ready'}; worker=${evidence.workerOutcome}; receipt=${evidence.receipt}${autoTag}${anomalyTag}${blockedDepsTag})`))
     let diagnostics = null
     if (nextState === 'needs_attention') {
       const rawDiag = payload.diagnostics && typeof payload.diagnostics === 'object'
@@ -1020,11 +1142,11 @@ export function registerCosRelayEvents(cosRt) {
     }
 
     const watch = deskDispatched?.watch ?? (payload.watch === 'notify' ? 'notify' : 'inbox')
-    const watched = nextState === 'ready' && Boolean(deskDispatched) && (watch === 'notify' || requiresTerminalReceipt)
+    const watched = nextState === 'ready' && Boolean(deskDispatched) && (watch === 'notify' || requiresTerminalReceipt || wakeForWaitingDependents)
     const effectiveAudience = anomaly || requiresTerminalReceipt
       ? 'owner'
       : (payload.audience === 'owner' ? 'owner' : 'coordinator_only')
-    const urgent = (nextState === 'needs_attention' && effectiveAudience === 'owner') || Boolean(anomaly) || requiresTerminalReceipt
+    const urgent = (nextState === 'needs_attention' && effectiveAudience === 'owner') || Boolean(anomaly) || requiresTerminalReceipt || wakeForWaitingDependents
     const shouldWake = !silentArchiveByJudge && !targetDesk.paused && targetDesk.activeSessionId && (nextState !== 'ready' || deskDispatched) && (
       targetDesk.autoWakePolicy === 'active_relay'
       || (targetDesk.autoWakePolicy === 'passive_plus_urgent' && (urgent || watch === 'notify'))
@@ -1049,6 +1171,7 @@ export function registerCosRelayEvents(cosRt) {
       ...(autoStageTransition ? { autoStageTransition } : {}),
       ...(anomaly ? { anomaly } : {}),
       ...(terminalReceiptLine ? { terminalReceipt: terminalReceiptLine } : {}),
+      ...(blockedDependents.length > 0 ? { blockedDependents } : {}),
       ...(completionSnap?.replySnippet ? { replySnippet: completionSnap.replySnippet } : {}),
       ...(completionSnap?.finalReplySeq != null ? { finalReplySeq: completionSnap.finalReplySeq } : {}),
       relayOutcome: silentArchiveByJudge ? 'quiet' : (watched && shouldWake ? 'queued' : 'not_requested'),
@@ -1123,6 +1246,35 @@ export function registerCosRelayEvents(cosRt) {
       await store.updateInboxEntry(targetDesk.id, readyEntry.id, { ...completion, summary })
     }
 
+    const receipt = payload.workerReceipt
+      || readyEntry?.workerReceipt
+      || dispatch?.latestReceipt
+      || (typeof payload.replyText === 'string' ? parseWorkerReceipt(payload.replyText) : null)
+    if (receipt?.nextAction === 'owner_decision') {
+      const relayDisabled = Boolean(
+        targetDesk.paused
+        || !targetDesk.activeSessionId
+        || targetDesk.autoWakePolicy === 'passive_only',
+      )
+      const relayFailedOrSkipped = Boolean(
+        readyEntry?.relayOutcome === 'failed'
+        || readyEntry?.relayOutcome === 'not_requested',
+      )
+      const hasPendingRelayTimer = autoRelayTimersByDesk.has(targetDesk.id)
+      const deskActiveMode = targetDesk.activeSessionId ? cosRt.getActiveTurnMode?.(targetDesk.activeSessionId) : null
+      const relayInFlight = deskActiveMode?.mode === 'auto-relay'
+      if (relayDisabled || relayFailedOrSkipped || (!hasPendingRelayTimer && !relayInFlight)) {
+        await ensureOwnerDecisionFallback(targetDesk.id, {
+          taskId: payload.taskId ?? readyEntry?.taskId ?? dispatch?.taskId,
+          identifier: payload.identifier ?? readyEntry?.identifier ?? dispatch?.identifier,
+          title: payload.title ?? readyEntry?.title ?? dispatch?.title,
+          sessionId: dispatchSid,
+          summary: readyEntry?.summary ?? payload.summary,
+          workerReceipt: receipt,
+        })
+      }
+    }
+
     let nextRetroCount = (targetDesk.retroCounter ?? 0) + 1
     cosRt.registry = await store.updateRegistry(cur => ({
       ...cur,
@@ -1195,14 +1347,81 @@ export function registerCosRelayEvents(cosRt) {
       : `unblocked:${payload.taskId}:${depsHash}`
     if (!cosRt.trackSeenEvent(dedupeKey)) return
 
-    const targetDesk = resolveDeskForEvent(cosRt.registry, {
-      deskId: payload.deskId ?? null,
-      projectId: payload.projectId ?? null,
-    })
+    let targetDesk = null
+    let activeChain = null
+
+    if (payload.deskId) {
+      const explicitDesk = (cosRt.registry?.desks ?? []).find(d => d.id === payload.deskId) ?? null
+      if (explicitDesk && explicitDesk.paused !== true) {
+        const explicitChain = await store.findActiveChainForTask(explicitDesk.id, payload.taskId).catch(() => null)
+        if (explicitChain) {
+          targetDesk = explicitDesk
+          activeChain = explicitChain
+        }
+      }
+    }
+
+    if (!activeChain && typeof store.findActiveChainForTaskAcrossDesks === 'function') {
+      const crossDesk = await store.findActiveChainForTaskAcrossDesks(cosRt.registry, payload.taskId).catch(() => null)
+      if (crossDesk?.desk && crossDesk?.chain) {
+        targetDesk = crossDesk.desk
+        activeChain = crossDesk.chain
+      }
+    }
+
+    if (
+      !targetDesk
+      && !payload.deskId
+      && (!payload.projectId || payload.projectId === DEFAULT_PROJECT_ID)
+      && Array.isArray(payload.completedBy)
+      && payload.completedBy.length > 0
+      && typeof store.getAllDispatches === 'function'
+    ) {
+      const upstreamTaskIds = new Set()
+      const upstreamIdents = new Set()
+      for (const dep of payload.completedBy) {
+        if (typeof dep === 'string' && dep.trim()) {
+          upstreamTaskIds.add(dep.trim())
+        } else if (dep && typeof dep === 'object') {
+          if (typeof dep.id === 'string' && dep.id.trim()) upstreamTaskIds.add(dep.id.trim())
+          if (typeof dep.taskId === 'string' && dep.taskId.trim()) upstreamTaskIds.add(dep.taskId.trim())
+          if (typeof dep.identifier === 'string' && dep.identifier.trim()) upstreamIdents.add(dep.identifier.trim())
+        }
+      }
+      if (upstreamTaskIds.size > 0 || upstreamIdents.size > 0) {
+        const allDispatches = await store.getAllDispatches(cosRt.registry).catch(() => [])
+        let latestRec = null
+        let latestTs = -1
+        for (const rec of allDispatches) {
+          if (!rec?.deskId) continue
+          const matched = (rec.taskId && upstreamTaskIds.has(rec.taskId))
+            || (rec.identifier && upstreamIdents.has(rec.identifier))
+          if (!matched) continue
+          const ts = Math.max(Number(rec.settledAt) || 0, Number(rec.dispatchedAt) || 0, Number(rec.createdAt) || 0)
+          if (!latestRec || ts >= latestTs) {
+            latestRec = rec
+            latestTs = ts
+          }
+        }
+        if (latestRec?.deskId) {
+          const ownerDesk = (cosRt.registry?.desks ?? []).find(d => d.id === latestRec.deskId) ?? null
+          if (ownerDesk) targetDesk = ownerDesk
+        }
+      }
+    }
+
+    if (!targetDesk) {
+      targetDesk = resolveDeskForEvent(cosRt.registry, {
+        deskId: payload.deskId ?? null,
+        projectId: payload.projectId ?? null,
+      })
+    }
     if (!targetDesk) return
 
     // Host-deterministic ChainGrant next-hop dispatch (zero-LLM happy path)
-    const activeChain = await store.findActiveChainForTask(targetDesk.id, payload.taskId).catch(() => null)
+    if (!activeChain) {
+      activeChain = await store.findActiveChainForTask(targetDesk.id, payload.taskId).catch(() => null)
+    }
     if (activeChain) {
       let chainDispatchedOrHalted = false
       await withChainLock(activeChain.chainId, async () => {
@@ -1515,6 +1734,7 @@ export function registerCosRelayEvents(cosRt) {
   Object.assign(cosRt, {
     attachBoardBridge,
     enqueueNoticeMessage,
+    ensureOwnerDecisionFallback,
     inFlightBoardStateKeys,
     isSessionScratchTarget,
     isWorkerNotesTarget,

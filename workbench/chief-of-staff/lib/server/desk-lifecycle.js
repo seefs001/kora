@@ -3,6 +3,7 @@ import { setBoundedMap } from '../session-lifecycle.js'
 import {
   BOT_QUIET_MARKER,
   buildShiftHandoffPrompt,
+  COS_REPORTING_CONTRACT,
   cleanSingleLine,
   computeEffectiveL2DispatchCap,
   DEFAULT_DESK_ID,
@@ -359,7 +360,7 @@ export function registerCosDeskLifecycle(cosRt) {
               ? `Tools that dispatch workers or mutate files are blocked in this single read-only relay turn. You may inspect your overview/wiki and optionally reply silently via cos_desk_send(toDeskId="${fromDeskId || ''}", kind="reply", replyToId="${savedEntry.id}"), or reply exact \`${BOT_QUIET_MARKER}\` if nothing needs the owner right now.`
               : (activeDispatchGrant
                   ? `[Authorization: L2 Scoped Dispatch] You may call \`cos_dispatch\` ONLY for allowed project(s) [${activeDispatchGrant.allowedProjects.join(', ')}] (up to ${l2TurnCap} dispatch(es) this turn; ${l2WorktreeText}; \`force: true\` is blocked). All other mutating tools and worker-control tools remain blocked in this single relay turn. Stop at uncommitted local edits; if nothing requires dispatch or owner attention, reply exact \`${BOT_QUIET_MARKER}\`.`
-                  : `[Authorization: L3 Read-only] Tools that dispatch workers or mutate files are blocked in this single read-only relay turn. Reply in 1-2 sentences with only what requires owner attention (do not repeat action-card items in prose), or reply exact \`${BOT_QUIET_MARKER}\`.`),
+                  : `[Authorization: L3 Read-only] Tools that dispatch workers or mutate files are blocked in this single read-only relay turn. ${COS_REPORTING_CONTRACT.relayRule}`),
           ]
           const requestId = randomUUID()
           cosRt.registerPendingTurnMode(requestId, targetSid, 'auto-relay', targetDesk.id, {
@@ -702,13 +703,28 @@ export function registerCosDeskLifecycle(cosRt) {
         } catch {}
       }
 
-      if (isAcp && !strict && effectiveSelection.model !== 'default') {
-        const acpDefault = { provider: effectiveSelection.provider, model: 'default' }
-        try {
-          await llm.resolveCallConfig(acpDefault)
-          ctx.logger?.warn?.(`chief-of-staff: ACP model ${effectiveSelection.provider}/${effectiveSelection.model} unavailable; falling back to CLI default`)
-          return { selection: acpDefault, warning: err?.message ?? String(err) }
-        } catch {}
+      if (isAcp && !strict) {
+        let firstVisibleId = null
+        if (typeof llm?.listModels === 'function') {
+          try {
+            const listed = await llm.listModels(effectiveSelection.provider)
+            firstVisibleId = Array.isArray(listed)
+              ? listed.find(item => typeof item?.id === 'string' && item.id && item.id !== effectiveSelection.model)?.id ?? null
+              : null
+          } catch {}
+        }
+        const fallbackCandidates = [
+          ...(firstVisibleId ? [firstVisibleId] : []),
+          ...(effectiveSelection.model !== 'default' ? ['default'] : []),
+        ]
+        for (const candidateModel of fallbackCandidates) {
+          const acpFallback = { provider: effectiveSelection.provider, model: candidateModel }
+          try {
+            await llm.resolveCallConfig(acpFallback)
+            ctx.logger?.warn?.(`chief-of-staff: ACP model ${effectiveSelection.provider}/${effectiveSelection.model} unavailable; falling back to ${candidateModel === 'default' ? 'CLI default' : candidateModel}`)
+            return { selection: acpFallback, warning: err?.message ?? String(err) }
+          } catch {}
+        }
       }
 
       if (strict) {

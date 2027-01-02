@@ -11,6 +11,7 @@ import {
 import { extractRecentOwnerMessages, judgeComboGrantAuthorization, triageWorkerNotesForSynthesis } from '../decision-model.js'
 import {
   AUTO_RELAY_DENIED_TOOLS,
+  AUTO_RELAY_MAX_CONTAINER_CALLS,
   AUTO_RELAY_MAX_DENIALS_PER_TOOL,
   AUTO_RELAY_MAX_VERIFY_CALLS,
   AUTO_RELAY_SCOPED_FS_TOOLS,
@@ -40,9 +41,9 @@ import {
   READ_ONLY_WORKER_DENIED_TOOLS,
   WORKER_TIERS,
 } from '../state.js'
+import { normalizeNeedsYouItem } from '../needs-you.js'
 import {
-  cleanOptStr,
-  cosActionDetailsSchema,
+  cosProposePayloadSchema,
   COS_TOOLS,
   CosHttpError,
   DISPATCH_PRIORITIES,
@@ -184,8 +185,19 @@ export function registerCosTools(cosRt) {
             `AUTO_RELAY_READONLY: Tool "${exec.name}" (${policy.reason || 'denied'}) is blocked in background relay. Do not retry this tool; use allowed read-only checks or request human review. This is not a worker failure.`,
           )
         }
+        const isContainer = policy.isContainer === true
         const isScopedFs = policy.isScopedFs === true
         const isVerifyCall = policy.isVerifyCall === true
+        if (isContainer) {
+          const curContainers = Number.isInteger(modeEntry.containerCallCount) ? modeEntry.containerCallCount : 0
+          if (curContainers >= AUTO_RELAY_MAX_CONTAINER_CALLS) {
+            return {
+              kind: 'deny',
+              reason: `AUTO_RELAY_CONTAINER_BUDGET_EXCEEDED: Read-only codemode container budget (${AUTO_RELAY_MAX_CONTAINER_CALLS}) reached; summarize verified and unverified facts now.`,
+            }
+          }
+          modeEntry.containerCallCount = curContainers + 1
+        }
         if (isVerifyCall) {
           const curCalls = Number.isInteger(modeEntry.verifyCallCount) ? modeEntry.verifyCallCount : 0
           if (curCalls >= AUTO_RELAY_MAX_VERIFY_CALLS) {
@@ -749,7 +761,7 @@ export function registerCosTools(cosRt) {
     toolCtx.effect(() => toolCtx.tools.register({
       name: 'cos_propose',
       host: 'independent',
-      description: 'Propose an owner approval Action Card with 1-8 validated actions (single-source COS_ACTION_OPS including start_chain/stop_chain/resume_chain).',
+      description: 'Propose an owner decision card (pure options or executable actions, persisted to Needs You and rendered inline in chat).',
       parameters: buildCosProposeParametersSchema(),
       output: {
         schema: { type: 'object' },
@@ -757,36 +769,72 @@ export function registerCosTools(cosRt) {
       },
       async execute(args, exec) {
         const sid = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
-        const title = cleanOptStr(args?.title, 120)
-        const brief = cleanOptStr(args?.brief, 600)
-        if (!title) throw new CosHttpError('cos_propose requires a non-empty title', 400, 'invalid_proposal')
-        if (!brief) throw new CosHttpError('cos_propose requires a non-empty brief', 400, 'invalid_proposal')
-        const parsed = cosActionDetailsSchema.safeParse({
-          ...(args?.deskId ? { deskId: args.deskId } : {}),
-          actions: args?.actions,
-        })
+        const parsed = cosProposePayloadSchema.safeParse(args)
         if (!parsed.success) {
-          throw new CosHttpError(parsed.error?.message || 'Invalid cos_propose action payload', 400, 'invalid_proposal')
+          throw new CosHttpError(parsed.error?.message || 'Invalid cos_propose payload', 400, 'invalid_proposal')
         }
-        const desk = cosRt.resolveTargetDesk({ deskId: parsed.data.deskId }, sid)
+        const data = parsed.data
+        const desk = cosRt.resolveTargetDesk({ deskId: data.deskId }, sid)
         const cardId = `cos_prop_${randomUUID().slice(0, 12)}`
+        const refs = {
+          ...(data.detailsRef?.taskId ? { taskId: data.detailsRef.taskId } : {}),
+          ...(data.detailsRef?.identifier ? { identifier: data.detailsRef.identifier } : {}),
+          ...(data.detailsRef?.sessionId ? { sessionId: data.detailsRef.sessionId } : {}),
+          ...(data.detailsRef?.artifactId ? { artifactId: data.detailsRef.artifactId } : {}),
+        }
+        const rawNeedsYou = {
+          id: `ny_${randomUUID().slice(0, 12)}`,
+          deskId: desk.id,
+          kind: 'decision',
+          status: 'open',
+          title: data.title,
+          summary: data.brief,
+          ...(data.tradeoffs?.length ? { tradeoffs: data.tradeoffs } : {}),
+          ...(data.detailsRef ? { detailsRef: data.detailsRef } : {}),
+          cardId,
+          options: data.options,
+          ...(data.recommendedOptionId ? { recommendedOptionId: data.recommendedOptionId } : {}),
+          refs,
+          ...(data.sourceKey ? { sourceKey: data.sourceKey } : {}),
+        }
+        let savedItem = null
+        if (typeof cosRt.extensions?.createNeedsYouItem === 'function') {
+          savedItem = await cosRt.extensions.createNeedsYouItem(desk.id, rawNeedsYou)
+        } else if (typeof store?.upsertNeedsYouItem === 'function') {
+          savedItem = await store.upsertNeedsYouItem(desk.id, rawNeedsYou)
+          cosRt.cachedFullState = null
+          cosRt.bumpRuntimeMetaRev?.(desk.id, 'cos_propose')
+        } else {
+          savedItem = normalizeNeedsYouItem(rawNeedsYou, desk.id)
+        }
+        const activeMode = sid ? cosRt.getActiveTurnMode?.(sid) : null
+        if (activeMode?.mode === 'auto-relay') {
+          activeMode.proposedInTurn = true
+          if (refs.taskId) {
+            if (!(activeMode.proposedTaskIds instanceof Set)) activeMode.proposedTaskIds = new Set()
+            activeMode.proposedTaskIds.add(refs.taskId)
+          }
+        }
         const proposal = {
           action: 'cos_action',
-          title,
-          brief,
+          title: data.title,
+          brief: data.brief,
           details: {
             deskId: desk.id,
-            actions: parsed.data.actions,
+            actions: data.actions,
           },
         }
         return {
           ok: true,
           proposed: true,
+          itemId: savedItem.id,
           cardId,
           deskId: desk.id,
-          title,
-          brief,
-          actions: parsed.data.actions,
+          title: data.title,
+          brief: data.brief,
+          options: savedItem.options ?? data.options,
+          actions: data.actions,
+          item: savedItem,
           actionCard: proposal,
         }
       },

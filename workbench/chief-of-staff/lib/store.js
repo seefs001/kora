@@ -2688,6 +2688,23 @@ export function createCosStore({ dshHome } = {}) {
       return null
     },
 
+    async findActiveChainForTaskAcrossDesks(registry, taskId) {
+      const cleanTaskId = typeof taskId === 'string' ? taskId.trim() : ''
+      if (!cleanTaskId) return null
+      const reg = registry ?? await readRegistryRaw()
+      for (const desk of reg?.desks ?? []) {
+        if (!desk?.id || desk.paused === true) continue
+        const list = await this._readChainsRaw(desk.id)
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          const c = list[i]
+          if (c.status === 'active' && Array.isArray(c.allowedTaskIds) && c.allowedTaskIds.includes(cleanTaskId)) {
+            return { desk, chain: c }
+          }
+        }
+      }
+      return null
+    },
+
     upsertChain(deskId, rawChain) {
       return serialize(async () => {
         const id = safeDeskId(deskId)
@@ -2770,6 +2787,7 @@ export function createCosStore({ dshHome } = {}) {
           attempt: 1,
           dispatchedAt: now,
           ...(entry.identifier ? { identifier: entry.identifier } : {}),
+          ...(entry.repoCwd ? { repoCwd: entry.repoCwd } : {}),
           ...(entry.baseHeadSha ? { baseHeadSha: entry.baseHeadSha } : {}),
           ...(entry.baseDirtyFingerprint ? { baseDirtyFingerprint: entry.baseDirtyFingerprint } : {}),
           ...(entry.baseDirtyFileDigests ? { baseDirtyFileDigests: entry.baseDirtyFileDigests } : {}),
@@ -2793,6 +2811,7 @@ export function createCosStore({ dshHome } = {}) {
           ...(patch.dispatchId ? { dispatchId: patch.dispatchId } : {}),
           ...(patch.sessionId ? { sessionId: patch.sessionId } : {}),
           ...(patch.identifier ? { identifier: patch.identifier } : {}),
+          ...(patch.repoCwd ? { repoCwd: patch.repoCwd } : {}),
           ...(patch.baseHeadSha ? { baseHeadSha: patch.baseHeadSha } : {}),
           ...(patch.baseDirtyFingerprint ? { baseDirtyFingerprint: patch.baseDirtyFingerprint } : {}),
           ...(patch.baseDirtyFileDigests ? { baseDirtyFileDigests: patch.baseDirtyFileDigests } : {}),

@@ -427,12 +427,69 @@ window.__ModuleLoader__.load({
         .join('\n')
     }
 
+    const WORKER_UPDATE_KV_RE = /(?:^|\|\s*)(?:outcome|receipt|card|hostGit|autoStage|anomaly)=/i
+    const WORKER_TRAILING_META_RE = /\s*\((?:(?:coordinator[-_\s]?only|ready)\s*;\s*)?(?:worker|outcome|receipt|card|hostGit|autoStage|anomaly)=[^)]+\)\s*$/iu
+
+    const parseWorkerMetaFields = metaStr => {
+      const fields = {}
+      for (const part of String(metaStr || '').split(/\s*[|;]\s*/)) {
+        const eq = part.indexOf('=')
+        if (eq <= 0) continue
+        const key = part.slice(0, eq).trim().toLowerCase()
+        const val = part.slice(eq + 1).trim()
+        if (key && val) fields[key] = val
+      }
+      return fields
+    }
+
+    const classifyWorkerMetaStatus = fields => {
+      const outcome = (fields.outcome || fields.worker || '').toLowerCase()
+      const receipt = (fields.receipt || '').toLowerCase()
+      const anomaly = (fields.anomaly || '').trim()
+      if (
+        anomaly
+        || /error|fail/.test(outcome)
+        || /\((?:error|failed|invalid)\)|^(?:error|failed|invalid)$/.test(receipt)
+      ) {
+        return 'error'
+      }
+      if (
+        /needs_attention|blocked|partial|interrupt|warn/.test(outcome)
+        || /\((?:blocked|partial|unconfirmed)\)|^(?:missing|unconfirmed|blocked)$/.test(receipt)
+      ) {
+        return 'warning'
+      }
+      return 'done'
+    }
+
+    const parseWorkerUpdateBullet = (text, section, sessionId = '') => {
+      const m = /^\[([^\]]+)\]\s+(.+)$/.exec(text)
+      if (!m || !WORKER_UPDATE_KV_RE.test(m[2])) return null
+      const ident = m[1].trim()
+      const fields = parseWorkerMetaFields(m[2])
+      const status = classifyWorkerMetaStatus(fields)
+      const isAttn = status === 'error' || status === 'warning'
+      return {
+        status,
+        identifier: ident,
+        title: '',
+        detail: isAttn ? (status === 'error' ? 'error' : 'needs_attention') : 'turn_ready',
+        sessionId,
+        kind: isAttn ? 'needs_attention' : 'turn_ready',
+        section,
+        workerMeta: fields,
+      }
+    }
+
     const parseBulletItem = (rawLine, section) => {
       const line = rawLine.replace(/^\s*-\s+/, '').trim()
       if (!line) return null
       const sessMatch = /\(?session=([^\s)]+)\)?/i.exec(line)
       const sessionId = sessMatch ? sessMatch[1] : ''
       const withoutSess = sessMatch ? line.replace(sessMatch[0], '').trim() : line
+
+      const workerBullet = parseWorkerUpdateBullet(withoutSess, section, sessionId)
+      if (workerBullet) return workerBullet
 
       const attnM = /^\[NEEDS_ATTENTION\]\s+(\S+)(?:\s+\([^)]+\))?\s+"([^"]*)"(.*)$/.exec(withoutSess)
       if (attnM) {
@@ -561,13 +618,18 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const relayIdent = /^([A-Z][A-Z0-9_-]*-\d+)\b(.*)$/.exec(withoutSess)
-      const isAttn = /needs attention|blocked|error|failed/i.test(withoutSess)
-      const isDone = /finished|ready|completed/i.test(withoutSess)
+      const trailingMeta = WORKER_TRAILING_META_RE.exec(withoutSess)
+      const cleanedLine = trailingMeta ? withoutSess.slice(0, trailingMeta.index).trim() : withoutSess
+      const trailingFields = trailingMeta ? parseWorkerMetaFields(trailingMeta[0].replace(/^\s*\(|\)\s*$/g, '')) : null
+      const relayIdent = /^([A-Z][A-Z0-9_-]*-\d+)\b(.*)$/.exec(cleanedLine)
+      const metaStatus = trailingFields ? classifyWorkerMetaStatus(trailingFields) : null
+      const isAttn = metaStatus === 'error' || metaStatus === 'warning' || /needs attention|blocked|error|failed/i.test(withoutSess)
+      const isDone = metaStatus === 'done' || /finished|ready|completed/i.test(withoutSess)
+      const resolvedStatus = metaStatus || (/error|failed/i.test(withoutSess) ? 'error' : (isAttn ? 'warning' : (isDone ? 'done' : 'idle')))
       return {
-        status: /error|failed/i.test(withoutSess) ? 'error' : (isAttn ? 'warning' : (isDone ? 'done' : 'idle')),
+        status: resolvedStatus,
         identifier: relayIdent ? relayIdent[1] : '',
-        title: relayIdent ? (relayIdent[2].replace(/^[\s:：-]+/, '').trim() || relayIdent[1]) : withoutSess,
+        title: relayIdent ? (relayIdent[2].replace(/^[\s:：-]+/, '').trim() || relayIdent[1]) : cleanedLine,
         detail: isAttn ? 'needs_attention' : (isDone ? 'turn_ready' : ''),
         sessionId,
         kind: isAttn ? 'needs_attention' : (isDone ? 'turn_ready' : 'state_change'),
@@ -585,7 +647,11 @@ window.__ModuleLoader__.load({
       const sourceSummary = typeof source?.summary === 'string' ? source.summary.trim() : ''
       let kind = 'radar_sync'
       if (sourceKind === 'chief-of-staff-reply-only') kind = 'reply_only'
-      else if (sourceKind === 'chief-of-staff-auto-relay' || rawText.startsWith('[Chief of Staff Background Relay:')) kind = 'auto_relay'
+      else if (
+        sourceKind === 'chief-of-staff-auto-relay'
+        || rawText.startsWith('[Chief of Staff Background Relay:')
+        || rawText.startsWith('[CoS Relay:')
+      ) kind = 'auto_relay'
       else if (rawText.startsWith('[Chief of Staff Shift Handoff:') || /shift\s+(?:handoff|kickoff)/i.test(sourceSummary)) kind = 'shift_handoff'
 
       let deskId = ''
@@ -600,7 +666,7 @@ window.__ModuleLoader__.load({
         kind = 'loop_run'
         loopMode = loopTag[3]
       }
-      const headM = /^\[Chief of Staff (?:Shift Handoff|Background Relay):\s*(.+?)\s*\(([^)]+)\)\]/.exec(rawText)
+      const headM = /^\[(?:Chief of Staff (?:Shift Handoff|Background Relay)|CoS Relay):\s*(.+?)\s*\(([^)]+)\)\]/.exec(rawText)
       if (headM) {
         deskName = headM[1].trim()
         deskId = headM[2].trim()
@@ -627,6 +693,12 @@ window.__ModuleLoader__.load({
       let inFence = false
       let curMail = null
       let curExt = null
+      let curWorker = null
+      const flushWorker = () => {
+        if (!curWorker) return
+        pushItem(curWorker)
+        curWorker = null
+      }
       const flushMail = () => {
         if (!curMail) return
         pushItem({
@@ -665,6 +737,7 @@ window.__ModuleLoader__.load({
             inFence = true
             curSection = line.replace(/^~~~+\S*\s*/, '').trim()
           } else {
+            flushWorker()
             flushMail()
             flushExt()
             inFence = false
@@ -678,6 +751,30 @@ window.__ModuleLoader__.load({
             continue
           }
           if (curSection === 'wiki-index-preview') continue
+          if (curSection === 'worker-updates') {
+            if (line.startsWith('- ')) {
+              flushWorker()
+              const parsed = parseBulletItem(line, curSection)
+              if (parsed) curWorker = parsed
+              continue
+            }
+            if (curWorker) {
+              if (line.startsWith('summary:')) {
+                const sum = line.slice('summary:'.length).trim()
+                if (sum) curWorker.title = sum
+                continue
+              }
+              if (line.startsWith('unverified:')) {
+                const unv = line.slice('unverified:'.length).trim()
+                if (unv && !curWorker.title) curWorker.title = unv
+                continue
+              }
+              if (line.startsWith('checks:') || line.startsWith('changed:') || line.startsWith('ruledOut:')) {
+                continue
+              }
+            }
+            continue
+          }
           if (curSection === 'cos-loop-playbook') {
             const pbHdr = /^loopId=(\S+)\s+path=wiki\/(\S+)\s+mode=(\S+)/i.exec(line)
             if (pbHdr) {
@@ -764,6 +861,7 @@ window.__ModuleLoader__.load({
           pushItem(parseBulletItem(line, kind))
         }
       }
+      flushWorker()
       flushMail()
       flushExt()
 
@@ -1640,7 +1738,7 @@ window.__ModuleLoader__.load({
       const {
         ct, useChatModelCatalog, useRowContextMenu, dispatchEngineBadgeOf, dispatchModelInfo,
         formatActionErrorText, launchWarning, suggestedTier, watchLabel, steerOutcome, actionPresentation,
-        parts, change, actionText, formatModelFull, getLiveIndex,
+        parts, change, actionText, formatModelFull, getLiveIndex, CosDecisionCard,
       } = shared
 
 
@@ -1755,6 +1853,16 @@ window.__ModuleLoader__.load({
         const humanizeRelayText = raw => {
           if (!raw || typeof raw !== 'string') return ''
           const text = raw.trim()
+          if (WORKER_UPDATE_KV_RE.test(text)) {
+            const bracketM = /^\[([^\]]+)\]\s*(.+)$/.exec(text)
+            const ident = bracketM ? bracketM[1].trim() : ''
+            const fields = parseWorkerMetaFields(bracketM ? bracketM[2] : text)
+            const st = classifyWorkerMetaStatus(fields)
+            const body = st === 'error'
+              ? ct('ntTurnFailed')
+              : (st === 'warning' ? ct('ntTurnBlocked') : ct('ntTurnDone'))
+            return ident && ident.toLowerCase() !== 'task' ? `${ident} · ${body}` : body
+          }
           const attnMatch = /^(?:([A-Z][A-Z0-9_-]*-\d+|task)\s+)?needs attention(?:\s*\(([^)]+)\))?\s*$/iu.exec(text)
           if (attnMatch) {
             const ident = attnMatch[1] && attnMatch[1].toLowerCase() !== 'task' ? attnMatch[1] : ''
@@ -1766,7 +1874,10 @@ window.__ModuleLoader__.load({
             return ident ? `${ident} ${body}` : body
           }
           const match = /^(?:([A-Z][A-Z0-9_-]*-\d+|task)\s+)?finished a turn\s*\(([^)]+)\)\s*$/iu.exec(text)
-          if (!match) return text
+          if (!match) {
+            const stripped = text.replace(WORKER_TRAILING_META_RE, '').trim()
+            return stripped || text
+          }
           const ident = match[1] && match[1].toLowerCase() !== 'task' ? match[1] : ''
           const meta = match[2]
           const isCoord = /coordinator[-_\s]?only/iu.test(meta)
@@ -1797,7 +1908,16 @@ window.__ModuleLoader__.load({
         }
 
         const displaySourceSummary = humanizeRelayText(notice.sourceSummary)
-        const displayItemTitle = it => humanizeRelayText(it.title) || it.title || it.identifier
+        const displayItemTitle = it => {
+          const cleanTitle = humanizeRelayText(it.title) || it.title
+          if (cleanTitle) return cleanTitle
+          if (it.workerMeta) {
+            return it.status === 'error'
+              ? ct('ntTurnFailed')
+              : (it.status === 'warning' ? ct('ntTurnBlocked') : ct('ntTurnDone'))
+          }
+          return it.identifier
+        }
 
         let summary
         if (items.length) {
@@ -1893,10 +2013,27 @@ window.__ModuleLoader__.load({
 
         const actions = quickAction ? [{ ...quickAction, placement: 'toolbar' }] : undefined
         const rawText = defaultModel?.rawText ?? notice.rawText
+        const hasNeedsAttention = items.some(it => it.kind === 'needs_attention')
+          || /\[needs_attention\]|\bneeds_attention\b|\bchain_halt\b|\bescalation\b/i.test(notice.sourceSummary || '')
+        const sourceSalience = typeof payload?.source?.salience === 'string' ? payload.source.salience.toLowerCase() : ''
+        const sourceSeverity = typeof payload?.source?.severity === 'string' ? payload.source.severity.toLowerCase() : ''
+        const hasAlert = errorCount > 0
+          || urgentCount > 0
+          || hasNeedsAttention
+          || sourceSalience === 'attention'
+          || sourceSeverity === 'error'
+          || sourceSeverity === 'warning'
+          || sourceSeverity === 'urgent'
+          || sourceSeverity === 'attention'
+          || sourceSeverity === 'critical'
+        const salience = hasAlert
+          ? 'attention'
+          : (notice.kind === 'radar_sync' ? 'ambient' : 'normal')
 
         const model = {
           ...defaultModel,
           sourceKind: payload?.source?.kind ?? defaultModel?.sourceKind ?? 'chief-of-staff',
+          salience,
           stateDot,
           icon,
           entity,
@@ -3138,6 +3275,15 @@ window.__ModuleLoader__.load({
         let payload = null
         if (text) { try { payload = JSON.parse(text) } catch {} }
         const st = phase === 'preparing' ? 'preparing' : !settled ? 'running' : block?.error?.code === 'interrupted' ? 'stopped' : (block?.isError || payload?.ok === false) ? 'error' : 'ok'
+        if (toolName === 'cos_propose' && settled && st === 'ok' && isComp(CosDecisionCard) && (payload?.itemId || payload?.item)) {
+          return h(CosDecisionCard, {
+            itemId: payload.itemId || payload.item?.id || '',
+            deskId: payload.deskId || payload.item?.deskId || '',
+            fallbackItem: payload.item || null,
+            sessionId,
+            t: tr,
+          })
+        }
         const title = ct(`tv_${toolName}`) || ct('tv_cos_artifact')
         const result = payload || {}
         const modelSource = settled ? result : args

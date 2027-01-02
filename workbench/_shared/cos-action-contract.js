@@ -59,6 +59,14 @@ export const COS_CHAIN_MAX_TASKS = 12
 export const COS_CHAIN_MIN_TTL_MINUTES = 15
 export const COS_CHAIN_MAX_TTL_MINUTES = 1440
 export const COS_MAX_ACTION_CARD_ITEMS = 8
+export const COS_MAX_DECISION_OPTIONS = 6
+export const COS_MAX_DECISION_TRADEOFFS = 6
+export const COS_DECISION_EDITABLE_FIELDS = Object.freeze([
+  'title',
+  'brief',
+  'message',
+  'workerTier',
+])
 
 export const COS_MANAGE_DOMAINS = Object.freeze([
   'subscribe',
@@ -202,6 +210,47 @@ export function validateChainActionFields(op, item, cleanOptStr = defaultCleanOp
   return { ok: false, error: `unsupported chain op "${op}"` }
 }
 
+function buildCosActionItemSchema() {
+  return {
+    type: 'object',
+    properties: {
+      id: { type: 'string' },
+      op: { type: 'string', enum: [...COS_ACTION_OPS] },
+      label: { type: 'string' },
+      reason: { type: 'string' },
+      group: { type: 'string' },
+      recommended: { type: 'boolean' },
+      taskId: { type: 'string' },
+      identifier: { type: 'string' },
+      title: { type: 'string' },
+      brief: { type: 'string' },
+      project: { type: 'string' },
+      writePaths: { type: 'array', items: { type: 'string' } },
+      grantTier: { type: 'string', enum: [...COS_DISPATCH_GRANT_TIERS] },
+      allowedBranch: { type: 'string' },
+      useWorktree: { type: 'boolean' },
+      engine: { type: 'string' },
+      sessionId: { type: 'string' },
+      message: { type: 'string' },
+      behavior: { type: 'string' },
+      stage: { type: 'string' },
+      chainId: { type: 'string' },
+      taskIds: { type: 'array', items: { type: 'string' }, maxItems: COS_CHAIN_MAX_TASKS },
+      maxGrantTier: { type: 'string', enum: [...COS_DISPATCH_GRANT_TIERS] },
+      workspaceStrategy: { type: 'string', enum: [...COS_CHAIN_WORKSPACE_STRATEGIES] },
+      ttlMinutes: { type: 'integer', minimum: COS_CHAIN_MIN_TTL_MINUTES, maximum: COS_CHAIN_MAX_TTL_MINUTES },
+      fromTaskId: { type: 'string' },
+      repo: { type: 'string' },
+      number: { type: 'integer', minimum: 1 },
+      expectedHeadSha: { type: 'string' },
+      mergeMethod: { type: 'string', enum: [...COS_PR_MERGE_METHODS] },
+      body: { type: 'string' },
+    },
+    required: ['id', 'op'],
+    additionalProperties: true,
+  }
+}
+
 export function buildCosProposeParametersSchema() {
   return {
     type: 'object',
@@ -209,51 +258,59 @@ export function buildCosProposeParametersSchema() {
       title: { type: 'string', maxLength: 120 },
       brief: { type: 'string', maxLength: 600 },
       deskId: { type: 'string', maxLength: 64 },
+      tradeoffs: {
+        type: 'array',
+        maxItems: COS_MAX_DECISION_TRADEOFFS,
+        items: { type: 'string', maxLength: 240 },
+      },
+      detailsRef: {
+        type: 'object',
+        properties: {
+          artifactId: { type: 'string', maxLength: 160 },
+          taskId: { type: 'string', maxLength: 80 },
+          identifier: { type: 'string', maxLength: 40 },
+          sessionId: { type: 'string', maxLength: 120 },
+          url: { type: 'string', maxLength: 320 },
+        },
+        additionalProperties: false,
+      },
+      sourceKey: { type: 'string', maxLength: 160 },
+      options: {
+        type: 'array',
+        minItems: 1,
+        maxItems: COS_MAX_DECISION_OPTIONS,
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', maxLength: 48 },
+            label: { type: 'string', maxLength: 160 },
+            summary: { type: 'string', maxLength: 320 },
+            consequence: { type: 'string', maxLength: 320 },
+            recommended: { type: 'boolean' },
+            actions: {
+              type: 'array',
+              maxItems: COS_MAX_ACTION_CARD_ITEMS,
+              items: buildCosActionItemSchema(),
+            },
+            editableFields: {
+              type: 'array',
+              maxItems: COS_DECISION_EDITABLE_FIELDS.length,
+              items: { type: 'string', enum: [...COS_DECISION_EDITABLE_FIELDS] },
+            },
+            wakeDeskAfterExecute: { type: 'boolean' },
+          },
+          required: ['id', 'label'],
+          additionalProperties: false,
+        },
+      },
       actions: {
         type: 'array',
         minItems: 1,
         maxItems: COS_MAX_ACTION_CARD_ITEMS,
-        items: {
-          type: 'object',
-          properties: {
-            id: { type: 'string' },
-            op: { type: 'string', enum: [...COS_ACTION_OPS] },
-            label: { type: 'string' },
-            reason: { type: 'string' },
-            group: { type: 'string' },
-            recommended: { type: 'boolean' },
-            taskId: { type: 'string' },
-            identifier: { type: 'string' },
-            title: { type: 'string' },
-            brief: { type: 'string' },
-            project: { type: 'string' },
-            writePaths: { type: 'array', items: { type: 'string' } },
-            grantTier: { type: 'string', enum: [...COS_DISPATCH_GRANT_TIERS] },
-            allowedBranch: { type: 'string' },
-            useWorktree: { type: 'boolean' },
-            engine: { type: 'string' },
-            sessionId: { type: 'string' },
-            message: { type: 'string' },
-            behavior: { type: 'string' },
-            stage: { type: 'string' },
-            chainId: { type: 'string' },
-            taskIds: { type: 'array', items: { type: 'string' }, maxItems: COS_CHAIN_MAX_TASKS },
-            maxGrantTier: { type: 'string', enum: [...COS_DISPATCH_GRANT_TIERS] },
-            workspaceStrategy: { type: 'string', enum: [...COS_CHAIN_WORKSPACE_STRATEGIES] },
-            ttlMinutes: { type: 'integer', minimum: COS_CHAIN_MIN_TTL_MINUTES, maximum: COS_CHAIN_MAX_TTL_MINUTES },
-            fromTaskId: { type: 'string' },
-            repo: { type: 'string' },
-            number: { type: 'integer', minimum: 1 },
-            expectedHeadSha: { type: 'string' },
-            mergeMethod: { type: 'string', enum: [...COS_PR_MERGE_METHODS] },
-            body: { type: 'string' },
-          },
-          required: ['id', 'op'],
-          additionalProperties: true,
-        },
+        items: buildCosActionItemSchema(),
       },
     },
-    required: ['title', 'brief', 'actions'],
+    required: ['title', 'brief'],
     additionalProperties: false,
   }
 }

@@ -1,4 +1,12 @@
+import {
+  COS_DECISION_EDITABLE_FIELDS,
+  COS_MAX_ACTION_CARD_ITEMS,
+  COS_MAX_DECISION_TRADEOFFS,
+} from '../../_shared/cos-action-contract.js'
 import { buildTaskEvidenceSummary } from './state.js'
+
+const EDITABLE_FIELD_SET = new Set(COS_DECISION_EDITABLE_FIELDS)
+const MAX_RESOLVED_NEEDS_YOU = 40
 
 export const NEEDS_YOU_KINDS = ['decision', 'grant_request', 'pr_action', 'fyi']
 export const GRANT_KINDS = [
@@ -76,14 +84,69 @@ export function normalizeNeedsYouOptions(raw, recommendedOptionId = null) {
     const rawSummary = cleanOptText(item.summary || item.description, 480)
     const label = rawLabel || rawTitle || rawName || rawSummary
     const summary = rawSummary && rawSummary !== label ? rawSummary : ''
+    const consequence = cleanOptText(item.consequence, 320)
     if (!id || !label || seen.has(id)) continue
     seen.add(id)
     const recommended = item.recommended === true || (recommendedOptionId != null && id === recommendedOptionId)
+    const actions = Array.isArray(item.actions)
+      ? item.actions
+        .filter(act => act && typeof act === 'object' && !Array.isArray(act) && cleanStr(act.id, 64) && cleanStr(act.op, 32))
+        .slice(0, COS_MAX_ACTION_CARD_ITEMS)
+        .map(act => ({ ...act }))
+      : []
+    const editableFields = Array.isArray(item.editableFields)
+      ? [...new Set(item.editableFields.map(f => cleanStr(f, 32)).filter(f => EDITABLE_FIELD_SET.has(f)))]
+      : []
     out.push({
       id,
       label,
       ...(summary ? { summary } : {}),
+      ...(consequence ? { consequence } : {}),
       ...(recommended ? { recommended: true } : {}),
+      ...(actions.length > 0 ? { actions } : {}),
+      ...(editableFields.length > 0 ? { editableFields } : {}),
+      ...(typeof item.wakeDeskAfterExecute === 'boolean' ? { wakeDeskAfterExecute: item.wakeDeskAfterExecute } : {}),
+    })
+  }
+  return out
+}
+
+function normalizeDetailsRef(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const out = {
+    ...(cleanStr(raw.artifactId, 160) ? { artifactId: cleanStr(raw.artifactId, 160) } : {}),
+    ...(cleanStr(raw.taskId, 80) ? { taskId: cleanStr(raw.taskId, 80) } : {}),
+    ...(cleanStr(raw.identifier, 40) ? { identifier: cleanStr(raw.identifier, 40) } : {}),
+    ...(cleanStr(raw.sessionId, 120) ? { sessionId: cleanStr(raw.sessionId, 120) } : {}),
+    ...(cleanStr(raw.workerNotePath, 320) ? { workerNotePath: cleanStr(raw.workerNotePath, 320) } : {}),
+    ...(cleanStr(raw.url, 320) ? { url: cleanStr(raw.url, 320) } : {}),
+  }
+  return Object.keys(out).length > 0 ? out : null
+}
+
+function normalizeExecutionResults(raw) {
+  if (!Array.isArray(raw)) return []
+  const out = []
+  for (const entry of raw.slice(0, COS_MAX_ACTION_CARD_ITEMS)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const actionId = cleanStr(entry.actionId ?? entry.id, 64)
+    const op = cleanStr(entry.op, 32)
+    if (!actionId && !op) continue
+    out.push({
+      ...(actionId ? { actionId } : {}),
+      ...(op ? { op } : {}),
+      ...(cleanStr(entry.label, 120) ? { label: cleanStr(entry.label, 120) } : {}),
+      ok: entry.ok === true,
+      ...(entry.skipped === true ? { skipped: true } : {}),
+      ...(cleanStr(entry.code, 64) ? { code: cleanStr(entry.code, 64) } : {}),
+      ...(cleanStr(entry.summary, 240) ? { summary: cleanStr(entry.summary, 240) } : {}),
+      ...(cleanStr(entry.error, 320) ? { error: cleanStr(entry.error, 320) } : {}),
+      ...(cleanStr(entry.taskId, 80) ? { taskId: cleanStr(entry.taskId, 80) } : {}),
+      ...(cleanStr(entry.identifier, 40) ? { identifier: cleanStr(entry.identifier, 40) } : {}),
+      ...(cleanStr(entry.sessionId, 120) ? { sessionId: cleanStr(entry.sessionId, 120) } : {}),
+      ...(cleanStr(entry.artifactId, 160) ? { artifactId: cleanStr(entry.artifactId, 160) } : {}),
+      ...(cleanStr(entry.chainId, 80) ? { chainId: cleanStr(entry.chainId, 80) } : {}),
+      ...(cleanStr(entry.url, 320) ? { url: cleanStr(entry.url, 320) } : {}),
     })
   }
   return out
@@ -251,6 +314,15 @@ export function normalizeNeedsYouItem(raw, deskId = 'default') {
       ...(cleanStr(raw.refs.mailId, 80) ? { mailId: cleanStr(raw.refs.mailId, 80) } : {}),
     }
     : {}
+  const tradeoffs = Array.isArray(raw.tradeoffs)
+    ? raw.tradeoffs
+      .map(line => cleanOptText(line, 240))
+      .filter(Boolean)
+      .slice(0, COS_MAX_DECISION_TRADEOFFS)
+    : []
+  const detailsRef = normalizeDetailsRef(raw.detailsRef)
+  const cardId = cleanStr(raw.cardId, 80) || null
+  const executionResults = normalizeExecutionResults(raw.executionResults)
   return {
     id,
     deskId: cleanStr(raw.deskId, 48) || deskId,
@@ -258,8 +330,12 @@ export function normalizeNeedsYouItem(raw, deskId = 'default') {
     status,
     title,
     summary: cleanMultiline(raw.summary, 4000),
+    ...(tradeoffs.length > 0 ? { tradeoffs } : {}),
+    ...(detailsRef ? { detailsRef } : {}),
+    ...(cardId ? { cardId } : {}),
     ...(effectiveRec ? { recommendedOptionId: effectiveRec } : {}),
     ...(options.length > 0 ? { options } : {}),
+    ...(executionResults.length > 0 ? { executionResults } : {}),
     ...(grant ? { grant } : {}),
     ...(pr ? { pr } : {}),
     refs,
@@ -367,6 +443,7 @@ export function buildUnifiedNeedsYouQueue({
   const watchedPrKeys = new Set()
   const active = []
   const snoozed = []
+  const resolved = []
   const linkedTaskIds = new Set()
   const stalledWorkers = Array.isArray(buckets?.stalledWorkers) ? buckets.stalledWorkers : []
   const activeStallSourceKeys = new Set(
@@ -385,7 +462,10 @@ export function buildUnifiedNeedsYouQueue({
       const curTs = item.resolvedAt || item.updatedAt || 0
       if (!prev || curTs >= prevTs) dismissedBySourceKey.set(item.sourceKey, item)
     }
-    if (item.status !== 'open') continue
+    if (item.status !== 'open') {
+      resolved.push({ ...item, snoozed: false, persisted: true })
+      continue
+    }
     if (item.sourceKey?.startsWith('stall:') && !activeStallSourceKeys.has(item.sourceKey)) {
       continue
     }
@@ -697,6 +777,8 @@ export function buildUnifiedNeedsYouQueue({
   }
   active.sort(sortFn)
   snoozed.sort((a, b) => (a.snoozedUntil || 0) - (b.snoozedUntil || 0))
+  resolved.sort((a, b) => (b.resolvedAt || b.updatedAt || 0) - (a.resolvedAt || a.updatedAt || 0))
+  const recentResolved = resolved.slice(0, MAX_RESOLVED_NEEDS_YOU)
 
   const counts = {
     total: active.length,
@@ -710,5 +792,5 @@ export function buildUnifiedNeedsYouQueue({
     if (item.kind in counts) counts[item.kind] += 1
   }
 
-  return { active, snoozed, counts }
+  return { active, snoozed, resolved: recentResolved, counts }
 }

@@ -959,9 +959,10 @@ export function registerCosViews(cosRt) {
       ? await cosRt.extensions.getNeedsYouQueueForDesk(desk, buckets, boardState, subscriptions, prWatches).catch(() => ({
           active: [],
           snoozed: [],
+          resolved: [],
           counts: { total: 0, snoozed: 0, grant_request: 0, decision: 0, pr_action: 0, fyi: 0 },
         }))
-      : { active: [], snoozed: [], counts: { total: 0, snoozed: 0, grant_request: 0, decision: 0, pr_action: 0, fyi: 0 } }
+      : { active: [], snoozed: [], resolved: [], counts: { total: 0, snoozed: 0, grant_request: 0, decision: 0, pr_action: 0, fyi: 0 } }
     const decorateInboxForView = entry => {
       const isExternalBridge = entry.kind === 'paseo_event'
         || entry.kind === 'router_event'
@@ -980,6 +981,15 @@ export function registerCosViews(cosRt) {
     for (const e of unconsumedInbox) {
       if (e.audience !== 'owner') continue
       ownerAlertKeys.add(e.taskId || e.sessionId || e.id)
+    }
+    for (const ny of (Array.isArray(needsYou?.active) ? needsYou.active : [])) {
+      if (!ny || ny.snoozed) continue
+      const isProjectedAttentionMirror = ny.persisted === false
+        && ny.refs?.taskId
+        && ny.sourceKey === `task:${ny.refs.taskId}`
+      if (isProjectedAttentionMirror && ownerAlertKeys.has(ny.refs.taskId)) continue
+      const nyKey = ny.sourceKey || ny.id
+      if (nyKey) ownerAlertKeys.add(nyKey)
     }
     const retroQueue = viewInbox.filter(e => e.kind === 'retro_candidate' && !e.dismissedAt)
     const ownerAlertCount = ownerAlertKeys.size

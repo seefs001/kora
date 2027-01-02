@@ -1135,6 +1135,10 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const decisionCardViews = typeof api.decisionCardMod?.createDecisionCardViews === 'function'
+        ? api.decisionCardMod.createDecisionCardViews(api, { ct })
+        : {}
+
       const blockViews = blocksMod?.createChatBlockViews
         ? blocksMod.createChatBlockViews(api, {
             ct,
@@ -1153,6 +1157,7 @@ window.__ModuleLoader__.load({
             actionText,
             formatModelFull,
             getLiveIndex,
+            CosDecisionCard: decisionCardViews.CosDecisionCard,
           })
         : {}
 
@@ -2257,9 +2262,11 @@ window.__ModuleLoader__.load({
       }
 
 
-      function ComposerDockBody({ sessionId, deskId, running = EMPTY_ARR, activeChains = EMPTY_ARR, busy = false, t: stT }) {
+      function ComposerDockBody({ sessionId, deskId, running = EMPTY_ARR, activeChains = EMPTY_ARR, needsYouActive = EMPTY_ARR, busy = false, t: stT }) {
         useLocaleRev()
         const tr = stT ?? t
+        const pendingNy = Array.isArray(needsYouActive) ? needsYouActive.filter(it => it && it.status === 'open' && !it.snoozed) : EMPTY_ARR
+        if (pendingNy.length > 0 && isComp(decisionCardViews.NeedsYouDockBar)) return h(decisionCardViews.NeedsYouDockBar, { sessionId, deskId, needsYouActive: pendingNy, busy, t: tr })
         const runs = Array.isArray(running) ? running : EMPTY_ARR
         const chains = Array.isArray(activeChains) ? activeChains : EMPTY_ARR
         if (runs.length === 0 && chains.length === 0) return null
@@ -2510,8 +2517,10 @@ window.__ModuleLoader__.load({
         const submitPrimary = () => {
           if (itemBusy) return
           if (hasOpts && !modalIsSnoozed && activeOptId) {
+            const isStall = Boolean(modalItem?.sourceKey?.startsWith('stall:'))
+            const act = modalItem?.kind === 'decision' && !isStall ? 'resolve_decision' : 'resolve'
             void onRunAction(modalItem, {
-              action: 'resolve',
+              action: act,
               optionId: activeOptId,
               ...(trimmedNote ? { note: trimmedNote } : {}),
             }, { closeModal: true })
@@ -2528,6 +2537,8 @@ window.__ModuleLoader__.load({
             void onRunAction(modalItem, { action: 'reply', message: trimmedNote }, { closeModal: true })
           }
         }
+
+        if (modalItem.kind === 'decision' && !modalItem.sourceKey?.startsWith('stall:') && isComp(decisionCardViews.DecisionModalBody)) return h(Modal, { open: true, onClose, title: modalItem.title, closeLabel: ct('nyClose'), rootClassName: 'cos-ny-root', className: 'cos-ny-dlg', contentClassName: 'cos-ny-dlg-ct' }, h(decisionCardViews.DecisionModalBody, { desk, item: modalItem, isSnoozed: modalIsSnoozed, kindLabel: kindLbl, EvidenceStrip, onResolved: onClose }))
 
         const hasNavLinks = Boolean(modalItem.refs?.artifactId || (isPr && modalItem.pr.url) || modalItem.refs?.sessionId)
 
@@ -3232,6 +3243,7 @@ window.__ModuleLoader__.load({
         TurnReceiptCard: blockViews.TurnReceiptCard,
         CosToolRow: blockViews.CosToolRow,
         CosToolExpandedBody: blockViews.CosToolExpandedBody,
+        CosDecisionCard: decisionCardViews.CosDecisionCard,
         CosActionCardBody,
         CosActionCardStreamingBody,
         registerHighlights: blockViews.registerHighlights ?? (() => () => {}),

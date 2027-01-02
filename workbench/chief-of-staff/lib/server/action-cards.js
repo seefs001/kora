@@ -12,28 +12,17 @@ import {
   sanitizeDisplay,
 } from '../state.js'
 import {
+  applyCosActionOverrides,
   cleanOptStr,
   cosActionDetailsSchema,
   CosHttpError,
+  parseDecisionActionOverrides,
   parseDispatchIntentOrThrow,
+  parseSelectedActionIds,
   toJsonClean,
 } from './parsers.js'
 
-export function registerCosActionCards(cosRt) {
-  const { ctx, inFlightActionCards, store } = cosRt
-
-  ctx.inject(['actionCards'], acCtx => {
-    acCtx.on('session/event', (session, event) => {
-      if (cosRt.closed || event?.type !== 'assistant/message' || event.data?.interrupted) return
-      const id = event.data?.message?.id
-      if (!id) return
-      const proposals = acCtx.actionCards.view(session)?.proposals
-      if (proposals && Object.hasOwn(proposals, id) && proposals[id].action === 'cos_action') {
-        void cosRt.captureProposal(session.id, proposals[id]).catch(err => cosRt.logAsyncError('action-display', err))
-      }
-    })
-
-    const executionDisplay = (item, facts, result, actual = {}, code) => {
+const executionDisplay = (item, facts, result, actual = {}, code) => {
       const before = facts?.code === 'missing' || facts?.code === 'unavailable'
         ? facts.first ?? facts.current : facts?.current ?? facts?.first
       let related = facts?.related
@@ -140,7 +129,28 @@ export function registerCosActionCards(cosRt) {
       return merged
     }
 
-    const runSingleActionItem = async (item, deskId, callerSessionId, runId = '', itemOverrides, facts) => {
+    const toExecutionReceipt = (item, result) => {
+      const actLabel = cleanOptStr(item.label || item.title || item.identifier || item.op, 120)
+      const ok = result?.ok !== false
+      return {
+        ...(cleanOptStr(item.id, 64) ? { actionId: cleanOptStr(item.id, 64) } : {}),
+        ...(cleanOptStr(item.op, 32) ? { op: cleanOptStr(item.op, 32) } : {}),
+        ...(actLabel ? { label: actLabel } : {}),
+        ok,
+        ...(result?.skipped === true ? { skipped: true } : {}),
+        ...(cleanOptStr(result?.code, 64) ? { code: cleanOptStr(result.code, 64) } : {}),
+        ...(cleanOptStr(result?.summary, 240) ? { summary: cleanOptStr(result.summary, 240) } : {}),
+        ...(!ok && cleanOptStr(result?.error, 320) ? { error: cleanOptStr(result.error, 320) } : {}),
+        ...(cleanOptStr(result?.taskId, 80) ? { taskId: cleanOptStr(result.taskId, 80) } : {}),
+        ...(cleanOptStr(result?.identifier, 40) ? { identifier: cleanOptStr(result.identifier, 40) } : {}),
+        ...(cleanOptStr(result?.sessionId, 120) ? { sessionId: cleanOptStr(result.sessionId, 120) } : {}),
+        ...(cleanOptStr(result?.artifactId, 160) ? { artifactId: cleanOptStr(result.artifactId, 160) } : {}),
+        ...(cleanOptStr(result?.chainId, 80) ? { chainId: cleanOptStr(result.chainId, 80) } : {}),
+        ...(cleanOptStr(result?.url, 320) ? { url: cleanOptStr(result.url, 320) } : {}),
+      }
+    }
+
+    const runSingleActionItem = async (cosRt, item, deskId, callerSessionId, runId = '', itemOverrides, facts = {}) => {
       if (!COS_ACTION_OP_SET.has(item?.op)) {
         throw new CosHttpError(`Unsupported action op "${item?.op}"`, 400, 'unsupported_op')
       }
@@ -506,6 +516,223 @@ export function registerCosActionCards(cosRt) {
       }
       throw new CosHttpError(`Unsupported action op "${item.op}"`, 400, 'unsupported_op')
     }
+
+/**
+ * Shared batch action executor used by both `resolve_decision` (Needs You decision cards)
+ * and legacy `actionCards` (`cos_action`) executions.
+ *
+ * Enforces business-field-only overrides, optional `selectedActionIds` filtering (marking
+ * unselected actions as `skipped`), high-risk `displayTokens` drift protection, and
+ * duplicate active dispatch reconciliation.
+ *
+ * @param {object} cosRt Chief of Staff runtime instance
+ * @param {object} opts Batch execution parameters
+ * @returns {Promise<{ results: Record<string, object>, displays: Record<string, object>, executionResults: object[] }>}
+ */
+export async function executeCosActionBatch(cosRt, {
+  actions = [],
+  deskId = '',
+  desk = null,
+  requestedDeskId = null,
+  callerSessionId = null,
+  runId = '',
+  selectedActionIds = null,
+  actionOverrides = null,
+  allowedEditableFields = null,
+  displayTokens = null,
+  turnIds = null,
+  clearQueues = null,
+  existingResults = null,
+  existingDisplays = null,
+  factsById = null,
+  executionId = undefined,
+  onItemSettled = null,
+} = {}) {
+  const actionList = Array.isArray(actions) ? actions : []
+  const parsedSelected = parseSelectedActionIds(selectedActionIds, actionList)
+  const selectedSet = parsedSelected ? new Set(parsedSelected) : null
+  const validatedOverrides = parseDecisionActionOverrides(actionOverrides, actionList, allowedEditableFields)
+
+  const targetDeskId = deskId || desk?.id || ''
+  const results = existingResults && typeof existingResults === 'object' ? existingResults : {}
+  const displays = existingDisplays && typeof existingDisplays === 'object' ? existingDisplays : Object.create(null)
+  const hasPrecomputedFacts = Boolean(factsById && typeof factsById === 'object')
+  const facts = hasPrecomputedFacts ? factsById : Object.create(null)
+
+  const selectedActions = selectedSet ? actionList.filter(item => selectedSet.has(item.id)) : actionList
+  let liveDesk = desk || null
+  if (!liveDesk && targetDeskId && typeof cosRt.actionDesk === 'function') {
+    try {
+      liveDesk = cosRt.actionDesk(requestedDeskId ?? targetDeskId, callerSessionId)?.desk ?? null
+    } catch {
+      liveDesk = null
+    }
+  }
+
+  let preloadedSources = null
+  if (!hasPrecomputedFacts && selectedActions.length > 0 && liveDesk && typeof cosRt.readDisplaySources === 'function') {
+    const indexes = await cosRt.readDisplaySources(selectedActions, [liveDesk])
+    preloadedSources = indexes.get(targetDeskId) ?? null
+    for (const item of selectedActions) {
+      const checked = resolveActionDisplay(item, liveDesk, preloadedSources)
+      facts[item.id] = {
+        ...checked,
+        token: checked.current && typeof cosRt.confirmationToken === 'function'
+          ? cosRt.confirmationToken(item, checked.current)
+          : undefined,
+      }
+    }
+  }
+
+  cosRt.resetAutoWakeCounters?.(targetDeskId)
+
+  const executionResults = []
+  let executedIdx = 0
+
+  for (let idx = 0; idx < actionList.length; idx += 1) {
+    const item = actionList[idx]
+    if (selectedSet && !selectedSet.has(item.id)) {
+      const skippedRes = { ok: true, skipped: true, summary: 'Skipped by owner' }
+      results[item.id] = skippedRes
+      displays[item.id] = { ...displays[item.id], outcome: 'skipped' }
+      executionResults.push(toExecutionReceipt(item, skippedRes))
+      continue
+    }
+    if (results[item.id]?.ok === true) {
+      executionResults.push(toExecutionReceipt(item, results[item.id]))
+      continue
+    }
+
+    const itemOv = validatedOverrides[item.id] ?? null
+    const effectiveItem = itemOv ? applyCosActionOverrides(item, itemOv) : item
+    const initialFact = facts[item.id] ?? null
+    let fact = initialFact ? { ...initialFact } : { current: null }
+
+    try {
+      const checkedDesk = typeof cosRt.actionDesk === 'function'
+        ? cosRt.actionDesk(requestedDeskId ?? targetDeskId, callerSessionId)?.desk
+        : liveDesk
+      if (cosRt.closed || (targetDeskId && checkedDesk && checkedDesk.id !== targetDeskId)) {
+        throw new CosHttpError('Desk unavailable', 403, 'forbidden')
+      }
+      if (executedIdx > 0 && checkedDesk && typeof cosRt.readDisplaySources === 'function') {
+        const fresh = await cosRt.readDisplaySources([item], [checkedDesk])
+        const checked = resolveActionDisplay(item, checkedDesk, fresh.get(targetDeskId))
+        fact = {
+          ...checked,
+          first: initialFact?.first,
+          token: checked.current && typeof cosRt.confirmationToken === 'function'
+            ? cosRt.confirmationToken(item, checked.current)
+            : undefined,
+        }
+      }
+      const requireFact = hasPrecomputedFacts || Boolean(preloadedSources)
+      if (requireFact && (fact.code || !fact.current)) {
+        throw new CosHttpError('Target unavailable', 409, fact.code || 'unavailable', { unknown: false })
+      }
+      const isPrWrite = PR_WRITE_ACTION_OPS.has(item.op)
+      const explicitToken = typeof displayTokens?.[item.id] === 'string' ? displayTokens[item.id] : ''
+      const token = isPrWrite
+        ? explicitToken
+        : (displayTokens?.[item.id] ?? (fact.first && typeof cosRt.confirmationToken === 'function'
+          ? cosRt.confirmationToken(item, fact.first)
+          : ''))
+      const needsConfirmation = isPrWrite || item.op === 'delete_loop' || item.force || item.allowDuplicate
+        || item.behavior === 'interrupt' || (item.op === 'toggle_loop' && item.enabled === undefined)
+        || (item.op === 'toggle_schedule' && item.active === undefined)
+      if (
+        (!token && needsConfirmation)
+        || (token && fact.token && token !== fact.token)
+        || (initialFact?.token && fact.token && fact.token !== initialFact.token)
+      ) {
+        throw new CosHttpError('Target changed; review before retrying', 409, 'changed', { unknown: false })
+      }
+      if (item.op === 'steer' && item.behavior === 'interrupt') {
+        fact = {
+          ...fact,
+          expectedTurnId: turnIds?.[item.id],
+          clearQueueToken: clearQueues?.[item.id],
+          previous: results[item.id],
+        }
+      } else if (item.op === 'dispatch' && results[item.id]) {
+        fact = {
+          ...fact,
+          previous: results[item.id],
+        }
+      }
+      const executed = await runSingleActionItem(cosRt, effectiveItem, targetDeskId, callerSessionId, runId, itemOv, fact)
+      results[item.id] = executed.result
+      displays[item.id] = executed.display
+    } catch (err) {
+      if (item.op === 'dispatch' && !item.idempotencyKey && !item.allowDuplicate
+        && err instanceof CosHttpError && err.code === 'duplicate_active_dispatch' && err.extra?.sessionId
+        && err.extra.deskId === targetDeskId && cosRt.isWorkerRunning(err.extra.sessionId)) {
+        results[item.id] = toJsonClean({
+          ok: true,
+          reconciled: true,
+          reconciledFromSessionId: err.extra.sessionId,
+          sessionId: err.extra.sessionId,
+          taskId: err.extra.taskId ?? null,
+          identifier: err.extra.identifier ?? null,
+          summary: `${err.extra.identifier ?? err.extra.taskId ?? 'task'} already dispatched`,
+        })
+        displays[item.id] = executionDisplay(item, fact, results[item.id])
+      } else {
+        const code = err instanceof CosHttpError ? err.code : 'failed'
+        displays[item.id] = executionDisplay(item, fact, { ok: false }, null, code)
+        const previous = results[item.id]
+        const partial = code === 'dispatch_precondition_failed' || code === 'dispatch_outcome_unknown'
+        const explicitKnownFalse = err instanceof CosHttpError && err.extra?.unknown === false
+        const explicitUnknownTrue = err instanceof CosHttpError && err.extra?.unknown === true
+        const preservedTaskId = err instanceof CosHttpError && err.extra?.taskId
+          ? err.extra.taskId
+          : (item.op === 'dispatch' && previous?.taskId ? previous.taskId : undefined)
+        const preservedIdentifier = err instanceof CosHttpError && err.extra?.identifier
+          ? err.extra.identifier
+          : (item.op === 'dispatch' && previous?.identifier ? previous.identifier : undefined)
+        results[item.id] = {
+          ...(previous?.stopStatus || previous?.sendStatus ? previous : {}),
+          ok: false,
+          code,
+          ...(preservedTaskId ? { taskId: preservedTaskId } : {}),
+          ...(preservedIdentifier ? { identifier: preservedIdentifier } : {}),
+          ...(partial ? {
+            sessionId: err.extra?.sessionId ?? null,
+            dispatchId: err.extra?.dispatchId,
+            ...(typeof err.extra?.sessionRolledBack === 'boolean' ? { sessionRolledBack: err.extra.sessionRolledBack } : {}),
+          } : {}),
+          ...(explicitUnknownTrue || code === 'unknown' || code === 'dispatch_outcome_unknown'
+            || (!partial && !explicitKnownFalse && (!(err instanceof CosHttpError) || err.status >= 500))
+            ? { unknown: true } : {}),
+          error: cleanSingleLine(err?.message ?? String(err), 200),
+        }
+      }
+    }
+
+    if (executionId) results[item.id].executionId = executionId
+    else delete results[item.id].executionId
+    executionResults.push(toExecutionReceipt(effectiveItem, results[item.id]))
+    executedIdx += 1
+    onItemSettled?.(idx, executedIdx, results, displays)
+  }
+
+  return { results, displays, executionResults }
+}
+
+export function registerCosActionCards(cosRt) {
+  const { ctx, inFlightActionCards, store } = cosRt
+  cosRt.executeCosActionBatch = opts => executeCosActionBatch(cosRt, opts)
+
+  ctx.inject(['actionCards'], acCtx => {
+    acCtx.on('session/event', (session, event) => {
+      if (cosRt.closed || event?.type !== 'assistant/message' || event.data?.interrupted) return
+      const id = event.data?.message?.id
+      if (!id) return
+      const proposals = acCtx.actionCards.view(session)?.proposals
+      if (proposals && Object.hasOwn(proposals, id) && proposals[id].action === 'cos_action') {
+        void cosRt.captureProposal(session.id, proposals[id]).catch(err => cosRt.logAsyncError('action-display', err))
+      }
+    })
 
     const buildActionGroupMap = actions => {
       const counts = new Map()
@@ -932,98 +1159,31 @@ export function registerCosActionCards(cosRt) {
 
           try {
             recordProgress(pendingTargets[0].id, pendingTargets.map(a => a.id), 0)
-            for (let idx = 0; idx < pendingTargets.length; idx += 1) {
-              const item = pendingTargets[idx]
-              if (results[item.id]?.ok === true) continue
-              let fact = facts[item.id]
-              try {
-                const live = cosRt.actionDesk(details.deskId, callerSid).desk
-                if (cosRt.closed || live?.id !== targetDeskId) throw new CosHttpError('Desk unavailable', 403, 'forbidden')
-                if (idx > 0) {
-                  const fresh = await cosRt.readDisplaySources([item], [live])
-                  const checked = resolveActionDisplay(item, live, fresh.get(targetDeskId))
-                  fact = { ...checked, first: fact.first, token: checked.current && cosRt.confirmationToken(item, checked.current) }
+            const batchOverrides = tierOverrides.size > 0
+              ? Object.fromEntries([...tierOverrides.entries()].map(([id, workerTier]) => [id, { workerTier }]))
+              : null
+            await executeCosActionBatch(cosRt, {
+              actions: pendingTargets,
+              deskId: targetDeskId,
+              desk: resolvedDesk,
+              requestedDeskId: details.deskId,
+              callerSessionId: callerSid,
+              runId: `action-card:${proposal.cardId}`,
+              actionOverrides: batchOverrides,
+              displayTokens: payload?.displayTokens,
+              turnIds: payload?.turnIds,
+              clearQueues: payload?.clearQueues,
+              existingResults: results,
+              existingDisplays: displays,
+              factsById: facts,
+              executionId,
+              onItemSettled(idx) {
+                const remainingItems = pendingTargets.slice(idx + 1).filter(next => results[next.id]?.ok !== true)
+                if (remainingItems.length > 0 && !cosRt.closed) {
+                  recordProgress(remainingItems[0].id, remainingItems.map(a => a.id), idx + 1)
                 }
-                if (fact.code || !fact.current) throw new CosHttpError('Target unavailable', 409, fact.code || 'unavailable', { unknown: false })
-                const isPrWrite = PR_WRITE_ACTION_OPS.has(item.op)
-                const token = isPrWrite
-                  ? (typeof payload?.displayTokens?.[item.id] === 'string' ? payload.displayTokens[item.id] : '')
-                  : (payload?.displayTokens?.[item.id] ?? (fact.first && cosRt.confirmationToken(item, fact.first)))
-                const needsConfirmation = isPrWrite || item.op === 'delete_loop' || item.force || item.allowDuplicate
-                  || item.behavior === 'interrupt' || (item.op === 'toggle_loop' && item.enabled === undefined)
-                  || (item.op === 'toggle_schedule' && item.active === undefined)
-                if ((!token && needsConfirmation) || (token && token !== fact.token) || fact.token !== facts[item.id].token) {
-                  throw new CosHttpError('Target changed; review before retrying', 409, 'changed', { unknown: false })
-                }
-                if (item.op === 'steer' && item.behavior === 'interrupt') {
-                  fact = {
-                    ...fact,
-                    expectedTurnId: payload?.turnIds?.[item.id],
-                    clearQueueToken: payload?.clearQueues?.[item.id],
-                    previous: results[item.id],
-                  }
-                } else if (item.op === 'dispatch' && results[item.id]) {
-                  fact = {
-                    ...fact,
-                    previous: results[item.id],
-                  }
-                }
-                const itemOv = tierOverrides.has(item.id) ? { workerTier: tierOverrides.get(item.id) } : null
-                const executed = await runSingleActionItem(item, targetDeskId, callerSid, `action-card:${proposal.cardId}`, itemOv, fact)
-                results[item.id] = executed.result
-                displays[item.id] = executed.display
-              } catch (err) {
-                if (item.op === 'dispatch' && !item.idempotencyKey && !item.allowDuplicate
-                  && err instanceof CosHttpError && err.code === 'duplicate_active_dispatch' && err.extra?.sessionId
-                  && err.extra.deskId === targetDeskId && cosRt.isWorkerRunning(err.extra.sessionId)) {
-                  results[item.id] = toJsonClean({
-                    ok: true,
-                    reconciled: true,
-                    reconciledFromSessionId: err.extra.sessionId,
-                    sessionId: err.extra.sessionId,
-                    taskId: err.extra.taskId ?? null,
-                    identifier: err.extra.identifier ?? null,
-                    summary: `${err.extra.identifier ?? err.extra.taskId ?? 'task'} already dispatched`,
-                  })
-                  displays[item.id] = executionDisplay(item, fact, results[item.id])
-                } else {
-                  const code = err instanceof CosHttpError ? err.code : 'failed'
-                  displays[item.id] = executionDisplay(item, fact, { ok: false }, null, code)
-                  const previous = results[item.id]
-                  const partial = code === 'dispatch_precondition_failed' || code === 'dispatch_outcome_unknown'
-                  const explicitKnownFalse = err instanceof CosHttpError && err.extra?.unknown === false
-                  const explicitUnknownTrue = err instanceof CosHttpError && err.extra?.unknown === true
-                  const preservedTaskId = err instanceof CosHttpError && err.extra?.taskId
-                    ? err.extra.taskId
-                    : (item.op === 'dispatch' && previous?.taskId ? previous.taskId : undefined)
-                  const preservedIdentifier = err instanceof CosHttpError && err.extra?.identifier
-                    ? err.extra.identifier
-                    : (item.op === 'dispatch' && previous?.identifier ? previous.identifier : undefined)
-                  results[item.id] = {
-                    ...(previous?.stopStatus || previous?.sendStatus ? previous : {}),
-                    ok: false,
-                    code,
-                    ...(preservedTaskId ? { taskId: preservedTaskId } : {}),
-                    ...(preservedIdentifier ? { identifier: preservedIdentifier } : {}),
-                    ...(partial ? {
-                      sessionId: err.extra?.sessionId ?? null,
-                      dispatchId: err.extra?.dispatchId,
-                      ...(typeof err.extra?.sessionRolledBack === 'boolean' ? { sessionRolledBack: err.extra.sessionRolledBack } : {}),
-                    } : {}),
-                    ...(explicitUnknownTrue || code === 'unknown' || code === 'dispatch_outcome_unknown'
-                      || (!partial && !explicitKnownFalse && (!(err instanceof CosHttpError) || err.status >= 500))
-                      ? { unknown: true } : {}),
-                    error: cleanSingleLine(err?.message ?? String(err), 200),
-                  }
-                }
-              }
-              if (executionId) results[item.id].executionId = executionId
-              else delete results[item.id].executionId
-              const remainingItems = pendingTargets.slice(idx + 1).filter(next => results[next.id]?.ok !== true)
-              if (remainingItems.length > 0 && !cosRt.closed) {
-                recordProgress(remainingItems[0].id, remainingItems.map(a => a.id), idx + 1)
-              }
-            }
+              },
+            })
 
             const finalSummary = summarizeActionCard(details.actions, results)
             const decision = {

@@ -7,7 +7,10 @@ import {
   CHAIN_ACTION_OPS,
   COS_ACTION_OPS as COS_ACTION_OP_LIST,
   COS_ACTION_OP_SET,
+  COS_DECISION_EDITABLE_FIELDS,
   COS_MAX_ACTION_CARD_ITEMS,
+  COS_MAX_DECISION_OPTIONS,
+  COS_MAX_DECISION_TRADEOFFS,
   COS_PR_ACCOUNT_RE,
   COS_PR_MERGE_METHODS,
   COS_PR_SHA_40_RE,
@@ -1427,6 +1430,352 @@ export function parseDispatchIntentOrThrow(raw, options = {}) {
 }
 
 export const cosActionDetailsSchema = { safeParse: parseCosActionDetails }
+
+const COS_DECISION_EDITABLE_FIELD_SET = new Set(COS_DECISION_EDITABLE_FIELDS)
+
+function synthesizeOptionsFromLegacyActions(actions, title) {
+  if (!Array.isArray(actions) || actions.length === 0) return []
+  const groupCounts = new Map()
+  for (const act of actions) {
+    if (act?.group) groupCounts.set(act.group, (groupCounts.get(act.group) ?? 0) + 1)
+  }
+  const hasExclusiveGroup = [...groupCounts.values()].some(c => c >= 2)
+  if (hasExclusiveGroup) {
+    return actions.slice(0, COS_MAX_DECISION_OPTIONS).map((act, idx) => ({
+      id: cleanOptStr(act.id, 48) || `opt_${idx + 1}`,
+      label: cleanOptStr(act.label || act.title || act.identifier || act.op, 160) || `Option ${idx + 1}`,
+      ...(cleanOptStr(act.reason, 320) ? { summary: cleanOptStr(act.reason, 320) } : {}),
+      ...(act.recommended === true ? { recommended: true } : {}),
+      actions: [act],
+    }))
+  }
+  return [
+    {
+      id: 'execute',
+      label: actions.length === 1
+        ? (cleanOptStr(actions[0].label || actions[0].title || title, 160) || 'Execute')
+        : (cleanOptStr(title, 160) || 'Execute proposed actions'),
+      ...(actions.length === 1 && cleanOptStr(actions[0].reason, 320)
+        ? { summary: cleanOptStr(actions[0].reason, 320) }
+        : {}),
+      recommended: true,
+      actions,
+    },
+  ]
+}
+
+export function parseCosProposePayload(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { success: false, error: new Error('cos_propose payload must be an object') }
+  }
+  const title = cleanOptStr(raw.title, 120)
+  if (!title) return { success: false, error: new Error('cos_propose requires a non-empty title') }
+  const brief = cleanOptStr(raw.brief, 600)
+  if (!brief) return { success: false, error: new Error('cos_propose requires a non-empty brief') }
+  let deskId
+  if (raw.deskId !== undefined && raw.deskId !== null && raw.deskId !== '') {
+    deskId = cleanOptStr(raw.deskId, 64)
+    if (!deskId) return { success: false, error: new Error('deskId must be a non-empty string') }
+  }
+  const sourceKey = raw.sourceKey !== undefined && raw.sourceKey !== null && raw.sourceKey !== ''
+    ? cleanOptStr(raw.sourceKey, 160)
+    : undefined
+  if (raw.sourceKey !== undefined && raw.sourceKey !== null && raw.sourceKey !== '' && !sourceKey) {
+    return { success: false, error: new Error('sourceKey must be a non-empty string') }
+  }
+  let tradeoffs = []
+  if (raw.tradeoffs !== undefined) {
+    if (!Array.isArray(raw.tradeoffs) || raw.tradeoffs.length > COS_MAX_DECISION_TRADEOFFS) {
+      return { success: false, error: new Error(`tradeoffs must be an array of up to ${COS_MAX_DECISION_TRADEOFFS} strings`) }
+    }
+    tradeoffs = raw.tradeoffs.map(line => cleanOptStr(line, 240)).filter(Boolean)
+  }
+  let detailsRef
+  if (raw.detailsRef !== undefined && raw.detailsRef !== null) {
+    if (typeof raw.detailsRef !== 'object' || Array.isArray(raw.detailsRef)) {
+      return { success: false, error: new Error('detailsRef must be a plain object') }
+    }
+    const cleanRef = {
+      ...(cleanOptStr(raw.detailsRef.artifactId, 160) ? { artifactId: cleanOptStr(raw.detailsRef.artifactId, 160) } : {}),
+      ...(cleanOptStr(raw.detailsRef.taskId, 80) ? { taskId: cleanOptStr(raw.detailsRef.taskId, 80) } : {}),
+      ...(cleanOptStr(raw.detailsRef.identifier, 40) ? { identifier: cleanOptStr(raw.detailsRef.identifier, 40) } : {}),
+      ...(cleanOptStr(raw.detailsRef.sessionId, 120) ? { sessionId: cleanOptStr(raw.detailsRef.sessionId, 120) } : {}),
+      ...(cleanOptStr(raw.detailsRef.workerNotePath, 320) ? { workerNotePath: cleanOptStr(raw.detailsRef.workerNotePath, 320) } : {}),
+      ...(cleanOptStr(raw.detailsRef.url, 320) ? { url: cleanOptStr(raw.detailsRef.url, 320) } : {}),
+    }
+    if (Object.keys(cleanRef).length > 0) detailsRef = cleanRef
+  }
+
+  const hasOptions = raw.options !== undefined
+  const hasActions = raw.actions !== undefined
+  if (!hasOptions && !hasActions) {
+    return { success: false, error: new Error('cos_propose requires either options or actions') }
+  }
+
+  let legacyActions = []
+  if (hasActions) {
+    const parsedActions = parseCosActionDetails({
+      ...(deskId ? { deskId } : {}),
+      actions: raw.actions,
+    })
+    if (!parsedActions.success) return parsedActions
+    legacyActions = parsedActions.data.actions
+  }
+
+  let options = []
+  if (hasOptions) {
+    if (!Array.isArray(raw.options) || raw.options.length < 1 || raw.options.length > COS_MAX_DECISION_OPTIONS) {
+      return { success: false, error: new Error(`options must have 1 to ${COS_MAX_DECISION_OPTIONS} items`) }
+    }
+    const seenOptIds = new Set()
+    for (const opt of raw.options) {
+      if (!opt || typeof opt !== 'object' || Array.isArray(opt)) {
+        return { success: false, error: new Error('each option must be an object') }
+      }
+      const id = cleanOptStr(opt.id, 48)
+      if (!id || id === '__proto__' || seenOptIds.has(id)) {
+        return { success: false, error: new Error('each option requires a unique non-empty id') }
+      }
+      seenOptIds.add(id)
+      const label = cleanOptStr(opt.label, 160)
+      if (!label) {
+        return { success: false, error: new Error(`option "${id}" requires a non-empty label`) }
+      }
+      const summary = cleanOptStr(opt.summary ?? opt.description, 320)
+      const consequence = cleanOptStr(opt.consequence, 320)
+      let optActions = []
+      if (opt.actions !== undefined) {
+        if (!Array.isArray(opt.actions)) {
+          return { success: false, error: new Error(`option "${id}" actions must be an array`) }
+        }
+        if (opt.actions.length > 0) {
+          const parsedOptActions = parseCosActionDetails({
+            ...(deskId ? { deskId } : {}),
+            actions: opt.actions,
+          })
+          if (!parsedOptActions.success) {
+            return { success: false, error: new Error(`option "${id}": ${parsedOptActions.error?.message || 'invalid actions'}`) }
+          }
+          optActions = parsedOptActions.data.actions
+        }
+      }
+      let editableFields = []
+      if (opt.editableFields !== undefined) {
+        if (!Array.isArray(opt.editableFields)) {
+          return { success: false, error: new Error(`option "${id}" editableFields must be an array`) }
+        }
+        for (const f of opt.editableFields) {
+          const cleanField = cleanOptStr(f, 32)
+          if (!cleanField || !COS_DECISION_EDITABLE_FIELD_SET.has(cleanField)) {
+            return { success: false, error: new Error(`option "${id}" editableFields contains unsupported field "${String(f)}"`) }
+          }
+          if (!editableFields.includes(cleanField)) editableFields.push(cleanField)
+        }
+      }
+      options.push({
+        id,
+        label,
+        ...(summary ? { summary } : {}),
+        ...(consequence ? { consequence } : {}),
+        ...(opt.recommended === true ? { recommended: true } : {}),
+        ...(optActions.length > 0 ? { actions: optActions } : {}),
+        ...(editableFields.length > 0 ? { editableFields } : {}),
+        ...(typeof opt.wakeDeskAfterExecute === 'boolean' ? { wakeDeskAfterExecute: opt.wakeDeskAfterExecute } : {}),
+      })
+    }
+  } else {
+    options = synthesizeOptionsFromLegacyActions(legacyActions, title)
+  }
+
+  const allActions = legacyActions.length > 0
+    ? legacyActions
+    : options.flatMap(o => (Array.isArray(o.actions) ? o.actions : [])).slice(0, MAX_ACTION_CARD_ITEMS)
+  const recommendedOptionId = options.find(o => o.recommended)?.id || null
+
+  return {
+    success: true,
+    data: {
+      title,
+      brief,
+      ...(deskId ? { deskId } : {}),
+      ...(sourceKey ? { sourceKey } : {}),
+      ...(tradeoffs.length > 0 ? { tradeoffs } : {}),
+      ...(detailsRef ? { detailsRef } : {}),
+      options,
+      ...(recommendedOptionId ? { recommendedOptionId } : {}),
+      actions: allActions,
+    },
+  }
+}
+
+export const cosProposePayloadSchema = { safeParse: parseCosProposePayload }
+
+export const COS_FORBIDDEN_OVERRIDE_FIELDS = Object.freeze([
+  'grantTier',
+  'writePaths',
+  'readPaths',
+  'allowedBranch',
+  'baseRef',
+  'branchName',
+  'useWorktree',
+  'executionTarget',
+  'targetHost',
+  'repo',
+  'host',
+  'number',
+  'allowTerminalPushOrRestart',
+  'expectedHeadSha',
+  'expectedAccount',
+  'mergeMethod',
+  'op',
+  'id',
+  'deskId',
+  'taskId',
+  'identifier',
+  'sessionId',
+  'projectId',
+  'chainId',
+  'taskIds',
+  'maxGrantTier',
+  'workspaceStrategy',
+  'ttlMinutes',
+  'force',
+  'allowDuplicate',
+  'autoDonePolicy',
+  'engine',
+  'acpProviderId',
+  'acpModeId',
+  'modelSelection',
+  'roleId',
+  'behavior',
+  'stage',
+  'statusId',
+  'scheduleId',
+  'loopId',
+  'routineId',
+  'artifactId',
+])
+
+const COS_FORBIDDEN_OVERRIDE_FIELD_SET = new Set(COS_FORBIDDEN_OVERRIDE_FIELDS)
+
+export function parseSelectedActionIds(raw, actions = []) {
+  if (raw === undefined || raw === null) return null
+  if (!Array.isArray(raw)) {
+    throw new CosHttpError('selectedActionIds must be an array of action IDs', 400, 'invalid_selected_actions')
+  }
+  const validIds = new Set(
+    (Array.isArray(actions) ? actions : [])
+      .map(a => (typeof a?.id === 'string' ? a.id.trim() : ''))
+      .filter(Boolean),
+  )
+  const out = []
+  const seen = new Set()
+  for (const entry of raw) {
+    if (typeof entry !== 'string' || !entry.trim()) {
+      throw new CosHttpError('selectedActionIds entries must be non-empty strings', 400, 'invalid_selected_actions')
+    }
+    const id = entry.trim()
+    if (!validIds.has(id)) {
+      throw new CosHttpError(`Unknown action id "${id}" in selectedActionIds`, 400, 'invalid_selected_actions', { actionId: id })
+    }
+    if (!seen.has(id)) {
+      seen.add(id)
+      out.push(id)
+    }
+  }
+  return out
+}
+
+export function parseDecisionActionOverrides(raw, actions = [], allowedEditableFields = null) {
+  if (raw === undefined || raw === null) return {}
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new CosHttpError('actionOverrides must be a plain object keyed by action id', 400, 'invalid_action_overrides')
+  }
+  const actionsById = new Map()
+  for (const act of Array.isArray(actions) ? actions : []) {
+    if (typeof act?.id === 'string' && act.id.trim()) actionsById.set(act.id.trim(), act)
+  }
+  const optionAllowed = Array.isArray(allowedEditableFields) && allowedEditableFields.length > 0
+    ? new Set(allowedEditableFields.filter(f => COS_DECISION_EDITABLE_FIELD_SET.has(f)))
+    : COS_DECISION_EDITABLE_FIELD_SET
+  const clean = {}
+  for (const [rawActionId, patch] of Object.entries(raw)) {
+    const actionId = typeof rawActionId === 'string' ? rawActionId.trim() : ''
+    if (!actionId || !actionsById.has(actionId)) {
+      throw new CosHttpError(`Unknown action id "${actionId}" in actionOverrides`, 400, 'invalid_override_target', { actionId })
+    }
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw new CosHttpError(`actionOverrides["${actionId}"] must be a plain object`, 400, 'invalid_action_overrides', { actionId })
+    }
+    const nextPatch = {}
+    for (const [field, value] of Object.entries(patch)) {
+      if (COS_FORBIDDEN_OVERRIDE_FIELD_SET.has(field) || !COS_DECISION_EDITABLE_FIELD_SET.has(field)) {
+        throw new CosHttpError(
+          `Field "${field}" cannot be overridden on decision actions`,
+          400,
+          'forbidden_override_field',
+          { actionId, field, allowedFields: [...COS_DECISION_EDITABLE_FIELDS] },
+        )
+      }
+      if (!optionAllowed.has(field)) {
+        throw new CosHttpError(
+          `Field "${field}" is not editable for this decision option`,
+          400,
+          'forbidden_override_field',
+          { actionId, field, allowedFields: [...optionAllowed] },
+        )
+      }
+      if (value === undefined) continue
+      if (field === 'title') {
+        if (typeof value !== 'string') {
+          throw new CosHttpError('title override must be a string', 400, 'invalid_override_value', { actionId, field })
+        }
+        const trimmed = cleanSingleLine(value, 180)
+        if (!trimmed) {
+          throw new CosHttpError('title override cannot be empty', 400, 'invalid_override_value', { actionId, field })
+        }
+        nextPatch.title = trimmed
+      } else if (field === 'brief') {
+        if (typeof value !== 'string') {
+          throw new CosHttpError('brief override must be a string', 400, 'invalid_override_value', { actionId, field })
+        }
+        const trimmed = value.trim()
+        if (!trimmed || trimmed.length > 4000) {
+          throw new CosHttpError('brief override must be 1..4000 characters', 400, 'invalid_override_value', { actionId, field })
+        }
+        nextPatch.brief = trimmed
+      } else if (field === 'message') {
+        if (typeof value !== 'string') {
+          throw new CosHttpError('message override must be a string', 400, 'invalid_override_value', { actionId, field })
+        }
+        const trimmed = value.trim()
+        if (!trimmed || trimmed.length > 4000) {
+          throw new CosHttpError('message override must be 1..4000 characters', 400, 'invalid_override_value', { actionId, field })
+        }
+        nextPatch.message = trimmed
+      } else if (field === 'workerTier') {
+        if (value === null || value === '') continue
+        const parsedTier = parseWorkerTier(value)
+        if (!parsedTier.ok) {
+          throw new CosHttpError(parsedTier.error || 'Invalid workerTier override', 400, 'invalid_override_value', { actionId, field })
+        }
+        if (parsedTier.workerTier) nextPatch.workerTier = parsedTier.workerTier
+      }
+    }
+    if (Object.keys(nextPatch).length > 0) clean[actionId] = nextPatch
+  }
+  return clean
+}
+
+export function applyCosActionOverrides(item, override) {
+  if (!item || typeof item !== 'object' || !override || typeof override !== 'object') return item
+  const next = { ...item }
+  if (typeof override.title === 'string' && override.title) next.title = override.title
+  if (typeof override.brief === 'string' && override.brief) next.brief = override.brief
+  if (typeof override.message === 'string' && override.message) next.message = override.message
+  if (typeof override.workerTier === 'string' && override.workerTier) next.workerTier = override.workerTier
+  return next
+}
 
 export function parseModelSelectionInput(raw, fieldName = 'modelSelection') {
   if (raw === undefined) return undefined

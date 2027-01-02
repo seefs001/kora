@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { access, mkdir, readFile } from 'node:fs/promises'
-import { isAbsolute, join, resolve as resolvePath } from 'node:path'
+import { dirname, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { promisify } from 'node:util'
 import {
   detectWritePathsConflict,
@@ -67,6 +68,103 @@ import { prepareDaemonDispatch, removeRemoteWorktree, signExecutionPolicyEnvelop
 const execFileAsync = promisify(execFile)
 
 const PENDING_DISPATCH_UNKNOWN_TTL_MS = 10 * 60 * 1000
+
+function staticWritePathPrefixes(rawPath) {
+  if (typeof rawPath !== 'string') return []
+  const cleaned = rawPath.trim().replaceAll('\\', '/').replace(/^\.\//, '')
+  if (!cleaned || cleaned === '.' || cleaned === '*' || cleaned === '**') return []
+  const parts = cleaned.split('/').filter(Boolean)
+  const staticParts = []
+  for (const part of parts) {
+    if (/[*?[\]{}]/.test(part)) break
+    staticParts.push(part)
+  }
+  const prefixes = []
+  for (let len = staticParts.length; len >= 1; len -= 1) {
+    prefixes.push(staticParts.slice(0, len).join('/'))
+  }
+  return prefixes
+}
+
+export function collectFallbackRepoCandidates({
+  boardState = null,
+  targetDesk = null,
+  writePaths = [],
+  explicitCwd = null,
+  briefText = '',
+} = {}) {
+  const candidates = []
+  const seen = new Set()
+  const exclude = typeof explicitCwd === 'string' && explicitCwd.trim() && isAbsolute(explicitCwd)
+    ? resolvePath(explicitCwd)
+    : null
+  const push = dir => {
+    if (typeof dir !== 'string' || !dir.trim() || !isAbsolute(dir)) return
+    const resolved = resolvePath(dir)
+    if ((exclude && resolved === exclude) || seen.has(resolved) || !existsSync(resolved)) return
+    seen.add(resolved)
+    candidates.push(resolved)
+  }
+
+  const projects = Array.isArray(boardState?.projects) ? boardState.projects : []
+  const deskProjectIds = new Set([
+    ...(Array.isArray(targetDesk?.projectIds) ? targetDesk.projectIds : []),
+    ...(targetDesk?.defaultProjectId ? [targetDesk.defaultProjectId] : []),
+  ])
+  const relWritePaths = []
+  const absWritePaths = []
+  for (const wp of Array.isArray(writePaths) ? writePaths : []) {
+    if (typeof wp !== 'string' || !wp.trim()) continue
+    if (isAbsolute(wp.trim())) absWritePaths.push(wp.trim())
+    else relWritePaths.push(wp.trim())
+  }
+
+  // 1. Registered projects matching writePaths static prefixes (desk-scoped first, then all projects)
+  const orderedProjects = [
+    ...projects.filter(p => p?.id && deskProjectIds.has(p.id)),
+    ...projects.filter(p => !p?.id || !deskProjectIds.has(p.id)),
+  ]
+  if (relWritePaths.length > 0) {
+    for (const proj of orderedProjects) {
+      if (!proj?.cwd || !isAbsolute(proj.cwd) || !existsSync(proj.cwd)) continue
+      const matched = relWritePaths.some(wp =>
+        staticWritePathPrefixes(wp).some(prefix => existsSync(join(proj.cwd, prefix))),
+      )
+      if (matched) push(proj.cwd)
+    }
+  }
+
+  // 2. Absolute writePaths (nearest existing parent directory)
+  for (const wp of absWritePaths) {
+    let cur = wp.replace(/\/[*?[\]{}].*$/, '')
+    for (let depth = 0; depth < 6 && cur && cur !== '/'; depth += 1) {
+      if (existsSync(cur)) {
+        push(cur)
+        break
+      }
+      cur = dirname(cur)
+    }
+  }
+
+  // 3. Registered project cwds explicitly referenced in task brief/description
+  if (typeof briefText === 'string' && briefText.trim()) {
+    for (const proj of orderedProjects) {
+      if (!proj?.cwd || !isAbsolute(proj.cwd)) continue
+      if (briefText.includes(proj.cwd)) push(proj.cwd)
+    }
+  }
+
+  // 4. Desk defaultProjectId cwd, then other desk-scoped project cwds
+  if (targetDesk?.defaultProjectId) {
+    const defProj = projects.find(p => p?.id === targetDesk.defaultProjectId)
+    if (defProj?.cwd) push(defProj.cwd)
+  }
+  for (const proj of projects) {
+    if (proj?.id && deskProjectIds.has(proj.id) && proj.cwd) push(proj.cwd)
+  }
+
+  return candidates
+}
 
 function sessionHasDispatchEvent(events, dispatchId) {
   if (!Array.isArray(events) || !dispatchId) return false
@@ -1612,12 +1710,39 @@ export function registerCosDispatch(cosRt) {
               throw new Error('Task binding changed while reading the board projection')
             }
           }
-          const baselineGit = await probeWorkerGitFact(cwd, null, actualExecutionTarget, {
+          let baselineGit = await probeWorkerGitFact(cwd, null, actualExecutionTarget, {
             ctx,
             machineId: plannedDaemonMachineId,
             targetHost: actualTargetHost,
             policyEnvelope: signedPolicy?.envelope ?? null,
           }).catch(() => null)
+          let resolvedRepoCwd = null
+          const shouldResolveFallbackRepo = !plannedDaemonMachineId
+            && !baselineGit?.available
+            && (baselineGit?.reason === 'not_git_repo' || !cwd)
+            && (Boolean(activeChainGrant) || (Array.isArray(writePaths) && writePaths.length > 0))
+          if (shouldResolveFallbackRepo) {
+            const candidates = collectFallbackRepoCandidates({
+              boardState: live ?? boardState,
+              targetDesk,
+              writePaths,
+              explicitCwd: cwd,
+              briefText: [current?.task?.title, current?.task?.description, opts.prompt, opts.brief].filter(Boolean).join('\n'),
+            })
+            for (const cand of candidates.slice(0, 6)) {
+              const probed = await probeWorkerGitFact(cand, null, actualExecutionTarget, {
+                ctx,
+                machineId: plannedDaemonMachineId,
+                targetHost: actualTargetHost,
+                policyEnvelope: signedPolicy?.envelope ?? null,
+              }).catch(() => null)
+              if (probed?.available) {
+                baselineGit = probed
+                resolvedRepoCwd = cand
+                break
+              }
+            }
+          }
           const effectiveAllowedBranch = allowedBranch || (effectiveGrantTier === 'edit_commit_push' && useWorktree ? branchName : null)
           const normalizedBudget = normalizeLeaseBudget(opts.budget ?? activeChainGrant?.stepSpecs?.[effectiveTaskId]?.budget ?? null)
           const allowTestEdits = typeof opts.allowTestEdits === 'boolean'
@@ -1659,6 +1784,7 @@ export function registerCosDispatch(cosRt) {
             autoDonePolicy: effectiveAutoDonePolicy,
             ...(activeChainGrant ? { chainId: activeChainGrant.chainId } : {}),
             ...(isSharedChainWorktree && sharedChainWorktree?.path ? { sharedWorktreePath: sharedChainWorktree.path } : {}),
+            ...(resolvedRepoCwd ? { repoCwd: resolvedRepoCwd } : {}),
             ...(baselineGit?.available && baselineGit.headSha ? { baseHeadSha: baselineGit.headSha } : {}),
             ...(baselineGit?.available && baselineGit.branch ? { baseBranch: baselineGit.branch } : {}),
             ...(baselineGit?.available && baselineGit.dirty === true ? { baseDirty: true } : {}),
@@ -1698,6 +1824,7 @@ export function registerCosDispatch(cosRt) {
               dispatchId,
               sessionId: sid,
               identifier: current.identifier,
+              ...(resolvedRepoCwd ? { repoCwd: resolvedRepoCwd } : {}),
               ...(baselineGit?.available && baselineGit.headSha ? { baseHeadSha: baselineGit.headSha } : {}),
               ...(baselineGit?.available && baselineGit.dirtyFingerprint ? { baseDirtyFingerprint: baselineGit.dirtyFingerprint } : {}),
               ...(baselineGit?.available && baselineGit.dirtyFileDigests ? { baseDirtyFileDigests: baselineGit.dirtyFileDigests } : {}),
