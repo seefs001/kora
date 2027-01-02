@@ -1677,7 +1677,7 @@ describe('SessionStore', () => {
     ])
   })
 
-  it('runs internal dispatch validation on one frozen candidate before commit and resets after a veto', async () => {
+  it('runs before-append admission on one frozen candidate before commit and resets after a rejection', async () => {
     const ctx = new Context()
     onTestFinished(async () => { await ctx.fiber.dispose() })
     await ctx.use(SessionStore)
@@ -1686,9 +1686,8 @@ describe('SessionStore', () => {
     const validations: Array<{ event: SessionEvent; logLength: number; frozen: boolean }> = []
     const observed: SessionEvent[] = []
     let reject = true
-    ctx.on('internal/dispatch', (_mode, name, args) => {
-      if (name !== 'session/event') return
-      const [observedSession, event] = args as [Session, SessionEvent]
+    const rejection = new Error('reject first candidate')
+    ctx.on('session/before-append', (observedSession, event) => {
       validations.push({
         event,
         logLength: observedSession.snapshotEvents().length,
@@ -1696,16 +1695,18 @@ describe('SessionStore', () => {
       })
       if (reject) {
         reject = false
-        throw new Error('reject first candidate')
+        return rejection
       }
     })
     ctx.on('session/event', (_observedSession, event) => { observed.push(event) })
 
-    expect(() => session.append('turn/start', {
-      turn: 1,
-    })).toThrow(expect.objectContaining({
-      errors: expect.arrayContaining([expect.objectContaining({ message: expect.stringContaining('reject first candidate') })]),
-    }))
+    let caught: unknown
+    try {
+      session.append('turn/start', { turn: 1 })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBe(rejection)
     expect(session.snapshotEvents()).toEqual([])
     expect(observed).toEqual([])
 
@@ -1722,7 +1723,89 @@ describe('SessionStore', () => {
     expect(observed).toEqual([appended])
   })
 
-  it('does not publish a surface transition rejected by internal dispatch', async () => {
+  it('stops at the first before-append rejection and does not run later listeners', async () => {
+    const ctx = new Context()
+    onTestFinished(async () => { await ctx.fiber.dispose() })
+    await ctx.use(SessionStore)
+    await ctx.use(MemorySessionDataService)
+    const session = (await fixtureLive(ctx, brandString<SessionId>('first-rejection')))
+    const calls: string[] = []
+    const first = new Error('first rejection')
+    ctx.on('session/before-append', () => {
+      calls.push('first')
+      return first
+    })
+    ctx.on('session/before-append', () => {
+      calls.push('second')
+      return new Error('second rejection')
+    })
+
+    let caught: unknown
+    try {
+      session.append('turn/start', { turn: 1 })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBe(first)
+    expect(calls).toEqual(['first'])
+    expect(session.seq).toBe(0)
+  })
+
+  it('propagates an unexpected before-append throw unchanged and permits a later append', async () => {
+    const ctx = new Context()
+    onTestFinished(async () => { await ctx.fiber.dispose() })
+    await ctx.use(SessionStore)
+    await ctx.use(MemorySessionDataService)
+    const session = (await fixtureLive(ctx, brandString<SessionId>('listener-defect')))
+    const thrown = { defect: 'unexpected before-append throw' }
+    const stop = ctx.on('session/before-append', () => { throw thrown })
+
+    let caught: unknown
+    try {
+      session.append('turn/start', { turn: 1 })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBe(thrown)
+    expect(session.seq).toBe(0)
+
+    stop()
+    session.append('turn/start', { turn: 1 })
+    expect(session.seq).toBe(1)
+  })
+
+  it('rejects a reentrant before-append append and defers detach through publication', async () => {
+    const ctx = new Context()
+    onTestFinished(async () => { await ctx.fiber.dispose() })
+    await ctx.use(SessionStore)
+    await ctx.use(MemorySessionDataService)
+    const session = (await fixturePrepared(ctx, brandString<SessionId>('before-append-detach')))
+    const detach = ctx.sessions.enter(session)
+    ctx.sessions.announce(session)
+    const order: string[] = []
+    let reentrantFailure: string | undefined
+    ctx.on('session/before-append', (current, event) => {
+      if (event.type !== 'turn/start') return
+      try {
+        current.append('step/start', { turn: 1, step: 1 })
+      } catch (error) {
+        reentrantFailure = error instanceof Error ? error.message : String(error)
+      }
+      detach()
+      order.push('admit')
+    })
+    ctx.on('session/event', (current) => { order.push(`event:${current.seq}`) })
+    ctx.on('session/disposed', (current) => { order.push(`disposed:${current.id}`) })
+
+    session.append('turn/start', { turn: 1 })
+
+    expect(reentrantFailure).toBe('session append cannot reenter while another append is being published')
+    expect(order).toEqual(['admit', 'event:1', `disposed:${session.id}`])
+    expect(session.seq).toBe(1)
+    expect(ctx.sessions.get(session.id)).toBeUndefined()
+  })
+
+  it('does not publish a surface transition rejected by before-append', async () => {
     const ctx = new Context()
     onTestFinished(async () => { await ctx.fiber.dispose() })
     await ctx.use(SessionStore)
@@ -1736,10 +1819,10 @@ describe('SessionStore', () => {
     }), { surfaceOp: 'append' })
     const surface = session.surface
     let reject = true
-    ctx.on('internal/dispatch', (_mode, name) => {
-      if (name === 'session/event' && reject) {
+    ctx.on('session/before-append', (_current, event) => {
+      if (event.type === 'user/message' && reject) {
         reject = false
-        throw new Error('reject surface candidate')
+        return new Error('reject surface candidate')
       }
     })
 
@@ -1749,9 +1832,7 @@ describe('SessionStore', () => {
     }), {
       surfaceOp: { op: 'replace', startSeq: SessionSeq(2), endSeq: SessionSeq(2) },
       sourceEventSeqs: [SessionSeq(2)],
-    })).toThrow(expect.objectContaining({
-      errors: expect.arrayContaining([expect.objectContaining({ message: expect.stringContaining('reject surface candidate') })]),
-    }))
+    })).toThrow('reject surface candidate')
     expect(session.snapshotEvents()).toHaveLength(3)
     expect(surface.nodes).toEqual([2])
     expect(surface.replaceGeneration).toBe(0)

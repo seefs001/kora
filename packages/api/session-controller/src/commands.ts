@@ -331,15 +331,16 @@ export class SessionCommandController {
           ...(composition.agentPreset === undefined ? {} : { agentPreset: composition.agentPreset }),
         },
       })
-      const forked = await agents.createFromData(child, {
+      // A fork publishes its Session before the Agent is retained, so claim the id first: a deletion that arrives
+      // in between then waits for this creation instead of skipping it.
+      await this.agents.inOrder(childId, async () => this.agents.retain(await agents.createFromData(child, {
         agentOptions,
         setup: async (agentCtx, agent) => {
           await chosen.beforePresetMount?.(agentCtx, agent)
           await composition.setup(agentCtx, agent)
           await chosen.afterPresetMount?.(agentCtx, agent)
         },
-      })
-      if (owner === 'session') this.agents.trackAgentHandle(forked)
+      })))
     } catch (error) {
       const message = `failed to fork session "${sessionId}": ${String(error)}`
       if (owner === 'host') throw new RemoteError('gateway/internal', message, {})

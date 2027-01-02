@@ -70,7 +70,11 @@ const OMISSION_ICON = <IconEllipsisOutlineRegular size={14} />
 /** The omission row reveals sub-calls through its own button; its row is not a disclosure. */
 function noToggle(): void {}
 
-type SubCallListProps = Pick<ToolTreeProps, 'renderSlot' | 'cwd' | 'openFile' | 'inspectCall' | 'loadImage' | 'useDisclosure' | 't'> & {
+/** What every branch of the call tree forwards to the rows it renders. */
+type BranchProps = Pick<ToolTreeProps,
+  'renderSlot' | 'renderFactorySlot' | 'cwd' | 'openFile' | 'inspectCall' | 'loadImage' | 'useDisclosure' | 't'>
+
+type SubCallListProps = BranchProps & {
   renderFallback: (owner: ToolCallOwnerProps) => ReactNode
   subCalls: readonly ToolCallBlock[]
   home?: string | undefined
@@ -153,7 +157,7 @@ function SubCallList({ subCalls, t, toolHighlights, highlightRevision, ...branch
   )
 }
 
-type ProgramCallBranchProps = Pick<ToolTreeProps, 'useDisclosure' | 't'> & {
+type ProgramCallBranchProps = Pick<ToolTreeProps, 'useDisclosure' | 'loadImage' | 'renderFactorySlot' | 't'> & {
   /** Wire name of the program tool. */
   toolName: string
   block: ToolCallBlock
@@ -174,7 +178,7 @@ type ProgramCallBranchProps = Pick<ToolTreeProps, 'useDisclosure' | 't'> & {
  * @returns The program call's row.
  */
 const ProgramCallBranch = memo(function ProgramCallBranch({
-  toolName, block, highlights, useDisclosure, t, programCallsOpen, annotations, children,
+  toolName, block, highlights, useDisclosure, loadImage, renderFactorySlot, t, programCallsOpen, annotations, children,
 }: ProgramCallBranchProps) {
   // The reader's own choice persists underneath, so leaving Verbose restores rows the reader opened.
   const { expanded: opened, toggle } = useDisclosure()
@@ -188,6 +192,8 @@ const ProgramCallBranch = memo(function ProgramCallBranch({
         expanded={expanded}
         collapsible={!programCallsOpen}
         onToggle={toggle}
+        loadImage={loadImage}
+        renderFactorySlot={renderFactorySlot}
         t={t}
       >
         {children}
@@ -198,9 +204,9 @@ const ProgramCallBranch = memo(function ProgramCallBranch({
 
 /** One call's rows: its dispatched view and its sub-calls, under a header row when the call runs a program. */
 const ToolCallBranch = memo(function ToolCallBranch({
-  renderSlot, block, cwd, home, openFile, renderFallback, inspectCall, loadImage, useDisclosure, t, programCallsOpen,
+  renderSlot, renderFactorySlot, block, cwd, home, openFile, renderFallback, inspectCall, loadImage, useDisclosure, t, programCallsOpen,
   toolHighlights, highlightRevision,
-}: Pick<ToolTreeProps, 'renderSlot' | 'cwd' | 'openFile' | 'inspectCall' | 'loadImage' | 'useDisclosure' | 't'> & {
+}: BranchProps & {
   renderFallback: (owner: ToolCallOwnerProps) => ReactNode
   block: ToolCallBlock
   home?: string | undefined
@@ -236,6 +242,7 @@ const ToolCallBranch = memo(function ToolCallBranch({
   const subCallRows = block.subCalls.length > 0 ? (
     <SubCallList
       renderSlot={renderSlot}
+      renderFactorySlot={renderFactorySlot}
       subCalls={block.subCalls}
       cwd={cwd}
       home={home}
@@ -262,6 +269,8 @@ const ToolCallBranch = memo(function ToolCallBranch({
           block={block}
           highlights={programHighlights}
           useDisclosure={useDisclosure}
+          loadImage={loadImage}
+          renderFactorySlot={renderFactorySlot}
           t={t}
           programCallsOpen={programCallsOpen}
           annotations={annotations}
@@ -292,8 +301,8 @@ const ToolCallBranch = memo(function ToolCallBranch({
  * @returns the Tool call tree.
  */
 export function ToolCallTree({
-  renderSlot, node, cwd, openFile, inspectCall, loadImage, useDisclosure, usePresentation, useHostInfo, t, useContextMenu,
-  sessionId, resolveFilePath, resolveFileHost, getToolHighlights,
+  renderSlot, renderFactorySlot, node, cwd, openFile, inspectCall, loadImage, useDisclosure, usePresentation, useHostInfo, t,
+  useContextMenu, sessionId, resolveFilePath, resolveFileHost, getToolHighlights,
 }: ToolTreeProps) {
   const { getTriggerProps } = useContextMenu()
   const getFileTriggerProps = useCallback((path: string) =>
@@ -316,6 +325,7 @@ export function ToolCallTree({
   return (
     <ToolCallBranch
       renderSlot={renderSlot}
+      renderFactorySlot={renderFactorySlot}
       block={node.data.root}
       cwd={cwd}
       home={home}

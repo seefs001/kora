@@ -313,7 +313,7 @@
       name: '@deepseek-ai/dsh-client-ui-sidebar-right'
 
 
-    # Reusable read-only CodeMirror code viewer Factory (`code.viewer`), consumed
+    # Reusable CodeMirror code viewer Factory (`code.viewer`), consumed
     # by document previews and other surfaces.
     - id: ui-code-viewer
       name: '@deepseek-ai/dsh-client-ui-code-viewer'
