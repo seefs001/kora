@@ -505,7 +505,7 @@ function cursorCatalogFixture() {
   }
 }
 
-test('listModels auto-shows advertised models, honors hiddenModels, and resolves legacy bracketed IDs', async () => {
+test('listModels hides CLI default and empty groups, emits compact active-value badges, and resolves legacy default/bracketed IDs', async () => {
   const h = createHarness()
   const advertised = advertisedModels(null, { promptCapabilities: { image: true } }, cursorCatalogFixture())
   h.manager.store.providers.set('cursor', {
@@ -515,15 +515,31 @@ test('listModels auto-shows advertised models, honors hiddenModels, and resolves
     hiddenModels: ['composer-2'],
     advertised: { models: advertised },
   })
+  h.manager.store.providers.set('empty-cli', {
+    id: 'empty-cli',
+    label: 'Empty CLI',
+    models: [],
+    hiddenModels: [],
+    advertised: { models: [] },
+  })
   await h.native.initialize()
 
   const listed = await h.native.listModels('acp-cursor')
-  assert.deepEqual(listed.map(item => item.id), ['default', 'auto', 'claude-opus-5'])
+  assert.deepEqual(listed.map(item => item.id), ['auto', 'claude-opus-5'])
+  assert.deepEqual(await h.native.listModels('acp-empty-cli'), [])
 
   const opus = listed.find(item => item.id === 'claude-opus-5')
   assert.equal(opus.context?.contextWindow, 300_000)
-  assert.equal(opus.badge?.text, 'ACP · 300K/1M · Fast · image')
+  assert.equal(opus.badge?.text, '300K · IMG')
+  assert.match(opus.description, /300K\/1M/)
+  assert.match(opus.description, /Supports Fast mode/)
   assert.deepEqual(opus.reasoning?.efforts.map(item => item.id), ['off', 'low', 'high', 'max'])
+
+  const legacyDefault = await h.native.resolveModel('acp-cursor', 'default')
+  assert.equal(legacyDefault.id, 'auto')
+
+  const emptyDefault = await h.native.resolveModel('acp-empty-cli', 'default')
+  assert.equal(emptyDefault.id, 'default')
 
   const hiddenResolved = await h.native.resolveModel('acp-cursor', 'composer-2')
   assert.equal(hiddenResolved.id, 'composer-2')

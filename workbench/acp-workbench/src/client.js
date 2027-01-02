@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const {
-      Button, DisclosureRow, JsonBlock, Menu, Modal, RiskConfirmation, Tooltip,
+      Button, DisclosureRow, JsonBlock, Menu, Modal, RiskConfirmation, Tag, Tooltip,
       IconChevronDownOutlineRegular, IconClockOutlineRegular,
     } = require('@deepseek-ai/dsh-client-ui-primitives')
     const NS = 'acp-workbench'
@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
       waitHourMin: "{h}h {m}m", bgTasks: "ACP background tasks", bgTaskKindCommand: "Command", bgTaskKindDaemon: "Daemon", bgTaskKindSubagent: "Subagent",
       bgTaskKindSchedule: "Schedule", bgTaskKindWorkflow: "Workflow", bgTaskKindMcp: "MCP tool", bgTaskKindTask: "Task", bgTaskStopping: "Stopping",
       bgTaskDetached: "Detached", bgTaskSubStep: "Step: {step}", tabApproval: "Approval", tabPlanReview: "Plan review", tabQuestion: "Answer",
-      tabMixed: "Action needed",
+      tabMixed: "Action needed", modelFast: "Fast", modelImageBadge: "Image input",
     }
     const zh = {
       "call.cancelled": "已取消", panel: "ACP 工作台", retryPage: "重试加载此页", connectingFeed: "正在连接…", live: "实时", offline: "正在重连…", cliCommandGroup: "CLI · {name}",
@@ -37,7 +37,7 @@ window.__ModuleLoader__.load({
       stopMaxTurnRequests: "已达到单轮步骤上限", stopRefusal: "Agent 拒绝继续执行", stopCancelled: "未完成即已停止", waitSec: "{s}秒", waitMinSec: "{m}分{s}秒",
       waitHourMin: "{h}小时{m}分", bgTasks: "ACP 后台任务", bgTaskKindCommand: "命令", bgTaskKindDaemon: "守护进程", bgTaskKindSubagent: "子智能体", bgTaskKindSchedule: "定时任务",
       bgTaskKindWorkflow: "工作流", bgTaskKindMcp: "MCP 工具", bgTaskKindTask: "后台任务", bgTaskStopping: "正在停止", bgTaskDetached: "已转后台", bgTaskSubStep: "当前步骤：{step}",
-      tabApproval: "待审批", tabPlanReview: "计划待审", tabQuestion: "待回答", tabMixed: "待处理",
+      tabApproval: "待审批", tabPlanReview: "计划待审", tabQuestion: "待回答", tabMixed: "待处理", modelFast: "Fast", modelImageBadge: "支持图片输入",
     }
 
     const ACTIVE_RUN = new Set(['preparing', 'running', 'waiting', 'canceling'])
@@ -1537,6 +1537,79 @@ window.__ModuleLoader__.load({
           return () => document.removeEventListener('click', onLocalFileLinkClick)
         }, 'acp-workbench: local file links')
 
+        function ModelFastBolt() {
+          return h('svg', { viewBox: '0 0 16 16', width: 12, height: 12, 'aria-hidden': true },
+            h('path', {
+              d: 'M9.2 1.5 3.5 9h4l-.8 5.5L12.5 7h-4z',
+              fill: 'currentColor', stroke: 'currentColor', strokeWidth: 1.1, strokeLinejoin: 'round',
+            }))
+        }
+
+        function ModelImageGlyph() {
+          return h('svg', { viewBox: '0 0 16 16', width: 12, height: 12, fill: 'none', stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+            h('rect', { x: 2, y: 2.75, width: 12, height: 10.5, rx: 1.8 }),
+            h('circle', { cx: 5.5, cy: 6, r: 1, fill: 'currentColor', stroke: 'none' }),
+            h('path', { d: 'M3.2 11.4 6.6 8l2.5 2.4 1.8-1.7 1.9 2.7' }))
+        }
+
+        function resolveLocalizedBadgeText(text) {
+          if (typeof text === 'string') return text
+          if (!text || typeof text !== 'object') return ''
+          const rawLocale = typeof ctx.i18n?.locale === 'string' ? ctx.i18n.locale : (typeof document !== 'undefined' ? document.documentElement?.lang : '')
+          const lang = String(rawLocale || '').toLowerCase()
+          if (lang && typeof text[lang] === 'string') return text[lang]
+          const base = lang.split('-')[0]
+          if (base && typeof text[base] === 'string') return text[base]
+          if (typeof text.en === 'string') return text.en
+          const first = Object.values(text).find(value => typeof value === 'string' && value)
+          return first || ''
+        }
+
+        function AcpModelLabel({ provider, model, placement, t }) {
+          const badgeText = model?.badge ? resolveLocalizedBadgeText(model.badge.text) : ''
+          if (!provider?.id?.startsWith('acp-')) {
+            if (!model?.badge || !badgeText) return h('span', { className: 'aw-ms-name' }, model?.name ?? '')
+            if (placement === 'trigger') {
+              return h('span', { className: 'aw-ms-row-inline' },
+                h('span', { className: 'aw-ms-badges' }, h(Tag, { className: 'aw-ms-chip', tone: model.badge.tone }, badgeText)),
+                ' ',
+                h('span', { className: 'aw-ms-name' }, model.name))
+            }
+            return h('span', { className: placement === 'option' ? 'aw-ms-row' : 'aw-ms-row-inline' },
+              h('span', { className: 'aw-ms-name' }, model.name),
+              ' ',
+              h('span', { className: 'aw-ms-badges' }, h(Tag, { className: 'aw-ms-chip', tone: model.badge.tone }, badgeText)))
+          }
+          if (placement !== 'option') {
+            return h('span', { className: 'aw-ms-name' }, model?.name ?? '')
+          }
+          const tokens = badgeText ? badgeText.split(/s*·s*/u).map(part => part.trim()).filter(Boolean) : EMPTY
+          let contextToken = null
+          let hasFast = false
+          let hasImage = false
+          const extraTokens = []
+          for (const token of tokens) {
+            if (/^acp$/iu.test(token)) continue
+            if (!contextToken && /^d+(?:.d+)?[km]$/iu.test(token)) { contextToken = token.toUpperCase(); continue }
+            if (token === '⚡' || /^fast$/iu.test(token)) { hasFast = true; continue }
+            if (/^(?:img|image)$/iu.test(token)) { hasImage = true; continue }
+            extraTokens.push(token)
+          }
+          if (!contextToken && !hasFast && !hasImage && !extraTokens.length) {
+            return h('span', { className: 'aw-ms-name' }, model?.name ?? '')
+          }
+          const fastLabel = typeof t === 'function' ? t('modelFast') : 'Fast'
+          const imageLabel = typeof t === 'function' ? t('modelImageBadge') : 'Image input'
+          return h('span', { className: 'aw-ms-row' },
+            h('span', { className: 'aw-ms-name' }, model?.name ?? ''),
+            h('span', { className: 'aw-ms-badges' },
+              contextToken ? h('span', { className: 'aw-ms-chip', 'data-model-badge-priority': 'context' }, h(Tag, { tone: 'neutral' }, contextToken)) : null,
+              hasFast ? h('span', { className: 'aw-ms-icon-chip aw-ms-fast', 'data-model-badge-priority': 'fast', 'aria-label': fastLabel, title: fastLabel }, h(ModelFastBolt)) : null,
+              ...extraTokens.map(tok => h('span', { key: tok, className: 'aw-ms-chip' }, h(Tag, { tone: 'neutral' }, tok))),
+              hasImage ? h('span', { className: 'aw-ms-icon-chip aw-ms-img', 'data-model-badge-priority': 'image', 'aria-label': imageLabel, title: imageLabel }, h(ModelImageGlyph)) : null))
+        }
+
+        ctx.slots.inject('conversation.input.model.label', () => ctx.slots.register({ name: 'conversation.input.model.label', locale: NS }, AcpModelLabel))
         ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({ name: 'conversation.input.model.options', id: 'acp-settings', order: 40 }, LazyCliMenuOption))
         ctx.slots.inject('conversation.input.overlay', () => ctx.slots.register({ name: 'conversation.input.overlay', id: 'acp-settings', order: 40 }, LazyCliSettingsOverlay))
         ctx.slots.inject('conversation.input.left', () => ctx.slots.register({ name: 'conversation.input.left', id: 'acp-permission-guard', order: -100 }, NativePermissionGuard))
@@ -1962,7 +2035,16 @@ window.__ModuleLoader__.load({
 /* The host meter is a dock sibling, not a slot entry. Leave an open native details panel anchored until it closes. */[data-composer-dock]:has(.aw-ctx-root)>span[style*="--dsh-context-"]:not(:has(button[aria-expanded=true])),[data-composer-dock]:has(>span[style*="--dsh-context-"] button[aria-expanded=true]) .aw-ctx-root{display:none}
 .aw-acp-permission-guard{display:none!important}
 [data-acp-permission-hidden-row] [data-slot="conversation.input.permission"]{display:none!important}
-[data-acp-permission-hidden-row] [data-acp-perm-wrap-empty]{display:none}` },
+[data-acp-permission-hidden-row] [data-acp-perm-wrap-empty]{display:none}
+.aw-ms-row{display:flex;align-items:center;gap:6px;flex:1;min-width:0;width:100%}
+.aw-ms-row-inline{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:100%;vertical-align:baseline;white-space:nowrap}
+.aw-ms-name{display:block;flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.aw-ms-row-inline .aw-ms-name{flex:0 1 auto}
+.aw-ms-badges{display:inline-flex;align-items:center;gap:4px;flex:none}
+.aw-ms-chip{display:inline-flex;align-items:center;flex:none}
+.aw-ms-icon-chip{display:inline-flex;align-items:center;justify-content:center;flex:none;height:18px;padding:0 4px;border-radius:var(--dsw-radius-xs,4px);line-height:1}
+.aw-ms-fast{background:var(--dsw-alias-state-warn-tertiary);color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary))}
+.aw-ms-img{background:var(--dsw-alias-bg-module-platform,var(--dsw-alias-interactive-bg-hover));color:var(--dsw-alias-label-secondary)}` },
     },
   }),
 })

@@ -436,15 +436,21 @@ export function ModelSelect(
     provider: ModelLabelOwner['provider'], model: ModelLabelOwner['model'],
     placement: ModelLabelOwner['placement'], selected: boolean,
   ) => (
-    <span data-provider-id={provider.id} data-model-id={model.id}>
+    <span
+      className={clsx(css.labelHost, placement === 'option' && css.labelHostOption)}
+      data-provider-id={provider.id}
+      data-model-id={model.id}
+    >
       {renderSlot('conversation.input.model.label', {
         provider, model, placement, selected,
       }, {
-        fallback: model.badge === undefined ? model.name : (
-          <span className={css.badgedName}>
-            {placement === 'trigger' ? <><Tag className={css.badge} tone={model.badge.tone}>{resolveText(model.badge.text)}</Tag>{' '}</> : null}
+        fallback: model.badge === undefined ? (
+          <span className={css.modelNameText}>{model.name}</span>
+        ) : (
+          <span className={clsx(css.badgedName, placement === 'option' && css.badgedNameOption)}>
+            {placement === 'trigger' ? <><span className={css.badgeGroup}><Tag className={css.badge} tone={model.badge.tone}>{resolveText(model.badge.text)}</Tag></span>{' '}</> : null}
             <span className={css.badgedNameText}>{model.name}</span>
-            {placement === 'trigger' ? null : <>{' '}<Tag className={css.badge} tone={model.badge.tone}>{resolveText(model.badge.text)}</Tag></>}
+            {placement === 'trigger' ? null : <>{' '}<span className={css.badgeGroup}><Tag className={css.badge} tone={model.badge.tone}>{resolveText(model.badge.text)}</Tag></span></>}
           </span>
         ),
       })}
@@ -629,7 +635,7 @@ export function ModelSelect(
                               else itemRefs.current[index]?.focus()
                             }}
                             key={model.id}
-                            title={model.name}
+                            title={model.description ? `${model.name} — ${model.description}` : model.name}
                             disabled={busy}
                             onClick={() => { choose({ provider: group.id, model: model.id }) }}
                           >
@@ -677,7 +683,7 @@ export function ModelSelect(
                       onClick={() => { chooseEffort(level.effort) }}
                     >
                       <span className={css.optionCopy}>
-                        <span className={css.modelName}>{level.label}</span>
+                        <span className={css.modelName}><span className={css.modelNameText}>{level.label}</span></span>
                       </span>
                       <span className={css.check}>
                         {pending !== null && pending.provider === state.current?.provider

@@ -636,13 +636,14 @@ window.__ModuleLoader__.load({
         const controls = view.data?.controls
         const modeOptions = (controls?.modes?.options ?? EMPTY).map(item => localizeModeOption(item, tt))
         const composerMode = modeOptions.length > 1 || (controls?.options ?? EMPTY).some(option => option.category === 'mode' && option.type === 'select' && option.choices?.length > 1)
-        const draftEntries = !enabled && controls ? (controls.options ?? []).filter(option => !composerMode || option.category !== 'mode').map(option => option.type === 'boolean'
+        const composerHandledIds = new Set(['fast', 'context'])
+        const draftEntries = !enabled && controls ? (controls.options ?? []).filter(option => !composerHandledIds.has(option.id) && (!composerMode || option.category !== 'mode')).map(option => option.type === 'boolean'
             ? { id: `__draft_${option.id}`, label: option.name ?? option.id, description: option.description ?? '', category: option.category, kind: 'boolean', value: Boolean(controls.values?.[option.id]),
                 op: value => ({ action: 'native-set-option', dshSessionId: sessionId, route: controls.route, configId: option.id, value }) }
             : { id: `__draft_${option.id}`, label: option.name ?? option.id, description: option.description ?? '', category: option.category, kind: 'select', value: controls.values?.[option.id] ?? option.defaultValue ?? '',
                 options: (option.choices ?? []).map(item => ({ value: item.value, label: item.name ?? item.value, description: item.description ?? '' })),
                 op: value => ({ action: 'native-set-option', dshSessionId: sessionId, route: controls.route, configId: option.id, value }) }) : []
-        const entries = info ? configEntries(info, tt).filter(e => e.category !== 'model' && (!composerMode || e.category !== 'mode') && (e.category !== 'thought_level' || view.data.selected?.model === 'default')) : []
+        const entries = info ? configEntries(info, tt).filter(e => e.category !== 'model' && e.category !== 'thought_level' && !composerHandledIds.has(e.id) && (!composerMode || e.category !== 'mode')) : []
         const runConfigChange = async (entry, values) => {
           if (entry.category === 'mode') {
             const nextMode = values.modeId ?? values.value
@@ -880,7 +881,7 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'aw-tb-btn',
             'data-kind': kind || undefined,
-            'data-composer-auxiliary': kind === 'mode' ? undefined : '',
+            'data-composer-auxiliary': kind === 'mode' || kind === 'context' ? undefined : '',
             'data-tone': tone || undefined,
             'data-has-icon': icon ? 'true' : undefined,
             disabled,
@@ -978,25 +979,27 @@ window.__ModuleLoader__.load({
         const currentMode = modes ? (controls.mode ?? modes.options[0].value) : modeOpt ? (controls.values?.[modeOpt.id] ?? modeOpt.defaultValue ?? modeOpt.choices[0].value) : null
         const isPlanMode = typeof currentMode === 'string' && currentMode.toLowerCase() === 'plan'
 
-        const renderToggle = (opt, iconOnly) => {
+        const renderToggle = (opt, isFast) => {
           const pair = opt.type === 'select' ? booleanSelectPair(opt.choices) : null
           const rawValue = controls.values?.[opt.id] ?? opt.defaultValue
           const active = opt.type === 'boolean' ? Boolean(rawValue) : pair ? rawValue === pair.on : rawValue === 'true' || rawValue === 'on'
           const nextValue = opt.type === 'boolean' ? !active : pair ? (active ? pair.off : pair.on) : (active ? 'false' : 'true')
-          const name = opt.name || opt.id
+          const name = isFast ? tt('modelFast') : (opt.name || opt.id)
           const statusText = `${name}: ${tt(active ? 'onLabel' : 'offLabel')}`
           const tooltip = opt.description ? `${statusText} · ${opt.description}` : statusText
           const btn = h('button', {
             type: 'button',
-            className: iconOnly ? 'aw-tb-btn aw-tb-icon' : 'aw-tb-btn',
-            'data-composer-auxiliary': '',
+            className: isFast ? 'aw-tb-btn aw-tb-fast' : 'aw-tb-btn',
+            'data-composer-auxiliary': isFast ? undefined : '',
             disabled,
-            'data-active': active,
-            'data-tone': opt.id === 'fast' ? 'fast' : undefined,
+            'data-active': String(active),
+            'data-tone': isFast ? 'fast' : undefined,
             'aria-pressed': active,
             'aria-label': statusText,
             onClick: () => view.run({ action: 'native-set-option', dshSessionId: sessionId, route: controls.route, configId: opt.id, value: nextValue }),
-          }, iconOnly ? h(FastBolt, { on: active }) : h('span', null, name))
+          }, isFast
+            ? h(React.Fragment, null, h(FastBolt, { on: active }), h('span', { className: 'aw-tb-fast-label' }, name))
+            : h('span', null, name))
           return Tooltip ? h(Tooltip, { key: opt.id, label: tooltip, side: 'top', portal: true }, btn) : React.cloneElement(btn, { key: opt.id, title: tooltip })
         }
 
@@ -1008,7 +1011,6 @@ window.__ModuleLoader__.load({
           view.run(op)
         }
 
-        const secondary = [contextOpt, fastOpt, ...extraOptions].filter(Boolean)
         return h('div', { ref: toolbarRef, className: 'acpw aw-tb' },
           modes ? h(ToolbarSelect, {
             label: tt('mode'),
@@ -1032,15 +1034,26 @@ window.__ModuleLoader__.load({
             optionIcon: id => modeGlyphOf(id, 'menu'),
             onSelect: value => { void selectMode(value, { action: 'native-set-option', dshSessionId: sessionId, route: controls.route, configId: modeOpt.id, value }) },
           }) : null,
-          nativeCompact == null && compact && secondary.length > 1 ? h(MoreModelOptions, {
-            options: secondary, controls, disabled,
+          fastOpt ? renderToggle(fastOpt, true) : null,
+          contextOpt ? h(ToolbarSelect, {
+            key: contextOpt.id,
+            kind: 'context',
+            label: contextOpt.name || tt('context'),
+            description: contextOpt.description,
+            value: controls.values?.[contextOpt.id] ?? contextOpt.defaultValue ?? contextOpt.choices[0].value,
+            options: contextOpt.choices,
+            disabled,
+            onSelect: value => view.run({ action: 'native-set-option', dshSessionId: sessionId, route: controls.route, configId: contextOpt.id, value }),
+          }) : null,
+          nativeCompact == null && compact && extraOptions.length > 1 ? h(MoreModelOptions, {
+            options: extraOptions, controls, disabled,
             onChange: (configId, value) => view.run({ action: 'native-set-option', dshSessionId: sessionId, route: controls.route, configId, value }),
-          }) : secondary.map(opt => {
+          }) : extraOptions.map(opt => {
             const pair = opt.type === 'select' ? booleanSelectPair(opt.choices) : null
-            if (opt === fastOpt || opt.type === 'boolean' || pair) return renderToggle(opt, opt === fastOpt)
+            if (opt.type === 'boolean' || pair) return renderToggle(opt, false)
             return h(ToolbarSelect, {
               key: opt.id,
-              label: opt.name || (opt === contextOpt ? tt('context') : opt.id),
+              label: opt.name || opt.id,
               description: opt.description,
               value: controls.values?.[opt.id] ?? opt.defaultValue ?? opt.choices[0].value,
               options: opt.choices,

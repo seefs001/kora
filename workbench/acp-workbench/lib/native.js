@@ -2542,6 +2542,7 @@ export class NativeAcp {
     this.manager = manager
     this.config = config ?? {}
     this.children = new Map()
+    this.childDefaultModels = new Map()
     this.active = new Map()
     this.maintenance = new Set()
     this.claims = new Set()
@@ -3315,6 +3316,9 @@ export class NativeAcp {
     } else {
       this.manager.store.providers.set(providerId, updated)
     }
+    if (patch.configId === 'context' || patch.configId === 'fast' || patch.configId === 'ultracode') {
+      this.ctx.emit('llm/models-updated', route)
+    }
   }
 
   setSessionMachineId(sessionId, machineId) {
@@ -3582,18 +3586,26 @@ export class NativeAcp {
     else if (this.registration) this.registration.replace(routes)
     else if (routes.length) this.registration = this.ctx.llm.registerAdapter(routes, this)
     for (const [name, dispose] of this.children) {
-      if (!routes.includes(name)) { dispose(); this.children.delete(name) }
+      if (!routes.includes(name)) { dispose(); this.children.delete(name); this.childDefaultModels.delete(name) }
     }
     for (const route of routes) {
-      if (this.children.has(route)) continue
+      const source = this.manager.store.providers.get(route.slice(ACP_ROUTE_PREFIX.length))
+      const defaultModel = visibleModels(source)[0]?.id ?? DEFAULT_MODEL
+      if (this.children.has(route)) {
+        if (this.childDefaultModels.get(route) === defaultModel) continue
+        this.children.get(route)?.()
+        this.children.delete(route)
+        this.childDefaultModels.delete(route)
+      }
       const dispose = this.ctx.subagents.registerProvider({
         name: route,
         capabilities: { agentOptions: true, agentPreset: false, depthLimit: true },
         inheritsParentContext: false,
         continuable: true,
-        agentRouteDefaults: { provider: route, model: 'default' },
+        agentRouteDefaults: { provider: route, model: defaultModel },
       })
       this.children.set(route, dispose)
+      this.childDefaultModels.set(route, defaultModel)
     }
     for (const route of routes) this.ctx.emit('llm/models-updated', route)
   }
@@ -3608,32 +3620,67 @@ export class NativeAcp {
     const facts = id === DEFAULT_MODEL ? {} : modelDetails(source, id)
     const inputs = facts.inputModalities ?? source.advertised?.inputModalities
     const reasoning = reasoningInfo(facts)
-    const contextWindow = modelContextWindow(facts)
+    const defaults = source?.defaults && typeof source.defaults === 'object' ? source.defaults : null
+    const modelDefaults = id !== DEFAULT_MODEL ? defaults?.byModel?.[id] : undefined
+    const effectiveOptions = { ...defaults?.options, ...modelDefaults }
+    const contextWindow = modelContextWindow(facts, effectiveOptions)
     const contextOpt = facts.options?.find(item => item.id === 'context' && item.type === 'select')
-    const hasFast = facts.options?.some(item => item.id === 'fast')
-    const hasUltracode = facts.options?.some(item => item.id === 'ultracode')
+    const fastOpt = facts.options?.find(item => item.id === 'fast')
+    const ultracodeOpt = facts.options?.find(item => item.id === 'ultracode')
+    const hasFast = Boolean(fastOpt)
+    const hasUltracode = Boolean(ultracodeOpt)
     const formatCtx = value => value >= 1_000_000 && value % 1_000_000 === 0
       ? `${value / 1_000_000}M`
-      : value % 1000 === 0 ? `${value / 1000}k` : String(value)
-    const contextBadge = contextOpt?.choices?.length > 1
-      ? contextOpt.choices.map(choice => choice.name).join('/')
-      : contextWindow ? `${formatCtx(contextWindow)} ctx` : null
+      : value % 1000 === 0 ? `${value / 1000}K` : String(value)
+    const activeContextValue = contextOpt
+      ? coerceOptionValue(contextOpt, effectiveOptions.context ?? contextOpt.defaultValue) ?? contextOpt.defaultValue
+      : undefined
+    const activeContextChoice = activeContextValue !== undefined
+      ? contextOpt?.choices?.find(choice => choice.value === activeContextValue)
+      : undefined
+    const currentContextBadge = activeContextChoice?.name
+      ?? (activeContextValue ? activeContextValue.toUpperCase() : null)
+      ?? (contextWindow ? formatCtx(contextWindow) : null)
+    const isToggleActive = (opt, raw) => {
+      if (!opt) return false
+      const coerced = coerceOptionValue(opt, raw ?? opt.defaultValue)
+      if (typeof coerced === 'boolean') return coerced
+      if (typeof coerced === 'string') {
+        const lower = coerced.trim().toLowerCase()
+        return lower === 'true' || lower === 'on' || lower === 'fast'
+      }
+      return false
+    }
+    const fastActive = isToggleActive(fastOpt, effectiveOptions.fast)
+    const ultracodeActive = isToggleActive(ultracodeOpt, effectiveOptions.ultracode)
+    const hasImage = Boolean(inputs?.includes('image'))
+    const contextChoicesLabel = contextOpt?.choices?.length > 1
+      ? contextOpt.choices.map(choice => choice.name ?? choice.value).join('/')
+      : null
     const details = [
       facts.description,
       description,
-      contextWindow ? `Context: ${formatCtx(contextWindow)} tokens.` : null,
+      contextChoicesLabel
+        ? `Context: ${currentContextBadge ?? formatCtx(contextWindow)} (${contextChoicesLabel}).`
+        : contextWindow ? `Context: ${formatCtx(contextWindow)} tokens.` : null,
       facts.maxTokens ? `Maximum output: ${facts.maxTokens} tokens (CLI limit).` : null,
-      hasFast ? 'Supports Fast mode.' : null,
+      hasFast ? (fastActive ? 'Fast mode: On (supports Fast mode).' : 'Supports Fast mode.') : null,
       hasUltracode ? 'Supports Ultracode.' : null,
       inputs?.length ? `Input: ${inputs.join(', ')}.` : null,
     ].filter(Boolean).join(' ')
-    const badge = ['ACP', contextBadge, hasFast ? 'Fast' : null, hasUltracode ? 'Ultracode' : null, inputs?.includes('image') ? 'image' : null].filter(Boolean).join(' · ')
+    const badgeParts = [
+      currentContextBadge,
+      fastActive ? '⚡' : null,
+      ultracodeActive ? 'UC' : null,
+      hasImage ? 'IMG' : null,
+    ].filter(Boolean)
+    const badge = badgeParts.join(' · ')
     return {
       provider,
       id,
       name,
       description: details,
-      badge: { text: badge, tone: 'neutral' },
+      ...(badge ? { badge: { text: badge, tone: 'neutral' } } : {}),
       ...(inputs ? { inputModalities: inputs } : {}),
       ...(contextWindow ? { context: { contextWindow } } : {}),
       ...(reasoning ? { reasoning } : {}),
@@ -3643,10 +3690,14 @@ export class NativeAcp {
     const source = this.provider(provider)
     const { label } = source
     const models = visibleModels(source)
-    return [
-      this.formatModelEntry(provider, source, DEFAULT_MODEL, 'CLI default', `Keep ${label}’s current model. Runs with ${label}’s own tools and credentials outside the DSH sandbox.`),
-      ...models.map(model => this.formatModelEntry(provider, source, model.id, model.name ?? model.id, `Switches ${label} to this model before sending. Runs outside the DSH sandbox.`)),
-    ]
+    if (!models.length) return []
+    return models.map(model => this.formatModelEntry(
+      provider,
+      source,
+      model.id,
+      model.name ?? model.id,
+      `Switches ${label} to this model before sending. Runs outside the DSH sandbox.`,
+    ))
   }
   runWithoutAutomaticCompaction(provider, fn) {
     return this.preStepAcpScope.run(provider, fn)
@@ -3656,13 +3707,23 @@ export class NativeAcp {
     const found = listed.find(entry => entry.id === model)
     if (found) return found
     const source = this.provider(provider)
+    if (model === DEFAULT_MODEL) {
+      if (listed.length > 0) return listed[0]
+      return this.formatModelEntry(
+        provider,
+        source,
+        DEFAULT_MODEL,
+        'CLI default',
+        `Keep ${source.label}’s current model. Runs with ${source.label}’s own tools and credentials outside the DSH sandbox.`,
+      )
+    }
     const facts = modelDetails(source, model)
     const known = source.advertised?.models?.some(item => item.id === facts.id)
       || source.models?.some(item => item.id === model || item.id === facts.id)
     if (known) {
       return this.formatModelEntry(provider, source, model, facts.name ?? model, `Switches ${source.label} to this model before sending. Runs outside the DSH sandbox.`)
     }
-    throw new Error(`Model "${model}" is not enabled for ${source.label}. Refresh models in ACP Workbench → Providers, or choose CLI default.`)
+    throw new Error(`Model "${model}" is not enabled for ${source.label}. Refresh models in ACP Workbench → Providers.`)
   }
   async resolveModel(provider, model) {
     const entry = await this.resolveModelEntry(provider, model)
@@ -3752,24 +3813,34 @@ export class NativeAcp {
     let controls = null
     if (isRoute(selected?.provider)) {
       const providerRecord = this.manager.store.providers.get(selected.provider.slice(ACP_ROUTE_PREFIX.length))
-      const prefs = this.preferencesOf(sessionId, selected.provider, binding, selected.model)
       const connected = !!binding && !!runtime
       const liveModelOption = binding?.configOptions?.find(item => item?.category === 'model' && item.type !== 'boolean')
       const liveModelId = liveModelOption?.currentValue ?? binding?.models?.currentModelId ?? null
       const liveModel = liveModelId
         ? binding?.models?.availableModels?.find(item => item?.modelId === liveModelId) ?? null
         : null
+      const fallbackVisible = visibleModels(providerRecord)[0] ?? null
       const selectedFacts = selected.model && selected.model !== DEFAULT_MODEL
         ? modelDetails(providerRecord, selected.model)
-        : liveModelId ? modelDetails(providerRecord, liveModelId === 'default' ? 'auto' : liveModelId) : null
+        : liveModelId
+          ? modelDetails(providerRecord, liveModelId === 'default' ? 'auto' : liveModelId)
+          : fallbackVisible
+      const effectiveModelId = selected.model && selected.model !== DEFAULT_MODEL
+        ? selected.model
+        : selectedFacts?.id ?? selected.model
+      const prefs = this.preferencesOf(sessionId, selected.provider, binding, effectiveModelId)
       const liveMatches = connected && (selected.model === DEFAULT_MODEL || (selectedFacts && wireModelId(selectedFacts) === liveModelId))
       const options = liveMatches && binding.configOptions?.length
         ? modelConfigOptions(binding.configOptions)
         : [...(selectedFacts?.options ?? [])]
-      if (liveMatches && !options.some(item => item.id === 'context')) {
-        const contextOpt = contextOptionFromMeta(liveModel?._meta)
+      if (!options.some(item => item.id === 'context')) {
+        const contextOpt = (liveMatches ? contextOptionFromMeta(liveModel?._meta) : null)
           ?? selectedFacts?.options?.find(item => item.id === 'context')
         if (contextOpt) options.unshift(contextOpt)
+      }
+      if (!options.some(item => item.id === 'fast')) {
+        const fastOpt = selectedFacts?.options?.find(item => item.id === 'fast')
+        if (fastOpt) options.push(fastOpt)
       }
       const values = {}
       for (const option of options) {
@@ -4103,7 +4174,15 @@ export class NativeAcp {
     const agent = this.ctx.agents.get(dshSessionId)
     if (this.closing || (agent && agent.status !== 'idle')) throw new Error('Wait until the current turn finishes before changing CLI options')
     const binding = this.sessions(dshSessionId, false).findLast(s => s.native.route === route && !s.native.retired)
-    const selectedModel = agent?.model.current()?.model
+    const providerRecord = this.provider(route)
+    const rawSelectedModel = agent?.model.current()?.model
+    const liveModelOption = binding?.configOptions?.find(item => item?.category === 'model' && item.type !== 'boolean')
+    const liveModelId = liveModelOption?.currentValue ?? binding?.models?.currentModelId ?? null
+    const selectedModel = rawSelectedModel && rawSelectedModel !== DEFAULT_MODEL
+      ? rawSelectedModel
+      : liveModelId && liveModelId !== DEFAULT_MODEL
+        ? liveModelId
+        : visibleModels(providerRecord)[0]?.id ?? rawSelectedModel
     const prefs = this.preferencesOf(dshSessionId, route, binding, selectedModel)
     let defaultPatch = null
     if (modeId !== undefined) {
@@ -4132,10 +4211,7 @@ export class NativeAcp {
         }
       } else if (configId !== undefined) {
         const selected = agent?.model.current()
-        const providerRecord = this.provider(route)
-        const selectedFacts = selected?.model && selected.model !== DEFAULT_MODEL ? modelDetails(providerRecord, selected.model) : null
-        const liveModelOption = binding.configOptions?.find(item => item?.category === 'model' && item.type !== 'boolean')
-        const liveModelId = liveModelOption?.currentValue ?? binding.models?.currentModelId ?? null
+        const selectedFacts = selectedModel && selectedModel !== DEFAULT_MODEL ? modelDetails(providerRecord, selectedModel) : null
         const liveMatches = !selected || selected.model === DEFAULT_MODEL || (selectedFacts && wireModelId(selectedFacts) === liveModelId)
         if (liveMatches) {
           const liveOpt = binding.configOptions?.find(item => item?.id === configId)
@@ -4149,6 +4225,7 @@ export class NativeAcp {
               ? binding.models?.availableModels?.find(item => item?.modelId === liveModelId)
               : null
             const ctxOpt = contextOptionFromMeta(liveModel?._meta)
+              ?? selectedFacts?.options?.find(item => item.id === 'context')
             const coerced = coerceOptionValue(ctxOpt, value)
             const currentContext = coerceOptionValue(ctxOpt, liveContextValueFromMeta(liveModel?._meta)) ?? ctxOpt?.defaultValue
             if (coerced !== undefined && currentContext !== coerced) {
@@ -5286,7 +5363,9 @@ export class NativeAcp {
     if (!provider) {
       return { ok: false, code: 'unknown_engine', message: `Unknown ACP engine "${rawEngine}"` }
     }
-    const cleanModel = typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_MODEL
+    const cleanModel = typeof model === 'string' && model.trim()
+      ? model.trim()
+      : visibleModels(provider)[0]?.id ?? DEFAULT_MODEL
     if (cleanModel !== DEFAULT_MODEL) {
       const facts = modelDetails(provider, cleanModel)
       const known = visibleModels(provider).some(item => item.id === cleanModel)
@@ -5546,6 +5625,7 @@ export class NativeAcp {
     for (const dispose of this.disposers.splice(0)) await dispose()
     for (const dispose of this.children.values()) await dispose()
     this.children.clear()
+    this.childDefaultModels.clear()
     this.traces.clear()
     this.finishedTurns.clear()
     this.sessionOptions.clear()

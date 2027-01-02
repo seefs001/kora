@@ -97,6 +97,7 @@ window.__ModuleLoader__.load({
         const bodyText = (doneMatch[3] || '').trim()
         return {
           variant: 'bg-done',
+          salience: 'normal',
           stateDot: 'done',
           icon: 'subagent',
           statusKey: 'bgDone',
@@ -115,6 +116,7 @@ window.__ModuleLoader__.load({
       if (timeoutMatch) {
         return {
           variant: 'timeout',
+          salience: 'attention',
           stateDot: 'warning',
           icon: 'subagent',
           statusKey: 'timeout',
@@ -134,6 +136,7 @@ window.__ModuleLoader__.load({
         const slug = queuedMatch[1].trim()
         return {
           variant: 'queued',
+          salience: 'ambient',
           stateDot: undefined,
           icon: 'agent',
           statusKey: 'queued',
@@ -150,6 +153,7 @@ window.__ModuleLoader__.load({
 
       return {
         variant: 'notice',
+        salience: 'normal',
         stateDot: undefined,
         icon: 'subagent',
         statusKey: 'notice',
@@ -263,6 +267,7 @@ window.__ModuleLoader__.load({
         const model = {
           ...defaultModel,
           sourceKind: 'acp-delivery',
+          salience: parsed.salience,
           stateDot: parsed.stateDot,
           icon: parsed.icon,
           entity: displayName,
