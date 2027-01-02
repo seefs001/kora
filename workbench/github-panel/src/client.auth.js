@@ -5,7 +5,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const {
-      Button, Modal, StateDot, Switch, Tag, Toast, Tooltip,
+      Button, Modal, StateDot, Tag, Toast, Tooltip,
       IconChevronLeftOutlineRegular, IconChevronRightOutlineRegular,
       IconCloseOutlineRegular, IconRefreshOutlineRegular,
       IconShieldOutlineRegular, IconWarningOutlineRegular,
@@ -18,6 +18,14 @@ window.__ModuleLoader__.load({
     const EDGE_PAD = 16
     const BOTTOM_BASE_PAD = 20
     const DRAG_THRESHOLD_PX = 5
+    const SUCCESS_COOLDOWN_MS = 300_000
+    const SIGNIFICANT_WAIT_MS = 3_500
+    const L2_DEDUPE_MS = 15_000
+    const SLOW_AUTH_MS = 15_000
+    const L1_PILL_HOLD_MS = 1_800
+    const L1_BADGE_HOLD_MS = 1_500
+    const L2_STATUSES = new Set(['auth_failed', 'timed_out', 'aborted', 'cooldown_blocked', 'failed'])
+    const RECOVERY_TRIGGER_STATUSES = new Set(['auth_failed', 'timed_out', 'aborted', 'cooldown_blocked'])
 
     const COPY = {
       en: {
@@ -34,12 +42,16 @@ window.__ModuleLoader__.load({
         queueTag: '+{n} queued',
         details: 'Details',
         collapse: 'Collapse to badge',
-        expand: 'Expand 1Password status',
+        badgeOpen: 'Open 1Password authorization details',
         dragHint: 'Drag to snap to any corner',
         popoverTitle: '1Password authorization',
         fullHistory: 'Full history',
-        startCollapsed: 'Start collapsed',
-        startCollapsedHint: 'Open as a minimal corner badge next time',
+        displayMode: 'Corner display',
+        pinExpanded: 'Pin expanded',
+        keepBadge: 'Keep badge',
+        cooldownPill: 'GitHub paused',
+        authDonePill: '1Password authorized',
+        slowAuth: '1Password authorization waiting ({sec}s) · {target}',
         sessionLabel: 'Session: {name}',
         callerLabel: 'Source: {caller}',
         blocked: 'Background GitHub calls paused ({sec}s left, {n} skipped)',
@@ -86,12 +98,16 @@ window.__ModuleLoader__.load({
         queueTag: '+{n} 排队',
         details: '详情',
         collapse: '折叠为角标',
-        expand: '展开 1Password 授权提示',
+        badgeOpen: '查看 1Password 授权详情',
         dragHint: '拖拽可吸附至任意安全角',
         popoverTitle: '1Password 授权详情',
         fullHistory: '完整记录',
-        startCollapsed: '默认折叠启动',
-        startCollapsedHint: '下次授权时默认收起为极简角标',
+        displayMode: '角落显示',
+        pinExpanded: '固定展开',
+        keepBadge: '保持角标',
+        cooldownPill: 'GitHub 冷却中',
+        authDonePill: '授权已完成',
+        slowAuth: '1Password 授权等待较久（{sec}s）· {target}',
         sessionLabel: '会话：{name}',
         callerLabel: '来源：{caller}',
         blocked: '后台 GitHub 请求已暂停（剩余 {sec} 秒，已拦截 {n} 次）',
@@ -555,18 +571,77 @@ window.__ModuleLoader__.load({
       return h(Tooltip, { label, portal: true }, node)
     }
 
-    function PrefSwitch({ checked, onChange, label }) {
-      if (Switch) {
-        return h(Switch, { checked, onChange, label })
+    function classifyAuthResults(results, state, { now, lastOutcome = null, cooldownUntilMs = 0, cooldownActive = false }) {
+      const seen = state.seen
+      if (cooldownActive) {
+        state.recoveryPending = true
+        state.lastSuccessFeedbackAt = 0
       }
-      return h('button', {
-        type: 'button',
-        role: 'switch',
-        'aria-checked': checked,
-        'aria-label': label,
-        className: 'ghp-auth-switch-fb',
-        onClick: () => onChange(!checked),
-      }, h('span', { className: 'ghp-auth-switch-thumb' }))
+      if (!seen) {
+        state.lastBlockedWindow = cooldownUntilMs || 0
+        return { level: 'L0', item: null, count: 0, items: [] }
+      }
+      const fresh = results.filter(item => item && !seen.ids.has(item.id) && item.ts >= seen.since)
+      if (!fresh.length) return { level: 'L0', item: null, count: 0, items: [] }
+
+      const l2Raw = fresh.filter(item => L2_STATUSES.has(item.status) || item.status !== 'succeeded')
+      if (l2Raw.length > 0) {
+        if (l2Raw.some(item => RECOVERY_TRIGGER_STATUSES.has(item.status))) {
+          state.recoveryPending = true
+          state.lastSuccessFeedbackAt = 0
+        }
+        const sec = Math.max(0, Math.ceil((cooldownUntilMs - now) / 1000))
+        const l2Emit = []
+        let batchBlockedEmitted = false
+        for (const item of l2Raw) {
+          if (item.status === 'cooldown_blocked') {
+            if (sec > 0 && cooldownUntilMs !== state.lastBlockedWindow && !batchBlockedEmitted) {
+              batchBlockedEmitted = true
+              l2Emit.push(item)
+            }
+            continue
+          }
+          const dedupeKey = `${item.status}:${item.caller || ''}`
+          const prevAt = state.l2Dedupe.get(dedupeKey) || 0
+          if (now - prevAt < L2_DEDUPE_MS) continue
+          state.l2Dedupe.set(dedupeKey, now)
+          if (state.l2Dedupe.size > 64) {
+            for (const [k, ts] of state.l2Dedupe) {
+              if (now - ts >= L2_DEDUPE_MS) state.l2Dedupe.delete(k)
+            }
+          }
+          l2Emit.push(item)
+        }
+        if (!l2Emit.length) return { level: 'L0', item: null, count: 0, items: [] }
+        const primary = l2Emit.find(item => item.status !== 'cooldown_blocked') || l2Emit[0]
+        if (sec > 0 && ['auth_failed', 'aborted', 'cooldown_blocked'].includes(primary.status) && primary.action?.kind !== 'ssh') {
+          state.lastBlockedWindow = cooldownUntilMs
+        }
+        return { level: 'L2', item: primary, count: l2Emit.length, items: l2Emit }
+      }
+
+      const okRaw = fresh.filter(item => item.status === 'succeeded')
+      if (!okRaw.length) return { level: 'L0', item: null, count: 0, items: [] }
+
+      const inCooldown = !state.recoveryPending
+        && state.lastSuccessFeedbackAt > 0
+        && (now - state.lastSuccessFeedbackAt) < SUCCESS_COOLDOWN_MS
+      if (inCooldown) return { level: 'L0', item: null, count: 0, items: [] }
+
+      const isRealWait = item => Boolean(
+        item.wasVisible
+        || (lastOutcome?.requestId === item.id && lastOutcome.wasVisible)
+        || item.authExpected
+        || (lastOutcome?.requestId === item.id && lastOutcome.authExpected)
+        || item.action?.kind === 'ssh'
+        || (typeof item.durationMs === 'number' && item.durationMs >= SIGNIFICANT_WAIT_MS),
+      )
+      const l1Item = state.recoveryPending ? okRaw[0] : okRaw.find(isRealWait)
+      if (!l1Item) return { level: 'L0', item: null, count: 0, items: [] }
+
+      state.lastSuccessFeedbackAt = now
+      state.recoveryPending = false
+      return { level: 'L1', item: l1Item, count: okRaw.length, items: okRaw }
     }
 
     function ActivityToast({ toast, onDone }) {
@@ -585,14 +660,16 @@ window.__ModuleLoader__.load({
       const lang = pickLang(locale)
       const dict = COPY[lang]
       const [toast, setToast] = React.useState(null)
+      const [successFeedback, setSuccessFeedback] = React.useState(null)
       const [busy, setBusy] = React.useState(false)
       const [now, setNow] = React.useState(() => Date.now())
       const [prefs, setPrefs] = React.useState(readPrefs)
-      const [collapsed, setCollapsed] = React.useState(() => readPrefs().defaultCollapsed)
       const [popoverOpen, setPopoverOpen] = React.useState(false)
       const [narrow, setNarrow] = React.useState(isNarrowViewport)
       const [safeArea, setSafeArea] = React.useState(defaultSafeArea)
       const [dragState, setDragState] = React.useState(null)
+
+      const collapsed = prefs.defaultCollapsed
 
       const wrapRef = React.useRef(null)
       const prefsRef = React.useRef(prefs)
@@ -602,16 +679,26 @@ window.__ModuleLoader__.load({
       const dragRef = React.useRef(null)
       const dragCleanupRef = React.useRef(null)
       const suppressClickRef = React.useRef(false)
-      const wasActiveRef = React.useRef(false)
+      const hadCornerAnchorRef = React.useRef(false)
       const seqRef = React.useRef(0)
-      const seenRef = React.useRef(null)
-      const lastBlockedWindowRef = React.useRef(0)
+      const trackerRef = React.useRef(null)
+      if (!trackerRef.current) {
+        trackerRef.current = {
+          seen: null,
+          lastBlockedWindow: 0,
+          lastSuccessFeedbackAt: 0,
+          recoveryPending: false,
+          l2Dedupe: new Map(),
+          slowToastIds: new Set(),
+        }
+      }
       const busyRef = React.useRef(false)
 
       const running = snapshot?.running ?? (snapshot?.active ? [snapshot.active] : [])
-      const urgent = item => item.deadlineAt > 0 && item.deadlineAt - now <= 10000
+      const isSlowAuth = item => Boolean(item && item.action?.kind !== 'ssh' && item.startedAt > 0 && now - item.startedAt >= SLOW_AUTH_MS)
+      const urgent = item => Boolean(item && ((item.deadlineAt > 0 && item.deadlineAt - now <= 10000) || isSlowAuth(item)))
       const promoted = running.filter(item => item.promoted).toSorted((a, b) => {
-        if (urgent(a) && urgent(b)) return a.deadlineAt - b.deadlineAt
+        if (urgent(a) && urgent(b)) return (a.deadlineAt || a.startedAt) - (b.deadlineAt || b.startedAt)
         if (urgent(a) !== urgent(b)) return urgent(a) ? -1 : 1
         return b.startedAt - a.startedAt
       })
@@ -619,7 +706,7 @@ window.__ModuleLoader__.load({
       const cooldown = snapshot?.cooldown
       const cooldownLeft = cooldown?.active ? Math.max(0, Math.ceil((cooldown.untilMs - now) / 1000)) : 0
       const needTicker = Boolean(snapshot && (promoted.length > 0 || cooldownLeft > 0))
-      const hasPreview = promoted.length > 0 && !modalOpen
+      const hasCornerAnchor = !modalOpen && (promoted.length > 0 || cooldownLeft > 0 || Boolean(successFeedback))
       const effectiveCorner = narrow ? 'tr' : prefs.corner
 
       const updatePrefs = React.useCallback(patch => {
@@ -630,24 +717,33 @@ window.__ModuleLoader__.load({
         })
       }, [])
 
-      const setDefaultCollapsed = React.useCallback(next => {
+      const setCollapsed = React.useCallback(next => {
         updatePrefs({ defaultCollapsed: Boolean(next) })
       }, [updatePrefs])
 
       React.useEffect(() => {
-        const activeNow = promoted.length > 0
-        if (activeNow && !wasActiveRef.current) {
-          setCollapsed(prefsRef.current.defaultCollapsed)
-          setPopoverOpen(false)
-        } else if (!activeNow && wasActiveRef.current) {
+        if (promoted.length > 0 || cooldownLeft > 0) {
+          setSuccessFeedback(null)
+        }
+      }, [promoted.length, cooldownLeft])
+
+      React.useEffect(() => {
+        if (!hasCornerAnchor && hadCornerAnchorRef.current) {
           setPopoverOpen(false)
           setDragState(null)
           dragRef.current = null
           dragCleanupRef.current?.()
           dragCleanupRef.current = null
         }
-        wasActiveRef.current = activeNow
-      }, [promoted.length])
+        hadCornerAnchorRef.current = hasCornerAnchor
+      }, [hasCornerAnchor])
+
+      React.useEffect(() => {
+        if (!successFeedback || popoverOpen || modalOpen) return undefined
+        const remaining = Math.max(0, successFeedback.expiresAt - Date.now())
+        const timer = setTimeout(() => setSuccessFeedback(null), remaining)
+        return () => clearTimeout(timer)
+      }, [successFeedback, popoverOpen, modalOpen])
 
       React.useEffect(() => {
         if (modalOpen) {
@@ -682,7 +778,7 @@ window.__ModuleLoader__.load({
       }, [narrow])
 
       React.useEffect(() => {
-        if (!hasPreview || typeof window === 'undefined' || typeof document === 'undefined') return undefined
+        if (!hasCornerAnchor || typeof window === 'undefined' || typeof document === 'undefined') return undefined
         let rafId = 0
         let scheduled = false
         const observed = new Set()
@@ -772,7 +868,7 @@ window.__ModuleLoader__.load({
           rightMo?.disconnect()
           asideMo?.disconnect()
         }
-      }, [hasPreview])
+      }, [hasCornerAnchor])
 
       React.useEffect(() => {
         if (!popoverOpen || typeof document === 'undefined' || typeof window === 'undefined') return undefined
@@ -851,35 +947,65 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (!snapshot) {
           clearToast()
+          setSuccessFeedback(null)
           return
         }
-        const seen = seenRef.current
-        if (seen && typeof document !== 'undefined' && document.hasFocus?.() === false) return
+        const tracker = trackerRef.current
+        const prevSeen = tracker.seen
+        if (prevSeen && typeof document !== 'undefined' && document.hasFocus?.() === false) return
         const recent = snapshot.recent || []
         const last = snapshot.lastOutcome
         const results = last?.requestId && !recent.some(item => item.id === last.requestId)
           ? [...recent, { ...last, id: last.requestId, ts: last.finishedAt }].toSorted((a, b) => b.ts - a.ts)
           : recent
         const ids = new Set(results.map(item => item.id))
-        seenRef.current = {
-          since: seen?.since ?? snapshot.now,
-          ids: new Set([...ids, ...(seen?.ids || [])].slice(0, 48)),
+        const nextSeen = {
+          since: prevSeen?.since ?? snapshot.now,
+          ids: new Set([...ids, ...(prevSeen?.ids || [])].slice(0, 48)),
         }
-        if (!seen || modalOpen) {
-          lastBlockedWindowRef.current = snapshot.cooldown?.untilMs || 0
+
+        const evalNow = Date.now()
+        const until = snapshot.cooldown?.untilMs || 0
+        const cooldownActive = Boolean(snapshot.cooldown?.active && until > evalNow)
+
+        if (!prevSeen || modalOpen) {
+          tracker.seen = nextSeen
+          tracker.lastBlockedWindow = until
+          if (cooldownActive) {
+            tracker.recoveryPending = true
+            tracker.lastSuccessFeedbackAt = 0
+          }
           return
         }
 
-        const until = snapshot.cooldown?.untilMs || 0
-        const sec = Math.max(0, Math.ceil((until - Date.now()) / 1000))
-        const fresh = results.filter(item => {
-          if (seen.ids.has(item.id) || item.ts < seen.since) return false
-          if (item.status === 'cooldown_blocked') return sec && until !== lastBlockedWindowRef.current
-          return item.action?.kind === 'ssh' || item.wasVisible || (last?.requestId === item.id && last.wasVisible)
-            || item.status === 'auth_failed' || item.status === 'aborted' || item.status === 'timed_out'
+        const outcome = classifyAuthResults(results, tracker, {
+          now: evalNow,
+          lastOutcome: last,
+          cooldownUntilMs: until,
+          cooldownActive,
         })
-        if (!fresh.length) return
-        const result = fresh.find(item => item.status !== 'succeeded' && item.status !== 'cooldown_blocked') || fresh[0]
+        tracker.seen = nextSeen
+
+        if (outcome.level === 'L0' || !outcome.item) return
+
+        if (outcome.level === 'L1') {
+          const hasRunningPromoted = (snapshot.running || []).some(item => item.promoted)
+          if (!hasRunningPromoted && !cooldownActive) {
+            const holdMs = prefsRef.current.defaultCollapsed ? L1_BADGE_HOLD_MS : L1_PILL_HOLD_MS
+            seqRef.current += 1
+            setSuccessFeedback({
+              seq: seqRef.current,
+              durationMs: outcome.item.durationMs || 0,
+              holdMs,
+              expiresAt: evalNow + holdMs,
+            })
+          }
+          return
+        }
+
+        setSuccessFeedback(null)
+        const result = outcome.item
+        const sec = Math.max(0, Math.ceil((until - evalNow) / 1000))
         const status = statusMeta(result, dict)
         const actions = [{
           prefix: '·',
@@ -890,7 +1016,6 @@ window.__ModuleLoader__.load({
           },
         }]
         if (sec && ['auth_failed', 'aborted', 'cooldown_blocked'].includes(result.status) && result.action?.kind !== 'ssh') {
-          lastBlockedWindowRef.current = until
           const retry = isPanelCaller(result.caller)
           actions.unshift({
             prefix: '·',
@@ -906,20 +1031,59 @@ window.__ModuleLoader__.load({
         const summary = result.status === 'cooldown_blocked'
           ? fmt(dict.blocked, { sec, n: snapshot.cooldown.blockedCount || 1 })
           : [status.label, formatDuration(result.durationMs), target.length > 96 ? target.slice(0, 95) + '…' : target].join(' · ')
-        const success = fresh.every(item => item.status === 'succeeded')
         showToast({
-          kind: success ? 'success' : 'warn',
-          holdMs: success ? 3500 : 6000,
-          text: fresh.length === 1 ? summary : summary + ' · ' + fmt(dict.moreResults, { n: fresh.length - 1 }),
+          kind: 'warn',
+          holdMs: 6000,
+          text: outcome.count === 1 ? summary : summary + ' · ' + fmt(dict.moreResults, { n: outcome.count - 1 }),
           actions,
         })
       }, [snapshot, modalOpen, lang, dict, resolveSessionTitle, setModalOpen, clearToast, showToast, runRetry, runClearCooldown])
 
       React.useEffect(() => {
-        if (!toast || !hasPreview) return undefined
+        if (!promoted.length || modalOpen) return
+        const tracker = trackerRef.current
+        for (const item of promoted) {
+          if (item.action?.kind === 'ssh' || !item.startedAt) continue
+          const elapsed = now - item.startedAt
+          if (elapsed < SLOW_AUTH_MS || tracker.slowToastIds.has(item.requestId)) continue
+          tracker.slowToastIds.add(item.requestId)
+          if (tracker.slowToastIds.size > 48) {
+            const first = tracker.slowToastIds.values().next().value
+            if (first !== undefined) tracker.slowToastIds.delete(first)
+          }
+          tracker.recoveryPending = true
+          tracker.lastSuccessFeedbackAt = 0
+          const dedupeKey = `authorizing_slow:${item.caller || ''}`
+          const prevAt = tracker.l2Dedupe.get(dedupeKey) || 0
+          if (now - prevAt < L2_DEDUPE_MS) continue
+          tracker.l2Dedupe.set(dedupeKey, now)
+          const target = formatItemTarget(item, lang, dict, resolveSessionTitle)
+          showToast({
+            kind: 'warn',
+            holdMs: 6000,
+            text: fmt(dict.slowAuth, {
+              sec: Math.max(1, Math.floor(elapsed / 1000)),
+              target: target.length > 84 ? target.slice(0, 83) + '…' : target,
+            }),
+            actions: [{
+              prefix: '·',
+              label: dict.details,
+              onClick: () => {
+                clearToast()
+                setModalOpen(true)
+              },
+            }],
+          })
+          break
+        }
+      }, [promoted, now, modalOpen, lang, dict, resolveSessionTitle, clearToast, showToast, setModalOpen])
+
+      const toastHiddenByOverlay = modalOpen || popoverOpen
+      React.useEffect(() => {
+        if (!toast || !toastHiddenByOverlay) return undefined
         const timer = setTimeout(clearToast, Math.max(0, toast.expiresAt - Date.now()))
         return () => clearTimeout(timer)
-      }, [toast, hasPreview, clearToast])
+      }, [toast, toastHiddenByOverlay, clearToast])
 
       const clearDragListeners = React.useCallback(() => {
         dragCleanupRef.current?.()
@@ -1062,29 +1226,55 @@ window.__ModuleLoader__.load({
             fmt(dict.cooldownBlockedNote, { n: cooldown.blockedCount })))
       }
 
-      const renderStartCollapsedRow = () => h('div', { className: 'ghp-auth-pref-row' },
-        h('div', { className: 'ghp-auth-pref-copy' },
-          h('span', { className: 'ghp-auth-pref-label' }, dict.startCollapsed),
-          h('span', { className: 'ghp-auth-pref-hint' }, dict.startCollapsedHint)),
-        h(PrefSwitch, {
-          checked: prefs.defaultCollapsed,
-          onChange: setDefaultCollapsed,
-          label: dict.startCollapsed,
-        }))
+      const renderDisplayModeRow = () => h('div', { className: 'ghp-auth-pref-row' },
+        h('span', { className: 'ghp-auth-pref-label' }, dict.displayMode),
+        h('div', { className: 'ghp-auth-seg', role: 'group', 'aria-label': dict.displayMode },
+          h('button', {
+            type: 'button',
+            className: `ghp-auth-seg-btn${!collapsed ? ' is-active' : ''}`,
+            'aria-pressed': !collapsed,
+            onClick: () => setCollapsed(false),
+          }, dict.pinExpanded),
+          h('button', {
+            type: 'button',
+            className: `ghp-auth-seg-btn${collapsed ? ' is-active' : ''}`,
+            'aria-pressed': collapsed,
+            onClick: () => setCollapsed(true),
+          }, dict.keepBadge)))
 
       let pillNode = null
       let ghostNode = null
-      if (hasPreview) {
-        const primary = promoted[0]
-        const primaryUrgent = Boolean(primary && urgent(primary))
-        const statusTitle = running.length > 1
-          ? fmt(dict.pillStatusMulti, { n: running.length })
-          : dict.pillStatus
-        const timeText = compactTimeLabel(primary, now, dict)
-        const badgeMetric = compactBadgeMetric(primary, queue.length, now)
+      if (hasCornerAnchor) {
+        const anchorMode = promoted.length > 0 ? 'running' : (cooldownLeft > 0 ? 'cooldown' : 'success')
+        const isSuccessMode = anchorMode === 'success'
+        const isCooldownMode = anchorMode === 'cooldown'
+        const primary = promoted[0] || null
+        const primaryUrgent = Boolean((primary && urgent(primary)) || isCooldownMode)
+        const statusTitle = isSuccessMode
+          ? dict.authDonePill
+          : isCooldownMode
+            ? dict.cooldownPill
+            : (running.length > 1 ? fmt(dict.pillStatusMulti, { n: running.length }) : dict.pillStatus)
+        const timeText = isSuccessMode
+          ? (successFeedback?.durationMs ? formatDuration(successFeedback.durationMs) : '')
+          : isCooldownMode
+            ? `${cooldownLeft}s`
+            : compactTimeLabel(primary, now, dict)
+        const badgeMetric = isSuccessMode
+          ? ''
+          : isCooldownMode
+            ? `${cooldownLeft}s`
+            : compactBadgeMetric(primary, queue.length, now)
+        const dotClass = isSuccessMode
+          ? 'ghp-auth-dot is-success'
+          : `ghp-auth-dot${primaryUrgent ? ' is-urgent' : ''}`
+        const surfaceToneClass = isSuccessMode
+          ? ' is-success'
+          : (primaryUrgent ? ' is-urgent' : '')
         const summaryTip = [
           statusTitle,
           primary && formatItemTarget(primary, lang, dict, resolveSessionTitle),
+          isCooldownMode && fmt(dict.cooldownDesc, { sec: cooldownLeft }),
           queue.length > 0 && fmt(dict.queueTitle, { n: queue.length }),
           !narrow && dict.dragHint,
         ].filter(Boolean).join('\n')
@@ -1147,34 +1337,37 @@ window.__ModuleLoader__.load({
           'aria-live': 'polite',
           'aria-atomic': false,
           'data-corner': effectiveCorner,
-          'data-collapsed': collapsed || undefined,
+          'data-collapsed': collapsed ? 'true' : undefined,
+          'data-feedback': isSuccessMode ? 'success' : (isCooldownMode ? 'cooldown' : undefined),
           'data-dragging': dragState ? 'true' : undefined,
           'data-narrow': narrow ? 'true' : undefined,
           'data-open': popoverOpen ? 'true' : undefined,
           style: wrapStyle,
         },
         collapsed
-          ? wrapTooltip(dict.expand, h('button', {
+          ? wrapTooltip(dict.badgeOpen, h('button', {
               type: 'button',
-              className: 'ghp-auth-badge',
+              className: `ghp-auth-badge${surfaceToneClass}`,
               title: Tooltip ? undefined : summaryTip,
-              'aria-label': `${dict.expand} · ${statusTitle}${badgeMetric ? ` (${badgeMetric})` : ''}`,
-              'aria-expanded': false,
+              'aria-label': `${dict.badgeOpen} · ${statusTitle}${badgeMetric ? ` (${badgeMetric})` : ''}`,
+              'aria-haspopup': 'dialog',
+              'aria-expanded': popoverOpen,
               ...dragHandlers,
               onClick: () => {
                 if (suppressClickRef.current) {
                   suppressClickRef.current = false
                   return
                 }
-                setCollapsed(false)
+                clearToast()
+                setPopoverOpen(v => !v)
               },
             },
-            h('span', { className: `ghp-auth-dot${primaryUrgent ? ' is-urgent' : ''}`, 'aria-hidden': true }),
+            h('span', { className: dotClass, 'aria-hidden': true }),
             h('span', { className: 'ghp-auth-badge-icon', 'aria-hidden': true },
               h(IconShieldOutlineRegular, { size: 14 })),
             badgeMetric && h('span', { className: `ghp-auth-badge-num${primaryUrgent ? ' is-urgent' : ''}` }, badgeMetric)))
           : h('div', {
-              className: 'ghp-auth-pill',
+              className: `ghp-auth-pill${surfaceToneClass}`,
               title: narrow ? undefined : dict.dragHint,
               ...dragHandlers,
               onClick: e => {
@@ -1188,12 +1381,12 @@ window.__ModuleLoader__.load({
               },
             },
             !narrow && h('span', { className: 'ghp-auth-grip', 'aria-hidden': true }, h(IconGrip)),
-            h('span', { className: `ghp-auth-dot${primaryUrgent ? ' is-urgent' : ''}`, 'aria-hidden': true }),
+            h('span', { className: dotClass, 'aria-hidden': true }),
             h('span', { className: 'ghp-auth-status', title: summaryTip }, statusTitle),
             timeText && h('span', {
               className: `ghp-auth-meta${primaryUrgent ? ' is-urgent' : ''}`,
-              role: 'timer',
-              'aria-live': 'off',
+              role: anchorMode === 'running' ? 'timer' : undefined,
+              'aria-live': anchorMode === 'running' ? 'off' : undefined,
             }, timeText),
             queue.length > 0 && h('span', { className: 'ghp-auth-queue' }, fmt(dict.queueTag, { n: queue.length })),
             h('span', { className: 'ghp-auth-actions', 'data-no-drag': 'true' },
@@ -1217,7 +1410,7 @@ window.__ModuleLoader__.load({
                   setCollapsed(true)
                 },
               }, collapseIcon)))),
-        popoverOpen && !collapsed && !dragState && h('section', {
+        popoverOpen && !dragState && h('section', {
           className: 'ghp-auth-popover',
           role: 'dialog',
           'aria-label': dict.popoverTitle,
@@ -1227,7 +1420,7 @@ window.__ModuleLoader__.load({
         },
         h('header', { className: 'ghp-auth-pop-head' },
           h('div', { className: 'ghp-auth-pop-title' },
-            h('span', { className: `ghp-auth-dot${primaryUrgent ? ' is-urgent' : ''}`, 'aria-hidden': true }),
+            h('span', { className: dotClass, 'aria-hidden': true }),
             h(IconShieldOutlineRegular, { size: 14 }),
             h('span', null, dict.popoverTitle)),
           h('div', { className: 'ghp-auth-pop-head-acts' },
@@ -1245,17 +1438,17 @@ window.__ModuleLoader__.load({
               'aria-label': dict.close,
               onClick: () => setPopoverOpen(false),
             }, IconCloseOutlineRegular ? h(IconCloseOutlineRegular, { size: 13 }) : '×'))),
-        h('div', { className: 'ghp-auth-pop-tip' }, dict.checkSource),
+        h('div', { className: 'ghp-auth-pop-mode' }, renderDisplayModeRow()),
+        running.length > 0 && h('div', { className: 'ghp-auth-pop-tip' }, dict.checkSource),
         toast && h('div', { className: 'ghp-auth-pop-note' }, toast.text),
         h('div', { className: 'ghp-auth-pop-body' },
           running.length > 0 && renderList(dict.currentTitle, running),
           queue.length > 0 && renderList(dict.queueTitle, queue),
           renderCooldownCard(),
-          recent.length > 0 && renderList(dict.recentTitle, recent.slice(0, 5))),
-        h('footer', { className: 'ghp-auth-pop-foot' }, renderStartCollapsedRow())))
+          recent.length > 0 && renderList(dict.recentTitle, recent.slice(0, 5)))))
       }
 
-      const toastNode = !hasPreview && toast && Toast
+      const toastNode = !toastHiddenByOverlay && toast && Toast
         ? h(ActivityToast, { key: toast.seq, toast, onDone: clearToast })
         : null
 
@@ -1276,19 +1469,29 @@ window.__ModuleLoader__.load({
           queue.length > 0 && renderList(dict.queueTitle, queue),
           renderCooldownCard(),
           snapshot && renderList(dict.recentTitle, recent),
-          h('div', { className: 'ghp-auth-modal-pref' }, renderStartCollapsedRow())))
+          h('div', { className: 'ghp-auth-modal-pref' }, renderDisplayModeRow())))
       }
 
       if (!pillNode && !ghostNode && !toastNode && !modalNode) return null
       return h(React.Fragment, null, ghostNode, pillNode, toastNode, modalNode)
     }
 
-    return { GhAuthOverlay }
+    return {
+      GhAuthOverlay,
+      classifyAuthResults,
+      PREF_KEY,
+      SUCCESS_COOLDOWN_MS,
+      SIGNIFICANT_WAIT_MS,
+      L2_DEDUPE_MS,
+      SLOW_AUTH_MS,
+      L1_PILL_HOLD_MS,
+      L1_BADGE_HOLD_MS,
+    }
   },
   meta: () => ({
     stylesheets: {
       'client.auth.css': {
-        text: () => `@keyframes ghp-auth-breathe{0%,100%{opacity:.95;transform:scale(1)}50%{opacity:.42;transform:scale(.84)}}.ghp-auth-wrap{position:fixed;z-index:50;max-width:calc(100vw - 24px);font-family:inherit;color:var(--dsw-alias-label-primary);transition:top .18s cubic-bezier(.4,0,.2,1),right .18s cubic-bezier(.4,0,.2,1),bottom .18s cubic-bezier(.4,0,.2,1),left .18s cubic-bezier(.4,0,.2,1),opacity .16s ease}.ghp-auth-wrap[data-dragging="true"]{z-index:52;transition:none}.ghp-auth-wrap[data-open="true"]{z-index:52}body:has([role="dialog"][aria-modal="true"]) .ghp-auth-wrap{opacity:0;visibility:hidden;pointer-events:none}.ghp-auth-snap-ghost{position:fixed;z-index:49;pointer-events:none;box-sizing:border-box;border-radius:999px;corner-shape:round;border:1.5px dashed var(--dsw-alias-state-business-primary);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 10%,transparent);transition:top .14s ease,right .14s ease,bottom .14s ease,left .14s ease}.ghp-auth-pill,.ghp-auth-badge{box-sizing:border-box;display:inline-flex;align-items:center;height:32px;border:0;border-radius:999px;corner-shape:round;background:var(--dsw-specific-menu,var(--dsw-alias-bg-layer-2));backdrop-filter:var(--dsw-menu-backdrop-filter);-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter);color:var(--dsw-alias-label-primary);--dsw-elevation-stroke-color:var(--dsw-alias-border-l2);box-shadow:var(--dsw-elevation-panel);font-size:12.5px;line-height:18px;font-variant-numeric:tabular-nums}.ghp-auth-pill{gap:6px;max-width:100%;padding:0 5px 0 9px;cursor:grab;touch-action:none;user-select:none}.ghp-auth-wrap[data-narrow="true"] .ghp-auth-pill,.ghp-auth-wrap[data-narrow="true"] .ghp-auth-badge{cursor:pointer;touch-action:auto}.ghp-auth-wrap[data-dragging="true"] .ghp-auth-pill,.ghp-auth-wrap[data-dragging="true"] .ghp-auth-badge{cursor:grabbing;box-shadow:var(--dsw-elevation-prominent)}.ghp-auth-badge{min-width:32px;padding:0 9px;gap:5px;font:inherit;font-size:12px;cursor:pointer;touch-action:none;user-select:none}.ghp-auth-badge-icon{display:inline-flex;align-items:center;color:var(--dsw-alias-label-secondary);flex:none}.ghp-auth-badge-num{flex:none;white-space:nowrap;font-weight:500;color:var(--dsw-alias-label-primary)}.ghp-auth-badge-num.is-urgent{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary))}.ghp-auth-grip{display:inline-flex;align-items:center;color:var(--dsw-alias-label-tertiary);opacity:.55;flex:none}.ghp-auth-dot{width:7px;height:7px;flex:none;border-radius:50%;corner-shape:round;background:var(--dsw-alias-state-warn-primary);box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-state-warn-primary) 20%,transparent);animation:ghp-auth-breathe 2.2s ease-in-out infinite}.ghp-auth-dot.is-urgent{background:var(--dsw-alias-state-error-primary);box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-state-error-primary) 24%,transparent)}.ghp-auth-status{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--dsw-alias-label-primary)}.ghp-auth-meta{flex:none;white-space:nowrap;font-size:11.5px;color:var(--dsw-alias-label-secondary)}.ghp-auth-meta.is-urgent{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary));font-weight:500}.ghp-auth-queue{flex:none;white-space:nowrap;padding:1px 6px;border-radius:999px;corner-shape:round;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font-size:11px;line-height:16px;font-weight:500}.ghp-auth-actions{display:inline-flex;align-items:center;gap:2px;flex:none;margin-left:2px;padding-left:5px;border-left:.5px solid var(--dsw-alias-border-l1)}.ghp-auth-btn,.ghp-auth-icon-btn,.ghp-auth-pop-link{font:inherit;border:0;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;transition:background-color .12s,color .12s}.ghp-auth-btn{height:22px;padding:0 7px;border-radius:999px;corner-shape:round;font-size:11.5px;line-height:22px;font-weight:500;white-space:nowrap;flex:none}.ghp-auth-btn.is-active{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}.ghp-auth-icon-btn{display:inline-grid;place-items:center;width:22px;height:22px;padding:0;border-radius:50%;corner-shape:round;flex:none}.ghp-auth-pop-link{padding:2px 6px;border-radius:var(--dsw-radius-xs);font-size:11.5px;line-height:16px;white-space:nowrap;color:var(--dsw-alias-state-business-primary)}.ghp-auth-badge:focus-visible,.ghp-auth-btn:focus-visible,.ghp-auth-icon-btn:focus-visible,.ghp-auth-pop-link:focus-visible,.ghp-auth-switch-fb:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}.ghp-auth-popover{position:absolute;z-index:52;display:flex;flex-direction:column;box-sizing:border-box;border:0;border-radius:var(--dsw-radius-lg);background:var(--dsw-specific-menu,var(--dsw-alias-bg-layer-2));backdrop-filter:var(--dsw-menu-backdrop-filter);-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter);color:var(--dsw-alias-label-primary);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent);overflow:hidden}.ghp-auth-popover[data-side-y="below"]{top:calc(100% + 8px);bottom:auto}.ghp-auth-popover[data-side-y="above"]{bottom:calc(100% + 8px);top:auto}.ghp-auth-popover[data-side-x="left"]{right:0;left:auto}.ghp-auth-popover[data-side-x="right"]{left:0;right:auto}.ghp-auth-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 10px 8px 12px;border-bottom:.5px solid var(--dsw-alias-border-l1);flex:none}.ghp-auth-pop-title{display:inline-flex;align-items:center;gap:6px;min-width:0;font-size:13px;font-weight:500;line-height:18px;color:var(--dsw-alias-label-primary)}.ghp-auth-pop-head-acts{display:inline-flex;align-items:center;gap:4px;flex:none}.ghp-auth-pop-tip{padding:7px 12px 0;font-size:12px;line-height:17px;color:var(--dsw-alias-label-secondary);flex:none}.ghp-auth-pop-note{margin:6px 12px 0;padding:5px 8px;border-radius:var(--dsw-radius-xs);background:var(--dsw-alias-bg-layer-1);font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-secondary);flex:none}.ghp-auth-pop-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column;gap:10px;padding:8px 12px 10px;overflow-wrap:anywhere}.ghp-auth-pop-foot{flex:none;padding:8px 12px;border-top:.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}.ghp-auth-pref-row{display:flex;align-items:center;justify-content:space-between;gap:10px}.ghp-auth-pref-copy{display:flex;flex-direction:column;gap:1px;min-width:0}.ghp-auth-pref-label{font-size:12px;font-weight:500;line-height:17px;color:var(--dsw-alias-label-primary)}.ghp-auth-pref-hint{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary)}.ghp-auth-switch-fb{position:relative;display:inline-flex;align-items:center;width:30px;height:18px;padding:2px;border:0;border-radius:999px;corner-shape:round;background:var(--dsw-alias-border-l2);cursor:pointer;flex:none;transition:background-color .15s}.ghp-auth-switch-fb[aria-checked="true"]{background:var(--dsw-alias-state-business-primary)}.ghp-auth-switch-thumb{width:14px;height:14px;border-radius:50%;corner-shape:round;background:var(--dsw-alias-bg-base);transition:transform .15s}.ghp-auth-switch-fb[aria-checked="true"] .ghp-auth-switch-thumb{transform:translateX(12px)}.ghp-auth-modal-pref{padding-top:10px;border-top:.5px solid var(--dsw-alias-border-l1)}.ghp-auth-urgent{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary));font-weight:500}.ghp-auth-modal{width:min(540px,100%)}.ghp-auth-mc{padding-top:4px}.ghp-auth-body{display:flex;flex-direction:column;gap:12px;max-height:min(65dvh,520px);overflow:auto;overflow-wrap:anywhere}.ghp-auth-card{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:var(--dsw-radius-md);border:.5px solid var(--dsw-alias-border-l1)}.ghp-auth-card-warn{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 10%,transparent)}.ghp-auth-card-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}.ghp-auth-card-title{display:inline-flex;align-items:center;gap:6px;color:var(--dsw-alias-label-primary);font-size:13px;font-weight:500}.ghp-auth-desc,.ghp-auth-sub,.ghp-auth-empty{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}.ghp-auth-sec{display:flex;flex-direction:column;gap:6px}.ghp-auth-sec-title{margin:0;color:var(--dsw-alias-label-secondary);font-size:12px;font-weight:500}.ghp-auth-list{display:flex;flex-direction:column;gap:6px;margin:0;padding:0;list-style:none}.ghp-auth-item{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-radius:var(--dsw-radius-sm);border:.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}.ghp-auth-item-top,.ghp-auth-item-sub{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;font-size:12px;font-variant-numeric:tabular-nums}.ghp-auth-item-sub{color:var(--dsw-alias-label-secondary)}.ghp-auth-item-caller{color:var(--dsw-alias-label-primary);font-size:12.5px;line-height:18px}.ghp-auth-cmd{flex:1 1 120px;min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}@media (hover:hover){.ghp-auth-badge:hover{background:var(--dsw-alias-bg-layer-2)}.ghp-auth-btn:hover,.ghp-auth-icon-btn:hover,.ghp-auth-pop-link:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}}@media (max-width:639px),(pointer:coarse){.ghp-auth-pill,.ghp-auth-badge,.ghp-auth-popover{backdrop-filter:none;-webkit-backdrop-filter:none;background:var(--dsw-alias-bg-layer-2)}}@media (max-width:639px){.ghp-auth-pill{padding:0 4px 0 8px;gap:5px;font-size:12px}.ghp-auth-meta{font-size:11px}.ghp-auth-queue{padding:0 5px;font-size:10.5px}.ghp-auth-btn{padding:0 6px;font-size:11px}}@media (prefers-reduced-motion:reduce){.ghp-auth-dot{animation:none}.ghp-auth-wrap,.ghp-auth-snap-ghost{transition:none}}`,
+        text: () => `@keyframes ghp-auth-breathe{0%,100%{opacity:.95;transform:scale(1)}50%{opacity:.42;transform:scale(.84)}}@keyframes ghp-auth-dot-ok{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.58;transform:scale(.88)}}@keyframes ghp-auth-fade-pill{0%{opacity:0;transform:translateY(-2px) scale(.98)}12%{opacity:1;transform:none}78%{opacity:1;transform:none}100%{opacity:0;transform:translateY(-2px) scale(.98)}}@keyframes ghp-auth-fade-badge{0%{opacity:0;transform:scale(.92)}15%{opacity:1;transform:scale(1)}75%{opacity:1;transform:scale(1)}100%{opacity:0;transform:scale(.94)}}.ghp-auth-wrap{position:fixed;z-index:50;max-width:calc(100vw - 24px);font-family:inherit;color:var(--dsw-alias-label-primary);transition:top .18s cubic-bezier(.4,0,.2,1),right .18s cubic-bezier(.4,0,.2,1),bottom .18s cubic-bezier(.4,0,.2,1),left .18s cubic-bezier(.4,0,.2,1),opacity .16s ease}.ghp-auth-wrap[data-dragging="true"]{z-index:52;transition:none}.ghp-auth-wrap[data-open="true"]{z-index:52}body:has([role="dialog"][aria-modal="true"]) .ghp-auth-wrap{opacity:0;visibility:hidden;pointer-events:none}.ghp-auth-snap-ghost{position:fixed;z-index:49;pointer-events:none;box-sizing:border-box;border-radius:999px;corner-shape:round;border:1.5px dashed var(--dsw-alias-state-business-primary);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 10%,transparent);transition:top .14s ease,right .14s ease,bottom .14s ease,left .14s ease}.ghp-auth-pill,.ghp-auth-badge{box-sizing:border-box;display:inline-flex;align-items:center;height:32px;border:0;border-radius:999px;corner-shape:round;background:var(--dsw-specific-menu,var(--dsw-alias-bg-layer-2));backdrop-filter:var(--dsw-menu-backdrop-filter);-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter);color:var(--dsw-alias-label-primary);--dsw-elevation-stroke-color:var(--dsw-alias-border-l2);box-shadow:var(--dsw-elevation-panel);font-size:12.5px;line-height:18px;font-variant-numeric:tabular-nums}.ghp-auth-pill.is-success,.ghp-auth-badge.is-success{--dsw-elevation-stroke-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 34%,var(--dsw-alias-border-l2))}.ghp-auth-pill.is-urgent,.ghp-auth-badge.is-urgent{--dsw-elevation-stroke-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 38%,var(--dsw-alias-border-l2))}.ghp-auth-wrap[data-feedback="success"]:not([data-open="true"]) .ghp-auth-pill{animation:ghp-auth-fade-pill 1.8s ease forwards}.ghp-auth-wrap[data-feedback="success"]:not([data-open="true"]) .ghp-auth-badge{animation:ghp-auth-fade-badge 1.5s ease forwards}.ghp-auth-pill{gap:6px;max-width:100%;padding:0 5px 0 9px;cursor:grab;touch-action:none;user-select:none}.ghp-auth-wrap[data-narrow="true"] .ghp-auth-pill,.ghp-auth-wrap[data-narrow="true"] .ghp-auth-badge{cursor:pointer;touch-action:auto}.ghp-auth-wrap[data-dragging="true"] .ghp-auth-pill,.ghp-auth-wrap[data-dragging="true"] .ghp-auth-badge{cursor:grabbing;box-shadow:var(--dsw-elevation-prominent)}.ghp-auth-badge{min-width:32px;padding:0 9px;gap:5px;font:inherit;font-size:12px;cursor:pointer;touch-action:none;user-select:none}.ghp-auth-badge-icon{display:inline-flex;align-items:center;color:var(--dsw-alias-label-secondary);flex:none}.ghp-auth-badge.is-success .ghp-auth-badge-icon{color:var(--dsw-alias-state-success-primary)}.ghp-auth-badge-num{flex:none;white-space:nowrap;font-weight:500;color:var(--dsw-alias-label-primary)}.ghp-auth-badge-num.is-urgent{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary))}.ghp-auth-grip{display:inline-flex;align-items:center;color:var(--dsw-alias-label-tertiary);opacity:.55;flex:none}.ghp-auth-dot{width:7px;height:7px;flex:none;border-radius:50%;corner-shape:round;background:var(--dsw-alias-state-warn-primary);box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-state-warn-primary) 20%,transparent);animation:ghp-auth-breathe 2.2s ease-in-out infinite}.ghp-auth-dot.is-urgent{background:var(--dsw-alias-state-error-primary);box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-state-error-primary) 24%,transparent)}.ghp-auth-dot.is-success{background:var(--dsw-alias-state-success-primary);box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-state-success-primary) 22%,transparent);animation:ghp-auth-dot-ok 1.2s ease-in-out infinite}.ghp-auth-status{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--dsw-alias-label-primary)}.ghp-auth-meta{flex:none;white-space:nowrap;font-size:11.5px;color:var(--dsw-alias-label-secondary)}.ghp-auth-meta.is-urgent{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary));font-weight:500}.ghp-auth-queue{flex:none;white-space:nowrap;padding:1px 6px;border-radius:999px;corner-shape:round;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font-size:11px;line-height:16px;font-weight:500}.ghp-auth-actions{display:inline-flex;align-items:center;gap:2px;flex:none;margin-left:2px;padding-left:5px;border-left:.5px solid var(--dsw-alias-border-l1)}.ghp-auth-btn,.ghp-auth-icon-btn,.ghp-auth-pop-link{font:inherit;border:0;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;transition:background-color .12s,color .12s}.ghp-auth-btn{height:22px;padding:0 7px;border-radius:999px;corner-shape:round;font-size:11.5px;line-height:22px;font-weight:500;white-space:nowrap;flex:none}.ghp-auth-btn.is-active{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}.ghp-auth-icon-btn{display:inline-grid;place-items:center;width:22px;height:22px;padding:0;border-radius:50%;corner-shape:round;flex:none}.ghp-auth-pop-link{padding:2px 6px;border-radius:var(--dsw-radius-xs);font-size:11.5px;line-height:16px;white-space:nowrap;color:var(--dsw-alias-state-business-primary)}.ghp-auth-badge:focus-visible,.ghp-auth-btn:focus-visible,.ghp-auth-icon-btn:focus-visible,.ghp-auth-pop-link:focus-visible,.ghp-auth-seg-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}.ghp-auth-popover{position:absolute;z-index:52;display:flex;flex-direction:column;box-sizing:border-box;border:0;border-radius:var(--dsw-radius-lg);background:var(--dsw-specific-menu,var(--dsw-alias-bg-layer-2));backdrop-filter:var(--dsw-menu-backdrop-filter);-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter);color:var(--dsw-alias-label-primary);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent);overflow:hidden}.ghp-auth-popover[data-side-y="below"]{top:calc(100% + 8px);bottom:auto}.ghp-auth-popover[data-side-y="above"]{bottom:calc(100% + 8px);top:auto}.ghp-auth-popover[data-side-x="left"]{right:0;left:auto}.ghp-auth-popover[data-side-x="right"]{left:0;right:auto}.ghp-auth-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 10px 8px 12px;border-bottom:.5px solid var(--dsw-alias-border-l1);flex:none}.ghp-auth-pop-title{display:inline-flex;align-items:center;gap:6px;min-width:0;font-size:13px;font-weight:500;line-height:18px;color:var(--dsw-alias-label-primary)}.ghp-auth-pop-head-acts{display:inline-flex;align-items:center;gap:4px;flex:none}.ghp-auth-pop-mode{flex:none;padding:7px 12px;border-bottom:.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}.ghp-auth-pop-tip{padding:7px 12px 0;font-size:12px;line-height:17px;color:var(--dsw-alias-label-secondary);flex:none}.ghp-auth-pop-note{margin:6px 12px 0;padding:5px 8px;border-radius:var(--dsw-radius-xs);background:var(--dsw-alias-bg-layer-1);font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-secondary);flex:none}.ghp-auth-pop-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column;gap:10px;padding:8px 12px 10px;overflow-wrap:anywhere}.ghp-auth-pref-row{display:flex;align-items:center;justify-content:space-between;gap:10px}.ghp-auth-pref-label{font-size:12px;font-weight:500;line-height:17px;color:var(--dsw-alias-label-primary)}.ghp-auth-seg{display:inline-flex;align-items:center;padding:2px;gap:2px;border-radius:999px;corner-shape:round;background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);flex:none}.ghp-auth-seg-btn{height:22px;padding:0 8px;border:0;border-radius:999px;corner-shape:round;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11.5px;line-height:22px;font-weight:500;white-space:nowrap;cursor:pointer;transition:background-color .12s,color .12s}.ghp-auth-seg-btn.is-active{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}.ghp-auth-modal-pref{padding-top:10px;border-top:.5px solid var(--dsw-alias-border-l1)}.ghp-auth-urgent{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary));font-weight:500}.ghp-auth-modal{width:min(540px,100%)}.ghp-auth-mc{padding-top:4px}.ghp-auth-body{display:flex;flex-direction:column;gap:12px;max-height:min(65dvh,520px);overflow:auto;overflow-wrap:anywhere}.ghp-auth-card{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:var(--dsw-radius-md);border:.5px solid var(--dsw-alias-border-l1)}.ghp-auth-card-warn{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 10%,transparent)}.ghp-auth-card-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}.ghp-auth-card-title{display:inline-flex;align-items:center;gap:6px;color:var(--dsw-alias-label-primary);font-size:13px;font-weight:500}.ghp-auth-desc,.ghp-auth-sub,.ghp-auth-empty{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}.ghp-auth-sec{display:flex;flex-direction:column;gap:6px}.ghp-auth-sec-title{margin:0;color:var(--dsw-alias-label-secondary);font-size:12px;font-weight:500}.ghp-auth-list{display:flex;flex-direction:column;gap:6px;margin:0;padding:0;list-style:none}.ghp-auth-item{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-radius:var(--dsw-radius-sm);border:.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}.ghp-auth-item-top,.ghp-auth-item-sub{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;font-size:12px;font-variant-numeric:tabular-nums}.ghp-auth-item-sub{color:var(--dsw-alias-label-secondary)}.ghp-auth-item-caller{color:var(--dsw-alias-label-primary);font-size:12.5px;line-height:18px}.ghp-auth-cmd{flex:1 1 120px;min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}@media (hover:hover){.ghp-auth-badge:hover{background:var(--dsw-alias-bg-layer-2)}.ghp-auth-btn:hover,.ghp-auth-icon-btn:hover,.ghp-auth-pop-link:hover,.ghp-auth-seg-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}}@media (max-width:639px),(pointer:coarse){.ghp-auth-pill,.ghp-auth-badge,.ghp-auth-popover{backdrop-filter:none;-webkit-backdrop-filter:none;background:var(--dsw-alias-bg-layer-2)}}@media (max-width:639px){.ghp-auth-pill{padding:0 4px 0 8px;gap:5px;font-size:12px}.ghp-auth-meta{font-size:11px}.ghp-auth-queue{padding:0 5px;font-size:10.5px}.ghp-auth-btn{padding:0 6px;font-size:11px}}@media (prefers-reduced-motion:reduce){.ghp-auth-dot,.ghp-auth-wrap[data-feedback="success"] .ghp-auth-pill,.ghp-auth-wrap[data-feedback="success"] .ghp-auth-badge{animation:none}.ghp-auth-wrap,.ghp-auth-snap-ghost{transition:none}}`,
       },
     },
   }),

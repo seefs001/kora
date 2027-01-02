@@ -6,9 +6,9 @@ import { join } from 'node:path'
 
 export const DEFAULT_GH_OP_STATE_DIR = join(homedir(), '.local', 'state', 'gh-op-tty')
 
-const SILENT_PROMOTE_MS = 1_000
-const SIGN_PROMOTE_MS = 250
-const SLOW_AUTH_EVENT_MS = 15_000
+export const SILENT_PROMOTE_MS = 2_800
+export const SIGN_PROMOTE_MS = 800
+export const SLOW_AUTH_EVENT_MS = 15_000
 const WATCHDOG_INTERVAL_MS = 1_000
 const DIR_PROBE_INTERVAL_MS = 10_000
 const REFRESH_DEBOUNCE_MS = 40
@@ -66,6 +66,14 @@ function trimBoundedSet(set, maxSize) {
     const first = set.values().next().value
     if (first === undefined) break
     set.delete(first)
+  }
+}
+
+function trimBoundedMap(map, maxSize) {
+  while (map.size > maxSize) {
+    const first = map.keys().next().value
+    if (first === undefined) break
+    map.delete(first)
   }
 }
 
@@ -421,6 +429,8 @@ export function createGhAuthMonitor({
   const recentCache = { mtimeMs: -1, size: -1, items: [] }
   const listeners = new Set()
   const visibleRequestIds = new Set()
+  const authExpectedIds = new Set()
+  const promotedAtById = new Map()
   const slowNotifiedIds = new Set()
   const emittedOutcomeIds = new Set()
   const titleCache = new Map()
@@ -700,11 +710,19 @@ export function createGhAuthMonitor({
     let nextPromotionMs = Infinity
     const running = liveActives.map(item => {
       const elapsedMs = item.startedAt > 0 ? Math.max(0, now - item.startedAt) : 0
+      if (item.authExpected) {
+        authExpectedIds.add(item.requestId)
+        trimBoundedSet(authExpectedIds, MAX_TRACKED_IDS)
+      }
       const delay = item.cmdSummary.startsWith('op-ssh-sign ') ? SIGN_PROMOTE_MS : SILENT_PROMOTE_MS
       const promoted = item.action.kind === 'ssh' || item.authExpected || elapsedMs >= delay || visibleRequestIds.has(item.requestId)
       if (promoted) {
         visibleRequestIds.add(item.requestId)
         trimBoundedSet(visibleRequestIds, MAX_TRACKED_IDS)
+        if (!promotedAtById.has(item.requestId)) {
+          promotedAtById.set(item.requestId, now)
+          trimBoundedMap(promotedAtById, MAX_TRACKED_IDS)
+        }
         if (item.action.kind !== 'ssh' && elapsedMs >= SLOW_AUTH_EVENT_MS && !slowNotifiedIds.has(item.requestId)) {
           slowNotifiedIds.add(item.requestId)
           trimBoundedSet(slowNotifiedIds, MAX_TRACKED_IDS)
@@ -724,7 +742,7 @@ export function createGhAuthMonitor({
       } else {
         nextPromotionMs = Math.min(nextPromotionMs, delay - elapsedMs)
       }
-      return { ...item, promoted }
+      return { ...item, promoted, promotedAt: promotedAtById.get(item.requestId) || 0 }
     })
     if (!closed && Number.isFinite(nextPromotionMs)) {
       promoteTimer = setTimeout(() => {
@@ -738,12 +756,19 @@ export function createGhAuthMonitor({
       ? (activeView.promoted ? 'authorizing' : 'running_silent')
       : (cooldown.active ? 'cooldown' : 'idle')
 
-    for (const item of recent) item.wasVisible = visibleRequestIds.has(item.id)
+    for (const item of recent) {
+      item.wasVisible = visibleRequestIds.has(item.id)
+      if (authExpectedIds.has(item.id)) item.authExpected = true
+      const promotedAt = promotedAtById.get(item.id)
+      if (promotedAt) item.promotedAt = promotedAt
+    }
 
     const lastOutcome = latestOutcome
       ? {
         ...latestOutcome,
         wasVisible: visibleRequestIds.has(latestOutcome.requestId),
+        authExpected: Boolean(latestOutcome.authExpected || authExpectedIds.has(latestOutcome.requestId)),
+        promotedAt: promotedAtById.get(latestOutcome.requestId) || 0,
       }
       : null
 
@@ -840,6 +865,8 @@ export function createGhAuthMonitor({
       closed = true
       listeners.clear()
       titleCache.clear()
+      authExpectedIds.clear()
+      promotedAtById.clear()
       clearPromoteTimer()
       syncTimers(false, 0, 0)
       if (debounceTimer !== null) {
