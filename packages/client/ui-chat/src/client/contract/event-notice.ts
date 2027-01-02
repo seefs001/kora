@@ -10,6 +10,9 @@ import type { ContextMessageNode } from './snapshot.ts'
 /** Placement role of an event notice in the Chat transcript. */
 export type EventNoticeRole = 'turn-trigger' | 'context'
 
+/** Visual salience tier for event-notice folding and cross-node aggregation. */
+export type EventNoticeSalience = 'ambient' | 'normal' | 'attention'
+
 /** Shared icon vocabulary for event notices and plugin extensions. */
 export type EventNoticeIcon =
   | 'agent'
@@ -111,6 +114,8 @@ export interface EventNoticeModel {
   readonly expandable?: boolean | undefined
   /** Rendered durable context form marker (`data-context-form`), or null for opaque. */
   readonly renderedForm?: KnownContextForm | null | undefined
+  /** Visual salience tier for folding and cross-node aggregation. */
+  readonly salience?: EventNoticeSalience | undefined
   /** Optional explicit accessible label override for the row toggle button. */
   readonly ariaLabel?: string | undefined
 }

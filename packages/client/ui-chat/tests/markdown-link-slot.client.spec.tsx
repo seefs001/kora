@@ -205,7 +205,7 @@ describe('conversation.chat.markdown.link slot', () => {
       ids: [], byId: {}, phase: 'ready', projectionsBySession: {},
     })
     const workspacesStore = createSnapshotStore<WorkspaceSnapshot>({
-      items: [], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null,
+      items: [], archivedSessionIds: [], pinnedSessionIds: [], deletingSessionIds: [], capabilities: { sessionDelete: false }, state: 'idle', phase: 'ready', error: null,
     })
     const absentGroup = createSnapshotStore<GroupSnapshot<ConversationGroupData<'chat'>> | undefined>(undefined)
     const useChatGroup = bindKeyedSnapshotSelector(() => absentGroup)

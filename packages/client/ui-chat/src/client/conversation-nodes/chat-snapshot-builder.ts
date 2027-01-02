@@ -381,7 +381,7 @@ class MutableTurnNavigationIndex implements ChatTurnNavigationIndex {
     const next: TurnNavigationItem[] = []
     const byTurn = new Map<number, TurnNavigationItem>()
     for (const turn of timeline.turnOrder) {
-      const derived = turnNavigationItem(turn, locations, nodes)
+      const derived = turnNavigationItem(turn, locations, nodes, timeline)
       if (derived === undefined) continue
       const previous = this.byTurn.get(turn)
       const item = previous !== undefined && sameTurnNavigationItem(previous, derived) ? previous : derived
@@ -394,16 +394,17 @@ class MutableTurnNavigationIndex implements ChatTurnNavigationIndex {
     if (!unchanged) this.current = next
   }
 
-  /** Re-derive only the Turns a content-only upsert touched. */
+  /** Re-derive only the Turns a content-only upsert or lifecycle update touched. */
   touch(
     turns: ReadonlySet<number>,
     locations: ChatLocationNodeIndex,
     nodes: ChatNodeStore,
+    timeline: ConversationTimelineSnapshot,
   ): void {
     if (turns.size === 0) return
     const next = this.current.map((item) => {
       if (!turns.has(item.turn)) return item
-      const derived = turnNavigationItem(item.turn, locations, nodes)
+      const derived = turnNavigationItem(item.turn, locations, nodes, timeline)
       if (derived === undefined || sameTurnNavigationItem(item, derived)) return item
       this.byTurn.set(item.turn, derived)
       return derived
@@ -1088,7 +1089,9 @@ export class ChatSnapshotBuilder implements ConversationViewBuilder<ChatConversa
     if (structural || input.timeline.turnOrder !== this.timeline?.turnOrder) {
       this.navigation.rebuild(input.timeline, this.locations, this.store)
     } else {
-      this.navigation.touch(turnsOf(contentOnly), this.locations, this.store)
+      const touched = new Set<number>(turnsOf(contentOnly))
+      for (const turn of processTurns) touched.add(turn)
+      this.navigation.touch(touched, this.locations, this.store, input.timeline)
     }
     this.timeline = input.timeline
     this.latestGroupInput = {

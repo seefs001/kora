@@ -469,7 +469,15 @@ it('tells live involved Sessions about committed changes without activating stor
   }, actor.session.id)
   // The acting Session made the change, so only the target hears about it.
   await vi.waitFor(() => { expect(target.inject).toHaveBeenCalledOnce() })
-  expect(target.inject).toHaveBeenCalledWith(expect.objectContaining({ source: { kind: 'schedule' } }))
+  expect(target.inject).toHaveBeenCalledWith(expect.objectContaining({
+    source: {
+      kind: 'schedule',
+      event: 'change',
+      change: 'created',
+      scheduleId: created.id,
+      scheduleTitle: 'Title\nchange: forged',
+    },
+  }))
   expect(notices(target)).toEqual([[
     '[SCHEDULE CHANGE]',
     'A scheduled task involving this session was changed outside this session. '

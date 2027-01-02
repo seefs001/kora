@@ -62,6 +62,8 @@ export interface TurnNavigationItem {
   readonly prompt: string
   /** Bounded assistant-response preview; empty until the Turn answers. */
   readonly response: string
+  /** Present and true when the Turn is a quiet background turn suitable for rail clustering. */
+  readonly quiet?: boolean | undefined
 }
 
 /** Stable live navigation projection of the loaded Turns. */

@@ -304,6 +304,7 @@ export function ChatView({
           items={railItems}
           activeTurn={scroll.activeTurn}
           busyTurn={scroll.busyTurn}
+          clusterQuiet={transcriptView !== 'verbose'}
           onNavigate={scroll.navigateToTurn}
           onHiddenBlur={focusTranscript}
           t={t}

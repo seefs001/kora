@@ -481,7 +481,16 @@
   line-height: calc(22px + var(--dsh-content-font-delta, 0px));
 }
 
-/* Same-turn batch aggregation list */
+.root[data-notice-batch][data-event-notice-salience='ambient']:not([data-open]) .bar {
+  min-height: calc(26px + var(--dsh-content-font-delta, 0px));
+}
+
+.root[data-notice-batch][data-event-notice-salience='ambient']:not([data-open]) .mainTrigger {
+  min-height: calc(22px + var(--dsh-content-font-delta, 0px));
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* Consecutive notice batch aggregation list */
 .batchBody {
   border-top: 0.5px solid var(--dsw-alias-border-l2);
   padding: 6px;
@@ -495,6 +504,11 @@
 
 .batchItem {
   min-width: 0;
+}
+
+.batchItem .root[data-event-notice-role='context'] {
+  border-color: var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
 }
 
 @media (prefers-reduced-motion: reduce) {

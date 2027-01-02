@@ -36,7 +36,7 @@ export type { TranscriptViewMode } from '../chat-settings.ts'
 export type { ChatPresentationPolicy } from './presentation-policy.ts'
 export type {
   EventNoticeAction, EventNoticeChainOwnerProps, EventNoticeDisclosure, EventNoticeHostInput, EventNoticeIcon,
-  EventNoticeMetadataItem, EventNoticeModel, EventNoticeNavigationInjected, EventNoticeRole,
+  EventNoticeMetadataItem, EventNoticeModel, EventNoticeNavigationInjected, EventNoticeRole, EventNoticeSalience,
   EventNoticeShellInput, EventNoticeTarget,
 } from './contract/event-notice.ts'
 export type {
@@ -63,6 +63,12 @@ export type {
 
 export { isRunningTool, isSettledTool } from './contract/chat-nodes.ts'
 export { EMPTY_CHAT_SNAPSHOT } from './contract/snapshot.ts'
+export {
+  classifyTurnSalience, groupChatFlowEntries, isQuietReplyText,
+  type EscapeHatchReason, type FlowDisplayItem, type GroupChatFlowOptions,
+  type NoticeBatchFlowItem, type QuietActivityGroup, type QuietActivityMember,
+  type TurnActivityMetrics, type TurnSalience, type TurnSalienceInput, type TurnSalienceResult,
+} from './conversation-nodes/quiet-activity.ts'
 
 /** Public merge surface for Chat renderer payloads contributed by other plugins. */
 export interface ChatNodeDataMap {}

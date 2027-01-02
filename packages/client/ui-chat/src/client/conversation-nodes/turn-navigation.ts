@@ -1,6 +1,8 @@
+import type { ConversationTimelineSnapshot } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { isVisibleChatNode } from '../contract/chat-visibility.ts'
-import type { ChatNode } from '../contract/chat-nodes.ts'
+import type { ChatConversationViewNode, ChatNode } from '../contract/chat-nodes.ts'
 import type { ChatLocationNodeIndex, ChatNodeStore, TurnNavigationItem } from '../contract/snapshot.ts'
+import { classifyTurnSalience } from './quiet-activity.ts'
 
 /**
  * Preview budgets, sized to the rail card's clamps (one prompt line, up to
@@ -67,6 +69,7 @@ export function sameTurnNavigationItem(
   if (left === undefined || right === undefined) return left === right
   return left.turn === right.turn && left.anchorKey === right.anchorKey
     && left.prompt === right.prompt && left.response === right.response
+    && Boolean(left.quiet) === Boolean(right.quiet)
 }
 
 /**
@@ -74,24 +77,35 @@ export function sameTurnNavigationItem(
  * @param turn - Turn number the item addresses.
  * @param locations - live Location index supplying the Turn's node keys.
  * @param nodes - live Chat node store.
+ * @param timeline - optional live Turn timeline snapshot used for quiet-turn classification.
  * @returns the item, or undefined when the Turn has no visible loaded node.
  */
 export function turnNavigationItem(
   turn: number,
   locations: ChatLocationNodeIndex,
   nodes: ChatNodeStore,
+  timeline?: ConversationTimelineSnapshot,
 ): TurnNavigationItem | undefined {
-  const loaded = locations.getTurn(turn)
+  const allLoaded = locations.getTurn(turn)
     .map(key => nodes.get(key))
-    .filter((node): node is ChatNode => node !== undefined && isVisibleChatNode(node as ChatNode))
+    .filter((node): node is ChatConversationViewNode => node !== undefined)
+  const loaded = allLoaded
+    .filter((node): node is ChatNode => isVisibleChatNode(node as ChatNode))
   const user = loaded.find(node => node.kind === 'user')
   const anchor = user ?? loaded[0]
   if (anchor === undefined) return undefined
   const response = loaded.findLast(node => responseText(node) !== '')
-  return {
+  const classification = classifyTurnSalience({
+    turn,
+    nodes: allLoaded,
+    turnLocation: timeline?.turns.get(turn),
+  })
+  const item: TurnNavigationItem = {
     turn,
     anchorKey: anchor.key,
     prompt: user === undefined ? '' : promptText(user),
     response: response === undefined ? '' : responseText(response),
+    ...(classification.salience === 'quiet_turn' ? { quiet: true } : {}),
   }
+  return item
 }

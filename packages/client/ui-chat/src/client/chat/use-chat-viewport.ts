@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import type { ChatScrollPosition } from '../contract/slots.ts'
 import type { ChatSnapshot } from '../contract/snapshot.ts'
 import { createFlowMotion, type InputFoldBox, type InputFoldDriver } from './flow-motion.ts'
+import { QUIET_ACTIVITY_REVEAL_EVENT, type QuietActivityRevealDetail } from './QuietActivityGroupView.tsx'
 import { scrollMetrics, ScrollFollow, type ViewportMetrics } from './use-scroll-follow.ts'
 export type { ViewportMetrics } from './use-scroll-follow.ts'
 
@@ -736,11 +737,20 @@ export class ChatViewport {
     if (this.elements === null) return null
     // Reading anchors name exact parts; Turn navigation names the original Node.
     let nodePart: HTMLElement | null = null
+    let quietMemberRow: HTMLElement | null = null
     for (const row of this.elements.list.querySelectorAll<HTMLElement>('[data-chat-anchor-key]:not([hidden]):not([hidden] *)')) {
       if (row.dataset.chatAnchorKey === key || (identity === 'node' && row.dataset.chatNodeKey === key)) return row
       if (nodePart === null && row.dataset.chatNodeKey === key) nodePart = row
+      if (
+        identity === 'node'
+        && quietMemberRow === null
+        && row.dataset.chatMemberKeys !== undefined
+        && row.dataset.chatMemberKeys.split(' ').includes(key)
+      ) {
+        quietMemberRow = row
+      }
     }
-    return nodePart
+    return nodePart ?? quietMemberRow
   }
 
   /**
@@ -834,7 +844,13 @@ export class ChatViewport {
     const item = this.turns.find(candidate => candidate.turn === turn)
     if (item === undefined) return null
     const row = this.anchor(item.anchorKey, 'node')
-    return row === null ? null : this.align(row, 24, turn)
+    if (row === null) return null
+    if (row.dataset.chatFlowKind === 'quiet-activity' && typeof CustomEvent === 'function') {
+      row.dispatchEvent(new CustomEvent<QuietActivityRevealDetail>(QUIET_ACTIVITY_REVEAL_EVENT, {
+        detail: { turn, key: item.anchorKey },
+      }))
+    }
+    return this.align(row, 24, turn)
   }
 
   /**

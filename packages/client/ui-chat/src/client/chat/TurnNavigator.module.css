@@ -125,6 +125,15 @@
 }
 
 /* Ordered before hover/active so those states keep their stronger tick. */
+.markQuiet::before {
+  width: 6px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--dsw-alias-border-l3);
+  transform: translateY(-50%) scaleX(1);
+  opacity: 0.55;
+}
+
 .markUnloaded::before {
   transform: translateY(-50%) scaleX(0.4);
   opacity: 0.6;
@@ -133,6 +142,13 @@
 .markPreview::before {
   transform: translateY(-50%) scaleX(0.9);
   background: var(--dsw-alias-label-tertiary);
+}
+
+.markQuiet.markPreview::before,
+.markQuiet.markActive::before {
+  width: 10px;
+  transform: translateY(-50%) scaleX(1);
+  opacity: 0.9;
 }
 
 .markBusy::before {

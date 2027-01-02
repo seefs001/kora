@@ -9,6 +9,7 @@
 import type {} from '@deepseek-ai/dsh-session-turn-outline/client'
 import { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { TurnNavigationItem } from '../contract/snapshot.ts'
+import { isQuietReplyText } from '../conversation-nodes/quiet-activity.ts'
 
 /** One rail mark: a loaded Turn scrolls to its row; an unloaded one pages history through its seq first. */
 export interface TurnRailItem {
@@ -17,6 +18,8 @@ export interface TurnRailItem {
   readonly prompt: string
   /** Bounded response preview (loaded window first, outline fallback). */
   readonly response: string
+  /** Present and true when this Turn is a quiet background turn that can cluster on the rail. */
+  readonly quiet?: boolean | undefined
   /** How the rail reaches the Turn. */
   readonly anchor:
     | { readonly kind: 'loaded'; readonly key: string }
@@ -68,10 +71,12 @@ export function mergeTurnRailItems(
   for (const raw of outlineEntries(outline)) {
     const entry = outlineEntry(raw)
     if (entry === undefined) continue
+    const quiet = entry.prompt === '' && isQuietReplyText(entry.response)
     byTurn.set(entry.turn, {
       turn: entry.turn,
       prompt: entry.prompt,
       response: entry.response,
+      ...(quiet ? { quiet: true } : {}),
       anchor: { kind: 'unloaded', seq: entry.seq },
     })
   }
@@ -81,6 +86,7 @@ export function mergeTurnRailItems(
       turn: item.turn,
       prompt: item.prompt !== '' ? item.prompt : preview?.prompt ?? '',
       response: item.response !== '' ? item.response : preview?.response ?? '',
+      ...(item.quiet === true ? { quiet: true } : {}),
       anchor: { kind: 'loaded', key: item.anchorKey },
     })
   }

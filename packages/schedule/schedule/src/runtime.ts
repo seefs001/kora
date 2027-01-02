@@ -5,7 +5,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
-    'schedule': { kind: 'schedule' } & ContextFormed & ScheduleTitles
+    'schedule': { kind: 'schedule' } & ContextFormed & ScheduleTitles & ScheduleChangeMetadata
   }
 }
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -58,6 +58,13 @@ interface ScheduleTitles {
   readonly scheduleTitle?: string
   /** Batch titles keyed by the schedule_id in reminders_json. */
   readonly scheduleTitles?: Readonly<Record<string, string>>
+}
+
+/** Structured metadata attached to committed task change notices. */
+interface ScheduleChangeMetadata {
+  readonly event?: 'change'
+  readonly change?: 'created' | 'updated' | 'deleted'
+  readonly scheduleId?: ScheduleId
 }
 
 /** Resolved deployment limits of one runtime. */

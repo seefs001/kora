@@ -13,9 +13,59 @@ interface TurnNavigatorProps {
   readonly activeTurn: number | null
   /** Turn whose jump is still paging history in; its mark pulses. */
   readonly busyTurn: number | null
+  /** Cluster consecutive quiet background turns into dimmed dots (disabled in verbose mode). */
+  readonly clusterQuiet?: boolean | undefined
   readonly onNavigate: (item: TurnRailItem) => void
   readonly onHiddenBlur?: () => void
   readonly t: ChatViewSlotProps['t']
+}
+
+type DisplayRailEntry =
+  | {
+    readonly kind: 'turn'
+    readonly keyTurn: number
+    readonly item: TurnRailItem
+  }
+  | {
+    readonly kind: 'quiet-cluster'
+    readonly keyTurn: number
+    readonly items: readonly TurnRailItem[]
+    readonly first: TurnRailItem
+    readonly last: TurnRailItem
+  }
+
+function buildDisplayRailEntries(
+  items: readonly TurnRailItem[],
+  clusterQuiet: boolean,
+): readonly DisplayRailEntry[] {
+  if (!clusterQuiet) {
+    return items.map(item => ({ kind: 'turn', keyTurn: item.turn, item }))
+  }
+  const entries: DisplayRailEntry[] = []
+  for (let index = 0; index < items.length; index += 1) {
+    const current = items[index]
+    if (current === undefined) continue
+    if (current.quiet === true) {
+      const cluster: TurnRailItem[] = [current]
+      while (index + 1 < items.length && items[index + 1]?.quiet === true) {
+        const next = items[index + 1]
+        if (next === undefined) break
+        cluster.push(next)
+        index += 1
+      }
+      const last = cluster.at(-1) ?? current
+      entries.push({
+        kind: 'quiet-cluster',
+        keyTurn: current.turn,
+        items: cluster,
+        first: current,
+        last,
+      })
+    } else {
+      entries.push({ kind: 'turn', keyTurn: current.turn, item: current })
+    }
+  }
+  return entries
 }
 
 /** Imperative controls for known turns; unknown turn numbers are ignored. */
@@ -40,7 +90,7 @@ function preferredScrollBehavior(): 'auto' | 'smooth' {
 }
 
 interface TurnMarkProps extends Pick<TurnNavigatorProps, 'onNavigate' | 't'> {
-  readonly item: TurnRailItem
+  readonly entry: DisplayRailEntry
   readonly index: number
   readonly active: boolean
   readonly busy: boolean
@@ -51,36 +101,44 @@ interface TurnMarkProps extends Pick<TurnNavigatorProps, 'onNavigate' | 't'> {
 }
 
 const TurnMark = memo(function TurnMark({
-  item, index, active, busy, previewId, registerElement, onNavigate, onPreview, onFocusChange, t,
+  entry, index, active, busy, previewId, registerElement, onNavigate, onPreview, onFocusChange, t,
 }: TurnMarkProps) {
+  const target = entry.kind === 'turn' ? entry.item : entry.first
+  const isQuiet = entry.kind === 'quiet-cluster' || target.quiet === true
   const classes = [css.mark]
-  if (item.anchor.kind === 'unloaded') classes.push(css.markUnloaded)
+  if (isQuiet) classes.push(css.markQuiet)
+  if (target.anchor.kind === 'unloaded') classes.push(css.markUnloaded)
   if (active) classes.push(css.markActive)
   else if (previewId !== undefined) classes.push(css.markPreview)
   if (busy) classes.push(css.markBusy)
+  const ariaLabel = entry.kind === 'quiet-cluster'
+    ? t('chat.turnNavigation.quietCluster', { count: entry.items.length })
+    : t(
+      target.anchor.kind === 'loaded' ? 'chat.turnNavigation.jump' : 'chat.turnNavigation.jumpLoad',
+      { turn: target.turn },
+    )
   return (
     <button
       ref={registerElement}
       data-index={index}
+      data-quiet-cluster={entry.kind === 'quiet-cluster' ? '' : undefined}
+      data-quiet-count={entry.kind === 'quiet-cluster' ? entry.items.length : undefined}
       type="button"
       className={classes.join(' ')}
-      aria-label={t(
-        item.anchor.kind === 'loaded' ? 'chat.turnNavigation.jump' : 'chat.turnNavigation.jumpLoad',
-        { turn: item.turn },
-      )}
+      aria-label={ariaLabel}
       aria-current={active ? 'true' : undefined}
       aria-busy={busy ? 'true' : undefined}
       aria-describedby={previewId}
-      onPointerMove={() => { onPreview(item.turn) }}
-      onClick={() => { onNavigate(item) }}
-      onFocus={() => { onFocusChange(item.turn) }}
+      onPointerMove={() => { onPreview(entry.keyTurn) }}
+      onClick={() => { onNavigate(target) }}
+      onFocus={() => { onFocusChange(entry.keyTurn) }}
       onBlur={() => { onFocusChange(null) }}
     />
   )
 })
 
 function TurnNavigatorRail(
-  { items, activeTurn, busyTurn, onNavigate, onHiddenBlur, t }: TurnNavigatorProps,
+  { items, activeTurn, busyTurn, clusterQuiet = true, onNavigate, onHiddenBlur, t }: TurnNavigatorProps,
   ref: ForwardedRef<TurnNavigatorHandle>,
 ) {
   const [previewTurn, setPreviewTurn] = useState<number | null>(null)
@@ -95,11 +153,26 @@ function TurnNavigatorRail(
   /** While the pointer works the rail, follow must not move it under the hand. */
   const pointerInsideRef = useRef(false)
   const previewId = useId()
+  const displayEntries = useMemo(
+    () => buildDisplayRailEntries(items, clusterQuiet),
+    [items, clusterQuiet],
+  )
+  const itemsByTurn = useMemo(() => {
+    const map = new Map<number, TurnRailItem>()
+    for (const item of items) map.set(item.turn, item)
+    return map
+  }, [items])
   const turnIndexes = useMemo(() => {
     const indexes = new Map<number, number>()
-    items.forEach((item, index) => { indexes.set(item.turn, index) })
+    displayEntries.forEach((entry, index) => {
+      if (entry.kind === 'turn') {
+        indexes.set(entry.item.turn, index)
+      } else {
+        for (const member of entry.items) indexes.set(member.turn, index)
+      }
+    })
     return indexes
-  }, [items])
+  }, [displayEntries])
   const activeIndex = activeTurn === null ? undefined : turnIndexes.get(activeTurn)
   useLayoutEffect(() => { initialization.current.index = activeIndex ?? 0 }, [activeIndex])
   const focusedIndex = focusedTurn === null ? undefined : turnIndexes.get(focusedTurn)
@@ -109,13 +182,13 @@ function TurnNavigatorRail(
     setPreviewTurn(turn)
   }, [])
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLButtonElement>({
-    count: items.length,
-    enabled: items.length >= 2,
+    count: displayEntries.length,
+    enabled: displayEntries.length >= 2,
     directDomUpdates: true,
     directDomUpdatesMode: 'transform',
     useScrollendEvent: true,
     getScrollElement: useCallback(() => scrollerRef.current, []),
-    getItemKey: useCallback((index: number) => items[index]?.turn ?? index, [items]),
+    getItemKey: useCallback((index: number) => displayEntries[index]?.keyTurn ?? index, [displayEntries]),
     estimateSize: () => TURN_SPACING_PX,
     measureElement: () => TURN_SPACING_PX,
     initialRect: { width: 0, height: 0 },
@@ -200,15 +273,14 @@ function TurnNavigatorRail(
 
   useImperativeHandle(ref, (): TurnNavigatorHandle => ({
     activateTurn(turn) {
-      const index = turnIndexes.get(turn)
-      const item = index === undefined ? undefined : items[index]
+      const item = itemsByTurn.get(turn)
       if (item !== undefined) onNavigate(item)
     },
     scrollToTurn(turn) {
       const index = turnIndexes.get(turn)
       if (index !== undefined) scrollToIndex(index, 'always')
     },
-  }), [items, turnIndexes, onNavigate, scrollToIndex])
+  }), [itemsByTurn, turnIndexes, onNavigate, scrollToIndex])
 
   useEffect(() => {
     if (viewHeight <= 0) {
@@ -217,16 +289,16 @@ function TurnNavigatorRail(
     }
     if (activeIndex === undefined || pointerInsideRef.current) return
     const previous = initialization.current.follow
-    if (previous?.index === activeIndex && previous.count === items.length && previous.height === viewHeight) return
-    initialization.current.follow = { index: activeIndex, count: items.length, height: viewHeight }
-    const behavior = previous?.count === items.length && previous.height === viewHeight
+    if (previous?.index === activeIndex && previous.count === displayEntries.length && previous.height === viewHeight) return
+    initialization.current.follow = { index: activeIndex, count: displayEntries.length, height: viewHeight }
+    const behavior = previous?.count === displayEntries.length && previous.height === viewHeight
       ? preferredScrollBehavior()
       : 'instant'
     scrollToIndex(activeIndex, 'if-needed', behavior)
-  }, [activeIndex, items.length, viewHeight, scrollToIndex])
+  }, [activeIndex, displayEntries.length, viewHeight, scrollToIndex])
 
-  if (items.length < 2) return null
-  const preview = previewIndex === undefined ? undefined : items[previewIndex]
+  if (displayEntries.length < 2) return null
+  const previewEntry = previewIndex === undefined ? undefined : displayEntries[previewIndex]
   const previewPosition = virtualItems.find(item => item.index === previewIndex)
   const fadeClasses = [css.scroller]
   if (scrollTop > 1) fadeClasses.push(css.fadeTop)
@@ -249,16 +321,20 @@ function TurnNavigatorRail(
         <div ref={scrollerRef} className={fadeClasses.join(' ')}>
           <div ref={virtualizer.containerRef} className={css.marks}>
             {virtualItems.map(({ index, key }) => {
-              const item = items[index]
-              if (item === undefined) return null
+              const entry = displayEntries[index]
+              if (entry === undefined) return null
+              const isEntryActive = activeIndex === index
+              const isEntryBusy = entry.kind === 'turn'
+                ? entry.item.turn === busyTurn
+                : entry.items.some(member => member.turn === busyTurn)
               return (
                 <TurnMark
                   key={key}
-                  item={item}
+                  entry={entry}
                   index={index}
-                  active={item.turn === activeTurn}
-                  busy={item.turn === busyTurn}
-                  previewId={item.turn === previewTurn ? previewId : undefined}
+                  active={isEntryActive}
+                  busy={isEntryBusy}
+                  previewId={previewIndex === index ? previewId : undefined}
                   registerElement={virtualizer.measureElement}
                   onNavigate={onNavigate}
                   onPreview={setPreviewTurn}
@@ -269,7 +345,7 @@ function TurnNavigatorRail(
             })}
           </div>
         </div>
-        {preview !== undefined && previewPosition !== undefined && (
+        {previewEntry !== undefined && previewPosition !== undefined && (
           <div
             id={previewId}
             role="tooltip"
@@ -278,10 +354,30 @@ function TurnNavigatorRail(
               '--turn-preview-center': `${String(previewPosition.start + previewPosition.size / 2 - scrollTop)}px`,
             } as CSSProperties}
           >
-            <div className={css.previewPrompt}>
-              {preview.prompt || t('chat.turnNavigation.turn', { turn: preview.turn })}
-            </div>
-            {preview.response !== '' && <div className={css.previewResponse}>{preview.response}</div>}
+            {previewEntry.kind === 'quiet-cluster' ? (
+              <>
+                <div className={css.previewPrompt}>
+                  {t('chat.turnNavigation.quietClusterPreview', { count: previewEntry.items.length })}
+                </div>
+                <div className={css.previewResponse}>
+                  {previewEntry.items.length > 1
+                    ? t('chat.turnNavigation.quietRange', {
+                      start: previewEntry.first.turn,
+                      end: previewEntry.last.turn,
+                    })
+                    : t('chat.turnNavigation.turn', { turn: previewEntry.first.turn })}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className={css.previewPrompt}>
+                  {previewEntry.item.prompt || t('chat.turnNavigation.turn', { turn: previewEntry.item.turn })}
+                </div>
+                {previewEntry.item.response !== '' && (
+                  <div className={css.previewResponse}>{previewEntry.item.response}</div>
+                )}
+              </>
+            )}
           </div>
         )}
       </nav>

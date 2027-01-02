@@ -2,7 +2,7 @@
  * Shared Scheme-1 event-notice presentation (`EventNoticeView`), reusable
  * `'conversation.chat.event-notice.shell'` Factory (`EventNoticeShell`),
  * `'conversation.chat.event-notice.host'` chain dispatcher (`EventNoticeHost`),
- * and same-turn consecutive `turn-trigger` batch wrapper (`TurnTriggerBatchSeat`).
+ * and generalized consecutive notice batch wrapper (`NoticeBatchView`).
  */
 import {
   memo, useCallback, useId, useMemo, useRef, useState,
@@ -66,6 +66,7 @@ import {
   extractPreviewExcerpt,
   resolveSessionInfo,
   summarizeEventNoticeBatch,
+  type EventNoticeBatchEntry,
 } from './event-notice-parser.ts'
 import { formatMessageClock } from './message-chrome.ts'
 import { useDisclosure } from './use-disclosure.ts'
@@ -113,9 +114,9 @@ export function referencedSessionIdsForNode(
   return ids.length === 0 ? EMPTY_SESSION_IDS : ids
 }
 
-function referencedSessionIdsForNodes(nodes: readonly ContextMessageNode[]): readonly SessionId[] {
+function referencedSessionIdsForEntries(items: readonly EventNoticeBatchEntry[]): readonly SessionId[] {
   const ids: SessionId[] = []
-  for (const node of nodes) collectNodeSessionIds(node, ids)
+  for (const item of items) collectNodeSessionIds(item.node, ids)
   return ids.length === 0 ? EMPTY_SESSION_IDS : ids
 }
 
@@ -687,6 +688,7 @@ export const EventNoticeView = memo(function EventNoticeView({
       data-event-notice=""
       data-event-notice-role={role}
       data-event-notice-kind={model.sourceKind ?? undefined}
+      data-event-notice-salience={model.salience}
       data-open={expanded || undefined}
       data-in-batch={inBatch || undefined}
     >
@@ -887,19 +889,19 @@ export const EventNoticeHost = memo(function EventNoticeHost({
 })
 
 /**
- * Aggregated batch bar for 2+ consecutive non-compact `turn-trigger` nodes in the
- * same Turn. Expands in-place to show each individual trigger row (preserving
- * keyed overrides, chain plugins, HoverCards, and navigation).
+ * Aggregated batch bar for 2+ consecutive `context` and/or `turn-trigger`
+ * event notices at the same boundary. Expands in-place to show each individual
+ * notice row (preserving keyed overrides, chain plugins, HoverCards, and navigation).
  */
-export const TurnTriggerBatchView = memo(function TurnTriggerBatchView({
-  nodes,
+export const NoticeBatchView = memo(function NoticeBatchView({
+  items,
   currentSessionId,
   sessions,
   useSessions,
   t,
   children,
 }: {
-  readonly nodes: readonly ContextMessageNode[]
+  readonly items: readonly EventNoticeBatchEntry[]
   readonly currentSessionId?: SessionId | undefined
   readonly sessions?: SessionListState | undefined
   readonly useSessions?: ChatViewSlotProps['useSessions'] | undefined
@@ -909,16 +911,23 @@ export const TurnTriggerBatchView = memo(function TurnTriggerBatchView({
   const { expanded, toggle } = useDisclosure(0)
   const rootRef = useRef<HTMLDivElement>(null)
   const bodyId = useId()
-  const referencedIds = useMemo(() => referencedSessionIdsForNodes(nodes), [nodes])
+  const referencedIds = useMemo(() => referencedSessionIdsForEntries(items), [items])
   const subscribedSessions = useNarrowSessions(useSessions, referencedIds, currentSessionId)
   const resolvedSessions = sessions ?? subscribedSessions
   const batch = useMemo(
-    () => summarizeEventNoticeBatch(nodes, t, currentSessionId, resolvedSessions),
-    [nodes, t, currentSessionId, resolvedSessions],
+    () => summarizeEventNoticeBatch(items, t, currentSessionId, resolvedSessions),
+    [items, t, currentSessionId, resolvedSessions],
   )
   const date = batch.time === undefined ? null : new Date(batch.time)
   const isoDate = date !== null && Number.isFinite(date.getTime()) ? date.toISOString() : null
   const timeText = batch.time === undefined ? null : formatMessageClock(batch.time, t)
+  const batchGlyph = (size: number) => (
+    batch.stateDot !== undefined
+      ? <StateDot state={batch.stateDot} size={8} />
+      : batch.icon === 'schedule' || batch.icon === 'subagent'
+        ? <EventNoticeIconGlyph icon={batch.icon} size={size} />
+        : <IconLayersOutlineRegular size={size} />
+  )
 
   const mainTrigger = (
     <button
@@ -929,9 +938,7 @@ export const TurnTriggerBatchView = memo(function TurnTriggerBatchView({
       onClick={toggle}
     >
       <span className={css.leading} aria-hidden>
-        {batch.stateDot !== undefined
-          ? <StateDot state={batch.stateDot} size={8} />
-          : <IconLayersOutlineRegular size={14} />}
+        {batchGlyph(14)}
       </span>
       <span className={css.entity} title={expanded || batch.previewItems.length === 0 ? batch.title : undefined}>{batch.title}</span>
       {batch.statusTags.map((tag, index) => (
@@ -955,9 +962,7 @@ export const TurnTriggerBatchView = memo(function TurnTriggerBatchView({
     <div className={css.hoverCardBody} data-event-notice-hovercard>
       <div className={css.hoverCardHeader}>
         <span className={css.leading} aria-hidden>
-          {batch.stateDot !== undefined
-            ? <StateDot state={batch.stateDot} size={8} />
-            : <IconLayersOutlineRegular size={13} />}
+          {batchGlyph(13)}
         </span>
         <span className={css.hoverCardTitle}>{batch.title}</span>
       </div>
@@ -987,10 +992,12 @@ export const TurnTriggerBatchView = memo(function TurnTriggerBatchView({
     <section
       ref={rootRef}
       className={css.root}
-      data-turn-trigger=""
-      data-turn-trigger-batch={nodes.length}
+      data-turn-trigger={batch.role === 'turn-trigger' ? '' : undefined}
+      data-turn-trigger-batch={batch.role === 'turn-trigger' ? items.length : undefined}
+      data-notice-batch={items.length}
       data-event-notice=""
-      data-event-notice-role="turn-trigger"
+      data-event-notice-role={batch.role}
+      data-event-notice-salience={batch.salience}
       data-open={expanded || undefined}
     >
       <div className={css.bar}>
@@ -1022,7 +1029,12 @@ export const TurnTriggerBatchView = memo(function TurnTriggerBatchView({
         </div>
       </div>
       {expanded && (
-        <div id={bodyId} className={css.batchBody} data-turn-trigger-batch-list="">
+        <div
+          id={bodyId}
+          className={css.batchBody}
+          data-notice-batch-list=""
+          data-turn-trigger-batch-list={batch.role === 'turn-trigger' ? '' : undefined}
+        >
           {children}
         </div>
       )}

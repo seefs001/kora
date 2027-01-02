@@ -1,35 +1,20 @@
 /** Ordered Chat rows, local echoes, and running status share the flow slot's parent. */
-import { memo, type ReactElement } from 'react'
+import { memo, useCallback, type ReactElement, type ReactNode } from 'react'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { RenderEntry } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
-import type { ChatConversationViewNode, ChatNode } from '../contract/chat-nodes.ts'
 import type { ChatFlowSlotProps } from '../contract/slots.ts'
-import type { ChatSnapshot, ContextMessageNode } from '../contract/snapshot.ts'
+import type { ChatSnapshot } from '../contract/snapshot.ts'
+import { groupChatFlowEntries } from '../conversation-nodes/quiet-activity.ts'
 import { ChatNodeSeat } from './ChatNodeSeat.tsx'
 import { ChatGroupSeat } from './ChatGroupSeat.tsx'
-import { TurnTriggerBatchView } from './EventNoticeView.tsx'
+import { NoticeBatchView } from './EventNoticeView.tsx'
 import { PendingSteeringBubble, PendingSubmissionBubble } from './MessageItem.tsx'
+import { QuietActivityGroupView } from './QuietActivityGroupView.tsx'
 import { chatRenderKey } from './render-entry.ts'
 import { RunningStatus } from './RunningStatus.tsx'
-import { turnTriggerDetails } from './turn-trigger.ts'
 import viewCss from './ChatView.module.css'
 import noticeCss from './EventNoticeView.module.css'
-
-function turnOfNode(node: ChatConversationViewNode | undefined): number | undefined {
-  const location = node?.location
-  if (location === undefined) return undefined
-  return location.kind === 'turn' || location.kind === 'step' ? location.turn.turn : undefined
-}
-
-function asBatchableTurnTrigger(node: ChatConversationViewNode | undefined): (ChatNode<'turn-trigger'> & { readonly turn: number }) | null {
-  if (node === undefined || node.kind !== 'turn-trigger') return null
-  const turn = turnOfNode(node)
-  if (turn === undefined) return null
-  const routed = node as ChatNode<'turn-trigger'>
-  if (turnTriggerDetails(routed.data).compact) return null
-  return Object.assign({}, routed, { turn })
-}
 
 function openTurnOf(snapshot: ChatSnapshot) {
   const lastTurn = snapshot.timeline.turnOrder.at(-1)
@@ -81,6 +66,11 @@ export const ChatFlow = memo(function ChatFlow({
   cwd, openFile, inspectCall, inspectRequest, forkAt, loadImage, toolHighlights,
 }: ChatFlowSlotProps) {
   const nodeStore = useChat(snapshot => snapshot.nodes)
+  const locations = useChat(snapshot => snapshot.locations)
+  const timeline = useChat(snapshot => snapshot.timeline)
+  const presentationMode = usePresentation(policy => policy.mode)
+  const foldCompleted = usePresentation(policy => policy.foldCompletedTurns)
+  const collapseTiming = usePresentation(policy => policy.collapseTiming)
   const running = useSession(snapshot => snapshot.running)
   const disconnected = useConnectionState(state => state === 'disconnected' || state === 'connecting')
   const latestTurnAnchor = useChat(snapshot => snapshot.navigation.items().at(-1)?.anchorKey)
@@ -102,74 +92,95 @@ export const ChatFlow = memo(function ChatFlow({
     useStore, actions, renderSlot, t, useGroupAction, deferCollapse,
     cwd, openFile, inspectCall, inspectRequest, forkAt, loadImage,
   }
-  const rows: ReactElement[] = []
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index]
-    if (entry === undefined) continue
+  const renderEntry = (entry: RenderEntry): ReactElement => {
     switch (entry.kind) {
-      case 'node': {
-        const firstTrigger = entry.groupPart === undefined
-          ? asBatchableTurnTrigger(nodeStore.get(entry.key))
-          : null
-        if (firstTrigger !== null) {
-          const batchEntries: Extract<RenderEntry, { kind: 'node' }>[] = [entry]
-          const batchNodes: ContextMessageNode[] = [firstTrigger.data]
-          while (index + 1 < entries.length) {
-            const nextEntry = entries[index + 1]
-            if (nextEntry === undefined || nextEntry.kind !== 'node' || nextEntry.groupPart !== undefined) break
-            const nextTrigger = asBatchableTurnTrigger(nodeStore.get(nextEntry.key))
-            if (nextTrigger === null || nextTrigger.turn !== firstTrigger.turn) break
-            batchEntries.push(nextEntry)
-            batchNodes.push(nextTrigger.data)
-            index += 1
-          }
-          if (batchEntries.length >= 2) {
-            const batchKey = chatRenderKey(entry)
-            rows.push(
-              <div
-                key={batchKey}
-                className={viewCss.flowItem}
-                data-chat-anchor-key={entry.key}
-                data-chat-flow-key={entry.key}
-                data-chat-paging-anchor=""
-                data-chat-node-key={entry.key}
-                data-chat-flow-kind="turn-trigger"
-                data-chat-turn={firstTrigger.turn}
-              >
-                <TurnTriggerBatchView
-                  nodes={batchNodes}
-                  currentSessionId={sessionId}
-                  useSessions={useSessions}
-                  t={t}
-                >
-                  {batchEntries.map(member => (
-                    <div key={chatRenderKey(member)} className={noticeCss.batchItem}>
-                      <ChatNodeSeat {...seatProps} nodeKey={member.key} />
-                    </div>
-                  ))}
-                </TurnTriggerBatchView>
-              </div>,
-            )
-            break
-          }
-        }
-        rows.push(
+      case 'node':
+        return (
           <ChatNodeSeat {...seatProps} key={chatRenderKey(entry)} nodeKey={entry.key}
-            {...entry.groupPart === undefined ? {} : { groupPart: entry.groupPart }} />,
+            {...entry.groupPart === undefined ? {} : { groupPart: entry.groupPart }} />
         )
-        break
-      }
       case 'group':
-        rows.push(
+        return (
           <ChatGroupSeat {...seatProps} key={chatRenderKey(entry)} groupKey={entry.key}
             sessionId={sessionId} toolHighlights={toolHighlights}
-            useChatGroup={useChatGroup} useGroupHeaderAction={useGroupHeaderAction} />,
+            useChatGroup={useChatGroup} useGroupHeaderAction={useGroupHeaderAction} />
         )
-        break
       default:
-        rows.push(assertNever(entry))
+        return assertNever(entry)
     }
   }
+  const renderRawEntries = useCallback(
+    (memberEntries: readonly RenderEntry[]): ReactNode => memberEntries.map(member => renderEntry(member)),
+    [
+      nodeStore, useChatNode, useChatNodeBottom, useChatNodeProcess, usePresentation,
+      useStore, actions, renderSlot, t, useGroupAction, deferCollapse,
+      cwd, openFile, inspectCall, inspectRequest, forkAt, loadImage,
+      sessionId, toolHighlights, useChatGroup, useGroupHeaderAction,
+    ],
+  )
+  const displayItems = groupChatFlowEntries(
+    entries,
+    nodeStore,
+    timeline,
+    { mode: presentationMode, foldCompletedTurns: foldCompleted, collapseTiming },
+    { locations, deferCollapse },
+  )
+  const rows: ReactElement[] = displayItems.map((item) => {
+    switch (item.kind) {
+      case 'entry':
+        return renderEntry(item.entry)
+      case 'notice-batch':
+        return (
+          <div
+            key={item.key}
+            className={viewCss.flowItem}
+            data-chat-anchor-key={item.firstEntry.key}
+            data-chat-flow-key={item.firstEntry.key}
+            data-chat-paging-anchor=""
+            data-chat-node-key={item.firstEntry.key}
+            data-chat-flow-kind={item.hasTrigger ? 'turn-trigger' : 'context'}
+            data-chat-turn={item.turn}
+          >
+            <NoticeBatchView
+              items={item.items}
+              currentSessionId={sessionId}
+              useSessions={useSessions}
+              t={t}
+            >
+              {item.entries.map(member => (
+                <div key={chatRenderKey(member)} className={noticeCss.batchItem}>
+                  <ChatNodeSeat {...seatProps} nodeKey={member.key} />
+                </div>
+              ))}
+            </NoticeBatchView>
+          </div>
+        )
+      case 'quiet-activity':
+        return (
+          <div
+            key={item.key}
+            className={viewCss.flowItem}
+            data-chat-anchor-key={item.anchorKey}
+            data-chat-flow-key={item.key}
+            data-chat-paging-anchor=""
+            data-chat-node-key={item.anchorKey}
+            data-chat-member-keys={item.memberKeys.join(' ')}
+            data-chat-flow-kind="quiet-activity"
+            data-chat-turn={item.firstTurn}
+          >
+            <QuietActivityGroupView
+              group={item}
+              currentSessionId={sessionId}
+              useSessions={useSessions}
+              renderEntries={renderRawEntries}
+              t={t}
+            />
+          </div>
+        )
+      default:
+        return assertNever(item)
+    }
+  })
   const tail = entries.at(-1)
   const node = tail?.kind === 'node' ? nodeStore.get(tail.key) : undefined
   const opensFreshTurn = node?.kind === 'turn-process' && node.location.kind === 'turn'
