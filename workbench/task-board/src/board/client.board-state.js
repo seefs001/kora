@@ -10,6 +10,7 @@ import {
   getRoutineFreshness,
   getTaskRuntime,
   isClosedCategory,
+  isShelvedStage,
   isWaitingStage,
   labelsForProject,
   readPrefs,
@@ -727,17 +728,18 @@ export function useBoardState(props, tb) {
 
   const availFilterStages = React.useMemo(() => {
     if (!state) return []
+    const stageVisible = s => showClosed || !isClosedCategory(s.category) || isShelvedStage(s)
     if (projectFilter !== 'all') {
-      return stagesForProject(state, projectFilter).filter(s => showClosed || !isClosedCategory(s.category))
+      return stagesForProject(state, projectFilter).filter(stageVisible)
     }
     const byKey = new Map()
     for (const s of sortStages(state.stages.filter(item => item.projectId === null))) {
-      if (!showClosed && isClosedCategory(s.category)) continue
+      if (!stageVisible(s)) continue
       byKey.set(stageKeyOf(s), s)
     }
     for (const s of state.stages) {
       if (s.projectId === null) continue
-      if (!showClosed && isClosedCategory(s.category)) continue
+      if (!stageVisible(s)) continue
       const sk = stageKeyOf(s)
       if (!byKey.has(sk)) byKey.set(sk, s)
     }

@@ -30,6 +30,7 @@ import {
   resolveTaskSessionId,
   sortStages,
   stageKeyOf,
+  stageSortGroup,
   stagesForProject,
 } from './client.helpers.js'
 
@@ -426,7 +427,7 @@ export function useBoardActions(boardState, boardView, tb) {
 
   const reorderStageColumn = async (stage, dir) => {
     if (!state) return
-    const same = sortStages(state.stages.filter(s => s.projectId === stage.projectId && s.category === stage.category))
+    const same = sortStages(state.stages.filter(s => s.projectId === stage.projectId && stageSortGroup(s) === stageSortGroup(stage)))
     const idx = same.findIndex(s => s.id === stage.id)
     const nextIdx = idx + dir
     if (idx < 0 || nextIdx < 0 || nextIdx >= same.length) return
@@ -437,7 +438,7 @@ export function useBoardActions(boardState, boardView, tb) {
   }
 
   const renderColIcon = col => {
-    if (col.isStage) return h(StageIcon, { category: col.stage.category, color: col.stage.color, size: 14 })
+    if (col.isStage) return h(StageIcon, { stage: col.stage, category: col.stage.category, color: col.stage.color, size: 14 })
     if (col.priority) return h(PriorityIcon, { priority: col.priority, size: 13 })
     if (col.project) return h('span', { className: 'tbp-dot', style: { background: col.project.color } })
     if (col.label) return h('span', { className: 'tbp-dot', style: { background: col.label.color } })
@@ -449,7 +450,7 @@ export function useBoardActions(boardState, boardView, tb) {
     const canEditStage = col.isStage && state && (projectFilter !== 'all' || col.stage.projectId === null || col.stageIds.size === 1)
     if (canEditStage) {
       const st = col.stage
-      const same = sortStages(state.stages.filter(s => s.projectId === st.projectId && s.category === st.category))
+      const same = sortStages(state.stages.filter(s => s.projectId === st.projectId && stageSortGroup(s) === stageSortGroup(st)))
       const idx = same.findIndex(s => s.id === st.id)
       const peerCount = state.stages.filter(s => s.projectId === st.projectId).length
       items.push(

@@ -45,6 +45,7 @@ import {
   dueTone,
   extractTaskAssetUrls,
   getTaskDependenciesInfo,
+  isCancelledStage,
   isClosedCategory,
   isComposingEvent,
 } from './client.helpers.js'
@@ -281,13 +282,14 @@ export function registerBoardCardsAndLaunch(tb) {
   function UnmetDepsBadge({ depInfo, closed = false, dragging = false }) {
     if (closed || !depInfo || depInfo.unresolved.length === 0) return null
     const hasCancelled = depInfo.cancelled.length > 0
+    const hasShelved = !hasCancelled && (depInfo.shelved?.length ?? 0) > 0
     const count = depInfo.unresolved.length
     const chipLabel = count === 1
       ? tf('depWaitingSingle', { id: depInfo.unresolved[0].identifier })
       : tf('depWaitingMany', { n: count })
     const chip = h('span', {
       className: 'tbp-dep-chip',
-      'data-tone': hasCancelled ? 'danger' : 'warn',
+      'data-tone': hasCancelled ? 'danger' : (hasShelved ? 'neutral' : 'warn'),
     },
     h(hasCancelled ? IconWarningTriangleOutlineRegular : IconClockOutlineRegular, { size: 11 }),
     h('span', null, chipLabel))
@@ -307,7 +309,7 @@ export function registerBoardCardsAndLaunch(tb) {
         h('div', { className: `tbp-dep-hover-head${hasCancelled ? ' is-danger' : ''}` },
           hasCancelled
             ? tf('depHoverCancelledTitle', { n: count })
-            : tf('depHoverTitle', { n: count })),
+            : (hasShelved ? tf('depHoverShelvedTitle', { n: count }) : tf('depHoverTitle', { n: count }))),
         h('div', { className: 'tbp-dep-hover-list' },
           depInfo.unresolved.map(d => h('div', {
             key: d.id,
@@ -391,7 +393,7 @@ export function registerBoardCardsAndLaunch(tb) {
     const stageItems = projectStages.map(st => ({
       key: st.id,
       label: displayStageName(st.name),
-      icon: h(StageIcon, { category: st.category, color: st.color, size: 13 }),
+      icon: h(StageIcon, { stage: st, category: st.category, color: st.color, size: 13 }),
       onSelect: () => onChangeStage(task, st.id),
     }))
     const priorityItems = PRIORITY_ORDER.map(p => ({
@@ -467,7 +469,7 @@ export function registerBoardCardsAndLaunch(tb) {
           className: 'tbp-inline-trigger',
           'aria-label': stage ? displayStageName(stage.name) : t('propStage'),
           onClick: toggle,
-        }, h(StageIcon, { category: stage?.category ?? 'unstarted', color: stage?.color, size: 13 })), 'top'),
+        }, h(StageIcon, { stage, category: stage?.category ?? 'unstarted', color: stage?.color, size: 13 })), 'top'),
       }),
       h('span', { className: 'tbp-card-id' }, identifier),
       h(RuntimeBadge, { rt, onClick: rt?.sessionId && onOpenSession ? () => onOpenSession(rt.sessionId) : undefined }),
@@ -553,7 +555,7 @@ export function registerBoardCardsAndLaunch(tb) {
     subtasks.map(sub => {
       const subStage = stageById?.get(sub.statusId)
       const subDone = subStage?.category === 'completed'
-      const subCancelled = subStage?.category === 'cancelled'
+      const subCancelled = isCancelledStage(subStage)
       const subProj = projectById?.get(sub.projectId) ?? project
       const subIdent = `${subProj?.key ?? 'TASK'}-${sub.number}`
       const subNested = (subtasksByParent?.get(sub.id)?.length ?? 0) > 0

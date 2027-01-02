@@ -52,7 +52,7 @@ export function StickyMorphHeader({
   },
   h('div', { className: 'tbd-sticky-left' },
     StageIcon
-      ? h(StageIcon, { category: stage?.category ?? 'unstarted', color: stage?.color, size: 13 })
+      ? h(StageIcon, { stage, category: stage?.category ?? 'unstarted', color: stage?.color, size: 13 })
       : h('span', { className: 'tbd-sticky-dot', style: { background: stage?.color || 'var(--dsw-alias-label-tertiary)' } }),
     h('button', {
       type: 'button',

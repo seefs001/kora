@@ -552,7 +552,7 @@ window.__ModuleLoader__.load({
           createdTask ? h('div', { className: 'tbp-banner', role: 'status' },
             h('span', { style: { flex: 1 } }, tf('routineRetryHint', { id: createdTask.identifier || createdTask.taskId }))) : null,
           !createdTask && latestActive ? h('div', { className: 'tbp-banner tbp-routine-active-banner' },
-            h(StageIcon, { category: latestActiveStage?.category ?? 'started', color: latestActiveStage?.color, size: 13 }),
+            h(StageIcon, { stage: latestActiveStage, category: latestActiveStage?.category ?? 'started', color: latestActiveStage?.color, size: 13 }),
             h('span', { className: 'tbp-routine-active-copy' },
               activeTasks.length === 1
                 ? tf('routineActiveBannerOne', { id: latestActiveIdent, title: latestActive.title })
@@ -599,7 +599,7 @@ window.__ModuleLoader__.load({
                 options: availStages.map(s => ({
                   value: s.id,
                   label: displayStageName(s.name),
-                  icon: h(StageIcon, { category: s.category, color: s.color, size: 13 }),
+                  icon: h(StageIcon, { stage: s, category: s.category, color: s.color, size: 13 }),
                 })),
                 onChange: setStatusId,
               })) : null),
@@ -953,7 +953,7 @@ window.__ModuleLoader__.load({
                       className: 'tbp-rd-run-row',
                       onClick: () => onSelectTask(tk.id),
                     },
-                    h(StageIcon, { category: st?.category ?? 'unstarted', color: st?.color, size: 13 }),
+                    h(StageIcon, { stage: st, category: st?.category ?? 'unstarted', color: st?.color, size: 13 }),
                     h('span', { className: 'tbp-card-id' }, ident),
                     h('span', { className: 'tbp-rd-run-title', title: tk.title }, tk.title),
                     h(RuntimeBadge, { rt }),
@@ -1104,7 +1104,7 @@ window.__ModuleLoader__.load({
                 className: 'tbp-rc-active-chip',
                 onClick: e => { e.stopPropagation(); onSelectTask(activeTk.id) },
               },
-              h(StageIcon, { category: activeSt?.category ?? 'started', color: activeSt?.color, size: 12 }),
+              h(StageIcon, { stage: activeSt, category: activeSt?.category ?? 'started', color: activeSt?.color, size: 12 }),
               h('span', { className: 'tbp-card-id' }, activeIdent),
               h(RuntimeBadge, { rt: activeRt }),
               activeTasks.length > 1 ? h('span', { className: 'tbp-rc-active-more' }, `+${activeTasks.length - 1}`) : null)

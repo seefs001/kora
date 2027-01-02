@@ -392,7 +392,7 @@ export function registerBoardPickers(tb) {
         .map(s => ({
           id: s.id,
           label: displayStageName(s.name),
-          icon: h(StageIcon, { category: s.category, color: s.color, size: 13 }),
+          icon: h(StageIcon, { stage: s, category: s.category, color: s.color, size: 13 }),
         }))
     } else if (mode === 'priority') {
       items = PRIORITY_ORDER

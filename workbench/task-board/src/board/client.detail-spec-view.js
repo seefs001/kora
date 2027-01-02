@@ -38,12 +38,14 @@ import {
   IconPanelRight,
   StageIcon,
   buildTaskDeepLink,
+  cancelStageForStages,
   getMissingRequiredEvidences,
   getNextLogicalStage,
   getTaskDependenciesInfo,
   getTaskRuntime,
   hasAsBuiltSection,
   hasUnpublishedSpec,
+  isCancelledStage,
   isClosedCategory,
   isReviewOrDoneStage,
   isReviewStage,
@@ -112,10 +114,10 @@ export function registerDetailSpecView(tb) {
       [projectStages, currentStage],
     )
     const cancelledStage = React.useMemo(
-      () => projectStages.find(s => s.category === 'cancelled') ?? null,
+      () => cancelStageForStages(projectStages),
       [projectStages],
     )
-    const canCancelTask = Boolean(cancelledStage && currentStage?.category !== 'cancelled')
+    const canCancelTask = Boolean(cancelledStage && currentStage?.id !== cancelledStage.id && !isCancelledStage(currentStage))
 
     const isWideRail = useMediaQuery('(min-width: 920px)', true)
     const isSplitWide = useMediaQuery('(min-width: 1120px)', false)
@@ -491,7 +493,7 @@ export function registerDetailSpecView(tb) {
               : primaryAction.kind === 'done'
                 ? h(IconCheckOutlineRegular, { size: 12 })
                 : primaryAction.kind === 'advance' && nextStage
-                  ? h(StageIcon, { category: nextStage.category, color: nextStage.color, size: 12 })
+                  ? h(StageIcon, { stage: nextStage, category: nextStage.category, color: nextStage.color, size: 12 })
                   : h(IconPlayOutlineRegular, { size: 12 }),
           onClick: onRunPrimary,
         },
@@ -527,7 +529,7 @@ export function registerDetailSpecView(tb) {
             ? h(Button, {
               size: 'sm',
               variant: 'outline',
-              icon: h(StageIcon, { category: nextStage.category, color: nextStage.color, size: 12 }),
+              icon: h(StageIcon, { stage: nextStage, category: nextStage.category, color: nextStage.color, size: 12 }),
               onClick: () => void handleAdvanceStageFromTopbar(),
             }, tf('specQuickAdvance', { stage: displayStageName(nextStage.name) }))
             : h(Button, {
@@ -603,7 +605,7 @@ export function registerDetailSpecView(tb) {
       canMoveToReviewSnapshot ? {
         key: 'move-review-snapshot',
         label: t('patchMoveReviewSnapshot'),
-        icon: h(StageIcon, { category: reviewStage.category, color: reviewStage.color, size: 12 }),
+        icon: h(StageIcon, { stage: reviewStage, category: reviewStage.category, color: reviewStage.color, size: 12 }),
         disabled: snapBusy,
         onSelect: () => void handleMoveReviewSnapshotInSpec(),
       } : null,

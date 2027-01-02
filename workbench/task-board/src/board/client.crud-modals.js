@@ -521,7 +521,7 @@ export function registerBoardCrudModals(tb) {
           options: peers.map(p => ({
             value: p.id,
             label: `${displayStageName(p.name)} (${t(`cat_${p.category}`)})`,
-            icon: h(StageIcon, { category: p.category, color: p.color, size: 13 }),
+            icon: h(StageIcon, { stage: p, category: p.category, color: p.color, size: 13 }),
           })),
           onChange: setTargetId,
         })) : null))

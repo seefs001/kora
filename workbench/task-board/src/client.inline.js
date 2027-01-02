@@ -323,7 +323,7 @@ window.__ModuleLoader__.load({
     function createSessionPanelSection(api) {
       const {
         store, t, tf, cwdOf, resolveSession, openTasksOf, taskIdent, useSlice, shallowEq,
-        peekTask, stagesFor, taskRtOf, isClosed, isErrReason, stageLbl, getLang, ATTN,
+        peekTask, stagesFor, taskRtOf, isClosed, isWaitingStage, isShelvedStage, isErrReason, stageLbl, getLang, ATTN,
         formatOpError, useCos, wrapTip, setModal, getModalState, taskMenuItems,
       } = api
 
@@ -417,7 +417,11 @@ window.__ModuleLoader__.load({
 
         const toggleTarget = (sub, done) => {
           const stages = stagesFor(state, sub.projectId)
-          return done ? stages.find(s => !isClosed(s.category)) : stages.find(s => s.category === 'completed')
+          return done
+            ? (stages.find(s => s.category === 'unstarted' && !isShelvedStage(s))
+              ?? stages.find(s => s.category === 'started' && !isWaitingStage(s) && !isShelvedStage(s))
+              ?? stages.find(s => !isClosed(s.category)))
+            : stages.find(s => s.category === 'completed')
         }
 
         const createQuick = e => {
@@ -713,7 +717,7 @@ window.__ModuleLoader__.load({
                   kind: 'mentioned',
                   icon: dot(mtStage?.color, 'tbc-dt tbc-dt-row'),
                   title: mt.title,
-                  titleCls: isClosed(mtStage?.category) ? 'tbc-dn' : undefined,
+                  titleCls: isClosed(mtStage?.category) && !isShelvedStage(mtStage) ? 'tbc-dn' : undefined,
                   detail: mtDetail,
                   onClick: () => peek(mt.id),
                   trailProps: hoverTrail(mt.id),

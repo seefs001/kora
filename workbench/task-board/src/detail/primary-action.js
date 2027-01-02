@@ -1,4 +1,6 @@
 const REVIEW_STAGE_RE = /review|验收|审查/i
+const SHELVED_STAGE_RE = /shelv(?:ed|e)|on\s*hold|paused?|parked|deferred|搁置|暂缓|挂起/i
+const isShelvedStage = s => Boolean(s && (s.id === 'stg_shelved' || SHELVED_STAGE_RE.test(String(s.name ?? ''))))
 const IS_MAC = typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || '')
 
 export const MOD_KEY = IS_MAC ? '⌘' : 'Ctrl'
@@ -269,7 +271,7 @@ export function buildAgentContextMarkdown({
       if (!dep) continue
       const dp = projectById.get(dep.projectId)
       const ds = stageById.get(dep.statusId)
-      const mark = ds?.category === 'completed' ? 'x' : (ds?.category === 'cancelled' ? '-' : ' ')
+      const mark = ds?.category === 'completed' ? 'x' : (ds?.category === 'cancelled' && !isShelvedStage(ds) ? '-' : ' ')
       const stLabel = ds ? displayStageName(ds.name) : ''
       lines.push(`- [${mark}] ${dp?.key ?? 'TASK'}-${dep.number} ${dep.title}${stLabel ? ` (${stLabel})` : ''}`)
     }

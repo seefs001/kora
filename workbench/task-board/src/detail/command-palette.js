@@ -203,7 +203,7 @@ export function TaskCommandPalette({
         group: t('cmdGroupStage'),
         label: tf('cmdMoveToStage', { stage: name }),
         keywords: `stage status move jieduan jd zhuangtai zt qiehuan qh ${st.name} ${name} ${st.category}`,
-        icon: h(StageIcon, { category: st.category, color: st.color, size: 13 }),
+        icon: h(StageIcon, { stage: st, category: st.category, color: st.color, size: 13 }),
         run: () => onRunCommand(`stage:${st.id}`),
       })
     }

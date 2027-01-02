@@ -13,6 +13,7 @@ import {
   findTaskIds,
   firstStartedStage,
   isAutoLinkCandidateFile,
+  mapStageToProject,
   isClosedCategory,
   labelsForProject,
   normalizeCwd,
@@ -955,9 +956,8 @@ function normalizeUpdateStage(state, projectId, targetTask, rawStageRef) {
   if (projectId === targetTask.projectId && projectStages.some(s => s.id === targetTask.statusId)) {
     return targetTask.statusId
   }
-  const prevStage = state.stages.find(s => s.id === targetTask.statusId)
-  const sameCategory = prevStage ? projectStages.find(s => s.category === prevStage.category) : null
-  return (sameCategory ?? defaultStageForProject(state, projectId) ?? projectStages[0]).id
+  const mapped = mapStageToProject(state, targetTask.statusId, projectId)
+  return (mapped ?? defaultStageForProject(state, projectId) ?? projectStages[0]).id
 }
 
 function sameStringSet(a, b) {

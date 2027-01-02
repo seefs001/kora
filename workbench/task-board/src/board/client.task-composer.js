@@ -758,7 +758,7 @@ export function registerBoardTaskComposer(tb) {
               options: availStages.map(s => ({
                 value: s.id,
                 label: displayStageName(s.name),
-                icon: h(StageIcon, { category: s.category, color: s.color, size: 13 }),
+                icon: h(StageIcon, { stage: s, category: s.category, color: s.color, size: 13 }),
               })),
               onChange: setStatusId,
             })) : null,
@@ -819,7 +819,7 @@ export function registerBoardTaskComposer(tb) {
                   return {
                     value: tk.id,
                     label: `${tb.api.taskIdent(state, tk)} · ${tk.title}`,
-                    icon: st ? h(StageIcon, { category: st.category, color: st.color, size: 13 }) : undefined,
+                    icon: st ? h(StageIcon, { stage: st, category: st.category, color: st.color, size: 13 }) : undefined,
                   }
                 }),
                 onChange: setTargetId,

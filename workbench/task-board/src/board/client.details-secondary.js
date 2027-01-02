@@ -218,7 +218,7 @@ export function renderDetailsSecondarySections(detailState, detailActions, detai
                 key: st.id,
                 label: displayStageName(st.name),
                 keywords: `${st.name} ${st.category}`,
-                icon: h(StageIcon, { category: st.category, color: st.color, size: 13 }),
+                icon: h(StageIcon, { stage: st, category: st.category, color: st.color, size: 13 }),
                 onSelect: () => void changeSubtaskStage(sub, st.id),
               })),
               trigger: ({ toggle }) => wrapTip(subStage ? displayStageName(subStage.name) : t('subtaskStageAria'), h('button', {
@@ -227,7 +227,7 @@ export function renderDetailsSecondarySections(detailState, detailActions, detai
                 disabled: busy,
                 'aria-label': `${t('subtaskStageAria')}: ${subIdent}`,
                 onClick: toggle,
-              }, h(StageIcon, { category: subStage?.category ?? 'unstarted', color: subStage?.color, size: 12 })), 'top'),
+              }, h(StageIcon, { stage: subStage, category: subStage?.category ?? 'unstarted', color: subStage?.color, size: 12 })), 'top'),
             }),
             h('span', { className: 'tbp-card-id' }, subIdent),
             isRenaming

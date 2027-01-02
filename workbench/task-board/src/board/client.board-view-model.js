@@ -2,7 +2,6 @@ import {
   PRIORITY_ORDER,
   PRIORITY_SCORE,
   React,
-  STAGE_CATEGORIES,
   VALID_LAYOUTS,
   VIEW_LIMITS,
   triageRankOf,
@@ -14,12 +13,14 @@ import {
   getTaskRuntime,
   isClosedCategory,
   isReviewStage,
+  isShelvedStage,
   isWaitingStage,
   labelsForProject,
   pickTaskRuntime,
   resolveTaskSessionId,
   sortStages,
   stageKeyOf,
+  stageSortGroup,
   stagesForProject,
 } from './client.helpers.js'
 
@@ -57,7 +58,7 @@ export function useBoardViewModel(boardState, tb) {
       if (activeDeskObj && !taskMatchesDesk(tk, activeDeskObj)) return false
       if (projectFilter !== 'all' && tk.projectId !== projectFilter) return false
       const st = stageById.get(tk.statusId)
-      if (!showClosed && st && isClosedCategory(st.category)) return false
+      if (!showClosed && st && isClosedCategory(st.category) && !isShelvedStage(st)) return false
       return true
     }
     const matchesTask = tk => {
@@ -158,8 +159,9 @@ export function useBoardViewModel(boardState, tb) {
       || (b.number - a.number)
     ))
     if (groupBy === 'stage') {
+      const stageVisible = s => showClosed || !isClosedCategory(s.category) || isShelvedStage(s)
       if (projectFilter !== 'all') {
-        const list = stagesForProject(state, projectFilter).filter(s => showClosed || !isClosedCategory(s.category))
+        const list = stagesForProject(state, projectFilter).filter(stageVisible)
         return list.map(s => {
           const raw = visibleTasks.filter(tk => tk.statusId === s.id)
           return {
@@ -177,7 +179,7 @@ export function useBoardViewModel(boardState, tb) {
       const globals = sortStages(state.stages.filter(s => s.projectId === null))
       const byKey = new Map()
       for (const s of globals) {
-        if (!showClosed && isClosedCategory(s.category)) continue
+        if (!stageVisible(s)) continue
         const sk = stageKeyOf(s)
         byKey.set(sk, {
           key: sk,
@@ -192,7 +194,7 @@ export function useBoardViewModel(boardState, tb) {
       }
       for (const s of state.stages) {
         if (s.projectId === null) continue
-        if (!showClosed && isClosedCategory(s.category)) continue
+        if (!stageVisible(s)) continue
         const sk = stageKeyOf(s)
         if (byKey.has(sk)) {
           byKey.get(sk).stageIds.add(s.id)
@@ -210,8 +212,8 @@ export function useBoardViewModel(boardState, tb) {
         }
       }
       const cols = [...byKey.values()].toSorted((a, b) => {
-        const catDiff = STAGE_CATEGORIES.indexOf(a.stage.category) - STAGE_CATEGORIES.indexOf(b.stage.category)
-        if (catDiff !== 0) return catDiff
+        const groupDiff = stageSortGroup(a.stage) - stageSortGroup(b.stage)
+        if (groupDiff !== 0) return groupDiff
         return (a.stage.position - b.stage.position) || a.title.localeCompare(b.title)
       })
       for (const tk of visibleTasks) {
@@ -469,7 +471,7 @@ export function useBoardViewModel(boardState, tb) {
       if (activeDeskObj && !taskMatchesDesk(tk, activeDeskObj)) { setDeskFilter('all'); relaxed = true }
       if (projectFilter !== 'all' && tk.projectId !== projectFilter) { setProjectFilter('all'); relaxed = true }
       const st = stageById.get(tk.statusId)
-      if (!showClosed && st && isClosedCategory(st.category)) { setShowClosed(true); relaxed = true }
+      if (!showClosed && st && isClosedCategory(st.category) && !isShelvedStage(st)) { setShowClosed(true); relaxed = true }
       if (tk.parentTaskId && tasksById.has(tk.parentTaskId)) {
         const ancestors = []
         const seen = new Set([tk.id])
@@ -478,7 +480,7 @@ export function useBoardViewModel(boardState, tb) {
           seen.add(cur.id)
           ancestors.push(cur)
           const aSt = stageById.get(cur.statusId)
-          if (!showClosed && aSt && isClosedCategory(aSt.category)) { setShowClosed(true); relaxed = true }
+          if (!showClosed && aSt && isClosedCategory(aSt.category) && !isShelvedStage(aSt)) { setShowClosed(true); relaxed = true }
           cur = cur.parentTaskId ? tasksById.get(cur.parentTaskId) ?? null : null
         }
         if (ancestors.length > 0) {

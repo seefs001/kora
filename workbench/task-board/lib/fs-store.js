@@ -50,6 +50,7 @@ import {
   createInitialState,
   defaultStageForProject,
   detectDependencyCycle,
+  mapStageToProject,
   getSessionStaleStatus,
   inferGithubSubtype,
   isClosedCategory,
@@ -72,7 +73,6 @@ import {
   resolveTask,
   resolveTurnEndMove,
   sortStages,
-  stageKeyOf,
   stagesForProject,
   taskIdentifier,
 } from './state.js'
@@ -1305,15 +1305,6 @@ function countActiveTasks(state) {
     if (!s || !isClosedCategory(s.category)) count += 1
   }
   return count
-}
-
-function mapStageToProject(state, currentStageId, targetProjectId) {
-  const currentStage = state.stages.find(s => s.id === currentStageId)
-  const targetStages = stagesForProject(state, targetProjectId)
-  return (currentStage && targetStages.find(s => stageKeyOf(s) === stageKeyOf(currentStage)))
-    ?? (currentStage && targetStages.find(s => s.category === currentStage.category))
-    ?? defaultStageForProject(state, targetProjectId)
-    ?? targetStages[0]
 }
 
 function makeErr(path, code, extra = {}) {

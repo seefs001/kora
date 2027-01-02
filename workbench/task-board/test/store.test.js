@@ -24,8 +24,16 @@ import {
   normalizeState,
   pruneState,
   applyOp,
+  cancelStageForProject,
   createInitialState,
+  defaultStageForProject,
+  findNewlyUnblockedTasks,
   findTaskIds,
+  firstStartedStage,
+  getTaskDependencyState,
+  isCancelledStage,
+  isShelvedStage,
+  isWaitingStage,
   stagesForProject,
   taskIdentifier,
 } from '../lib/state.js'
@@ -296,9 +304,10 @@ test('custom stages CRUD supports create, rename/recolor, reorder, and guarded m
   const ordered = stagesForProject(state, null)
   assert.deepEqual(
     ordered.filter(s => s.category === 'started').map(s => s.name),
-    ['QA Verify', 'In Progress', 'Needs Me', 'Review'],
+    ['Needs Me', 'QA Verify', 'In Progress', 'Review'],
   )
-  assert.equal(ordered[0].category, 'unstarted')
+  assert.equal(ordered[0].id, 'stg_waiting')
+  assert.equal(ordered[1].category, 'unstarted')
   assert.equal(ordered[ordered.length - 1].category, 'cancelled')
 
   res = applyOp(state, {
@@ -308,7 +317,7 @@ test('custom stages CRUD supports create, rename/recolor, reorder, and guarded m
   state = res.state
   assert.deepEqual(
     stagesForProject(state, null).filter(s => s.category === 'started').map(s => s.name),
-    ['In Progress', 'Needs Me', 'Review', 'QA Verify'],
+    ['Needs Me', 'In Progress', 'Review', 'QA Verify'],
   )
 
   res = applyOp(state, {
@@ -1001,6 +1010,140 @@ test('turn/start and turn/end track runtime and auto-move tasks across Needs Me,
     assert.equal(tasksById.get(todoId).statusId, 'stg_todo')
     assert.equal(tasksById.get(doneId).statusId, 'stg_done')
     assert.equal(afterAutoMove.json.runtime['sess-turn'].state, 'ready')
+  } finally {
+    await host.dispose()
+  }
+})
+
+test('Needs Me pins first without hijacking firstStartedStage, and stg_shelved preserves first-class semantics', async () => {
+  const initial = createInitialState()
+  const ordered = stagesForProject(initial, null)
+  assert.equal(ordered[0].id, 'stg_waiting')
+  assert.equal(isWaitingStage(ordered[0]), true)
+  assert.equal(defaultStageForProject(initial, null)?.id, 'stg_todo')
+  assert.equal(firstStartedStage(initial, null)?.id, 'stg_progress')
+  assert.equal(cancelStageForProject(initial, null)?.id, 'stg_cancelled')
+
+  const shelvedStage = ordered.find(s => s.id === 'stg_shelved')
+  const cancelledStage = ordered.find(s => s.id === 'stg_cancelled')
+  assert.ok(shelvedStage)
+  assert.equal(shelvedStage.category, 'cancelled')
+  assert.equal(shelvedStage.collapsedByDefault, true)
+  assert.equal(isShelvedStage(shelvedStage), true)
+  assert.equal(isCancelledStage(shelvedStage), false)
+  assert.equal(isCancelledStage(cancelledStage), true)
+  assert.equal(isShelvedStage({ id: 'stg_custom', name: '搁置', category: 'cancelled' }), true)
+  assert.equal(isShelvedStage({ id: 'stg_custom2', name: 'On Hold', category: 'unstarted' }), true)
+
+  // Even when a project puts stg_waiting at position 0 ahead of stg_progress, firstStartedStage still skips waiting.
+  let state = initial
+  state = applyOp(state, {
+    action: 'create_task',
+    title: 'Shelved prerequisite',
+    statusId: 'stg_shelved',
+  }, { now: 100 }).state
+  const shelvedTask = state.tasks[0]
+  state = applyOp(state, {
+    action: 'create_task',
+    title: 'Cancelled prerequisite',
+    statusId: 'stg_cancelled',
+  }, { now: 101 }).state
+  const cancelledTask = state.tasks[1]
+  state = applyOp(state, {
+    action: 'create_task',
+    title: 'Blocked by shelved',
+    statusId: 'stg_todo',
+    dependsOn: [shelvedTask.id],
+  }, { now: 102 }).state
+  const blockedByShelved = state.tasks[2]
+  state = applyOp(state, {
+    action: 'create_task',
+    title: 'Blocked by cancelled',
+    statusId: 'stg_todo',
+    dependsOn: [cancelledTask.id],
+  }, { now: 103 }).state
+  const blockedByCancelled = state.tasks[3]
+
+  const shelvedDepState = getTaskDependencyState(state, blockedByShelved)
+  assert.equal(shelvedDepState.isBlockedByDeps, true)
+  assert.equal(shelvedDepState.unresolvedDependsOn.length, 1)
+  assert.equal(shelvedDepState.shelvedDependsOn.length, 1)
+  assert.equal(shelvedDepState.cancelledDependsOn.length, 0)
+  assert.equal(shelvedDepState.unresolvedDependsOn[0].isShelved, true)
+
+  const cancelledDepState = getTaskDependencyState(state, blockedByCancelled)
+  assert.equal(cancelledDepState.isBlockedByDeps, true)
+  assert.equal(cancelledDepState.cancelledDependsOn.length, 1)
+  assert.equal(cancelledDepState.shelvedDependsOn.length, 0)
+
+  // Moving a prerequisite to Done does not emit unblocked event for a shelved downstream task.
+  const depDone = applyOp(state, {
+    action: 'create_task',
+    title: 'Active upstream',
+    statusId: 'stg_progress',
+  }, { now: 104 })
+  state = depDone.state
+  const shelvedDownstream = applyOp(state, {
+    action: 'create_task',
+    title: 'Shelved downstream',
+    statusId: 'stg_shelved',
+    dependsOn: [depDone.result.task.id],
+  }, { now: 105 })
+  const afterUpstreamDone = applyOp(shelvedDownstream.state, {
+    action: 'move_task',
+    taskId: depDone.result.task.id,
+    statusId: 'stg_done',
+  }, { now: 106 })
+  assert.deepEqual(findNewlyUnblockedTasks(shelvedDownstream.state, afterUpstreamDone.state), [])
+
+  // pruneState must never count or evict shelved tasks under MAX_CLOSED_TASKS.
+  const oldestShelved = { ...shelvedTask, id: 'tsk_shelved_old', completedAt: 1, updatedAt: 1 }
+  const closedFlood = Array.from({ length: MAX_CLOSED_TASKS + 25 }, (_, i) => ({
+    ...shelvedTask,
+    id: `tsk_done_${i}`,
+    number: 100 + i,
+    statusId: 'stg_done',
+    completedAt: 10 + i,
+    updatedAt: 10 + i,
+  }))
+  const pruned = pruneState({ ...state, tasks: [oldestShelved, ...closedFlood] })
+  assert.ok(pruned.tasks.some(t => t.id === 'tsk_shelved_old'))
+  assert.equal(pruned.tasks.filter(t => t.statusId === 'stg_done').length, MAX_CLOSED_TASKS)
+
+  // Verify live auto-transitions (launchTask / bind / turn/start / turn/attention) never push Todo into Needs Me or wake Shelved.
+  const host = createMemoryHost({
+    startedSessions: [{ id: 'sess-launch', title: 'Launch chat' }],
+  })
+  apply(host.ctx)
+  try {
+    const createTodo = await host.invokeHttp(OP_PATH, {
+      method: 'POST',
+      body: { action: 'create_task', title: 'Todo auto check', statusId: 'stg_todo' },
+    })
+    const createWaiting = await host.invokeHttp(OP_PATH, {
+      method: 'POST',
+      body: { action: 'create_task', title: 'Waiting auto check', statusId: 'stg_waiting', sessionId: 'sess-live' },
+    })
+    const createShelved = await host.invokeHttp(OP_PATH, {
+      method: 'POST',
+      body: { action: 'create_task', title: 'Shelved muted check', statusId: 'stg_shelved', sessionId: 'sess-live', setActiveSession: false },
+    })
+    const todoId = createTodo.json.result.task.id
+    const waitingId = createWaiting.json.result.task.id
+    const shelvedId = createShelved.json.result.task.id
+
+    const launched = await host.invokeHttp(START_SESSION_PATH, {
+      method: 'POST',
+      body: { taskId: todoId, mode: 'brief' },
+    })
+    assert.equal(launched.statusCode, 200)
+    assert.equal(launched.json.state.tasks.find(t => t.id === todoId).statusId, 'stg_progress')
+
+    const liveAgent = { session: { id: 'sess-live' } }
+    host.emitSessionEvent(liveAgent.session, { type: 'turn/start', turn: 1 })
+    const afterStart = await host.invokeHttp(STATE_PATH)
+    assert.equal(afterStart.json.state.tasks.find(t => t.id === waitingId).statusId, 'stg_progress')
+    assert.equal(afterStart.json.state.tasks.find(t => t.id === shelvedId).statusId, 'stg_shelved')
   } finally {
     await host.dispose()
   }

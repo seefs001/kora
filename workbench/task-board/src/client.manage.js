@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
 
     function createManageViews(deps) {
       const {
-        api, ctx, store, t, tf, activeLang, useLocale, formatOpError, wrapTip, isComposingEvent, renderNativeDiff, safeDiffTotals, execOp, displayProjectName, displayStageName, stagesForProject, labelsForProject, projectHasCustomStages, sortStages, resolveTurnEndMove, taskDisplay, taskLabel, STAGE_CATEGORIES, STAGE_COLORS, LABEL_COLORS, PRIORITY_ORDER, DeleteStageModal, KickoffTemplateEditor, ProjectPolicyFields, PriorityIcon, ResourceIcon, SelectField, StageIcon, TaskPickerMenu,
+        api, ctx, store, t, tf, activeLang, useLocale, formatOpError, wrapTip, isComposingEvent, renderNativeDiff, safeDiffTotals, execOp, displayProjectName, displayStageName, stagesForProject, labelsForProject, projectHasCustomStages, sortStages, stageSortGroup, resolveTurnEndMove, taskDisplay, taskLabel, STAGE_CATEGORIES, STAGE_COLORS, LABEL_COLORS, PRIORITY_ORDER, DeleteStageModal, KickoffTemplateEditor, ProjectPolicyFields, PriorityIcon, ResourceIcon, SelectField, StageIcon, TaskPickerMenu,
       } = deps
 
       function ManageModal({ state, initialScopeProjectId, onClose, showToast }) {
@@ -68,7 +68,7 @@ window.__ModuleLoader__.load({
         }, [state.tasks])
 
         const sameCatNeighbors = stage => {
-          const same = scopedStages.filter(s => s.category === stage.category && s.projectId === stage.projectId)
+          const same = scopedStages.filter(s => stageSortGroup(s) === stageSortGroup(stage) && s.projectId === stage.projectId)
           const idx = same.findIndex(s => s.id === stage.id)
           return { same, idx }
         }
@@ -287,7 +287,7 @@ window.__ModuleLoader__.load({
                 const peerCount = state.stages.filter(x => x.projectId === st.projectId).length
                 return h('div', { key: st.id, className: 'tbp-manage-row' },
                   h('div', { className: 'tbp-manage-row-top' },
-                    h(StageIcon, { category: st.category, color: st.color, size: 14 }),
+                    h(StageIcon, { stage: st, category: st.category, color: st.color, size: 14 }),
                     h('span', { className: 'tbp-manage-name', title: displayStageName(st.name) }, displayStageName(st.name)),
                     h('div', { className: 'tbp-manage-meta' },
                       h(Tag, { tone: 'neutral' }, t(`cat_${st.category}`)),
@@ -1492,7 +1492,7 @@ window.__ModuleLoader__.load({
                           options: stagesForProject(state, curCreate.projectId).map(s => ({
                             value: s.id,
                             label: displayStageName(s.name),
-                            icon: h(StageIcon, { category: s.category, color: s.color, size: 13 }),
+                            icon: h(StageIcon, { stage: s, category: s.category, color: s.color, size: 13 }),
                           })),
                           onChange: val => patchCreateTask(curCreateIdx, tk => ({ ...tk, statusId: val })),
                         })),
@@ -1683,7 +1683,7 @@ window.__ModuleLoader__.load({
                       options: stagesForProject(state, updateDraft.projectId).map(s => ({
                         value: s.id,
                         label: displayStageName(s.name),
-                        icon: h(StageIcon, { category: s.category, color: s.color, size: 13 }),
+                        icon: h(StageIcon, { stage: s, category: s.category, color: s.color, size: 13 }),
                       })),
                       onChange: val => patchUpdate(u => ({ ...u, statusId: val })),
                     })),

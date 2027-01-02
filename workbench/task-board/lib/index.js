@@ -41,6 +41,7 @@ import {
   githubPrDiffInfoForUrl,
   isClosedCategory,
   isDiscoverableDocFileName,
+  isShelvedStage,
   isRepoMetaDocFileName,
   needsActiveSync,
   normalizeBaseRef,
@@ -1311,7 +1312,7 @@ export function apply(ctx) {
     const persisted = link ? normalizeSessionDispatchMeta(link) : {}
     const hasPersisted = Object.keys(persisted).length > 0
     if (!mem && !hasPersisted) return null
-    const merged = { ...persisted, ...(mem ?? {}) }
+    const merged = { ...persisted, ...mem }
     return {
       dispatchedBy: merged.dispatchedBy ?? null,
       deskId: merged.deskId ?? null,
@@ -1788,7 +1789,7 @@ export function apply(ctx) {
         const boundTask = step.state.tasks.find(t => t.id === nextActiveId)
         const boundStage = boundTask ? step.state.stages.find(s => s.id === boundTask.statusId) : null
         const boundWaiting = boundTask ? waitingStageForProject(step.state, boundTask.projectId) : null
-        if (boundStage?.category === 'unstarted' || (boundWaiting && boundStage?.id === boundWaiting.id)) {
+        if (!isShelvedStage(boundStage) && (boundStage?.category === 'unstarted' || (boundWaiting && boundStage?.id === boundWaiting.id))) {
           const started = firstStartedStage(step.state, boundTask.projectId)
           if (started && started.id !== boundTask.statusId) {
             const moved = applyOp(step.state, { action: 'move_task', taskId: boundTask.id, statusId: started.id })
@@ -1969,7 +1970,7 @@ export function apply(ctx) {
         for (const task of current.tasks) {
           if (!task.sessionIds.includes(sessionId) && activeTaskId !== task.id) continue
           const currentStage = current.stages.find(s => s.id === task.statusId)
-          if (!currentStage || isClosedCategory(currentStage.category)) continue
+          if (!currentStage || isClosedCategory(currentStage.category) || isShelvedStage(currentStage)) continue
           const started = firstStartedStage(current, task.projectId)
           if (!started || task.statusId === started.id) continue
           const waiting = waitingStageForProject(current, task.projectId)
@@ -3460,7 +3461,7 @@ export function apply(ctx) {
         if (mode !== 'blank') {
           const currentStage = step.state.stages.find(s => s.id === step.result.task.statusId)
           const waiting = waitingStageForProject(step.state, step.result.task.projectId)
-          if (currentStage?.category === 'unstarted' || (waiting && currentStage?.id === waiting.id)) {
+          if (!isShelvedStage(currentStage) && (currentStage?.category === 'unstarted' || (waiting && currentStage?.id === waiting.id))) {
             const started = firstStartedStage(step.state, step.result.task.projectId)
             if (started && started.id !== step.result.task.statusId) {
               step = applyOp(step.state, { action: 'move_task', taskId: currentTask.id, statusId: started.id })
@@ -4484,6 +4485,7 @@ export function apply(ctx) {
                   subtasks: summarizeSubtasks(state, rawActive.id),
                   unresolvedDependsOn: rawActiveDepState.unresolvedDependsOn,
                   cancelledDependsOn: rawActiveDepState.cancelledDependsOn,
+                  shelvedDependsOn: rawActiveDepState.shelvedDependsOn,
                   dependents: rawActiveDepState.dependents,
                   isBlockedByDeps: rawActiveDepState.isBlockedByDeps,
                   links: rawActive.links ?? [],
@@ -4528,6 +4530,7 @@ export function apply(ctx) {
               subtasks: summarizeSubtasks(state, task.id),
               unresolvedDependsOn: depState.unresolvedDependsOn,
               cancelledDependsOn: depState.cancelledDependsOn,
+              shelvedDependsOn: depState.shelvedDependsOn,
               dependents: depState.dependents,
               isBlockedByDeps: depState.isBlockedByDeps,
               links: task.links ?? [],

@@ -37,7 +37,9 @@ import {
   IconSplit,
   StageIcon,
   buildTaskDeepLink,
+  cancelStageForStages,
   getTaskRuntime,
+  isCancelledStage,
   isClosedCategory,
   isReviewStage,
   resolveResourceAbsPath,
@@ -188,10 +190,10 @@ export function registerDetailDrawer(tb) {
       [state.stages, task.statusId],
     )
     const cancelledStage = React.useMemo(
-      () => projectStages.find(s => s.category === 'cancelled') ?? null,
+      () => cancelStageForStages(projectStages),
       [projectStages],
     )
-    const canCancelTask = Boolean(cancelledStage && currentStage?.category !== 'cancelled')
+    const canCancelTask = Boolean(cancelledStage && currentStage?.id !== cancelledStage.id && !isCancelledStage(currentStage))
     const [detailSaveState, setDetailSaveState] = React.useState('idle')
     const [confirmCancelOpen, setConfirmCancelOpen] = React.useState(false)
     const [cancelBusy, setCancelBusy] = React.useState(false)
@@ -327,7 +329,7 @@ export function registerDetailDrawer(tb) {
       canMoveToReviewSnapshot ? {
         key: 'move-review-snapshot',
         label: t('patchMoveReviewSnapshot'),
-        icon: h(StageIcon, { category: reviewStage.category, color: reviewStage.color, size: 12 }),
+        icon: h(StageIcon, { stage: reviewStage, category: reviewStage.category, color: reviewStage.color, size: 12 }),
         disabled: snapBusy,
         onSelect: () => void handleMoveReviewSnapshotInDrawer(),
       } : null,

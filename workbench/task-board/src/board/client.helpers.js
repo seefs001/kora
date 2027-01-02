@@ -35,9 +35,30 @@ export const WAITING_STAGE_NAME_RE = /needs?\s*me|needs?\s*input|waiting|blocked
 
 export const REVIEW_STAGE_NAME_RE = /review|验收|审查/i
 
-export const isWaitingStage = s => Boolean(s && s.category === 'started' && (s.id === 'stg_waiting' || WAITING_STAGE_NAME_RE.test(s.name)))
+export const SHELVED_STAGE_NAME_RE = /shelv(?:ed|e)|on\s*hold|paused?|parked|deferred|搁置|暂缓|挂起/i
 
-export const isReviewStage = s => Boolean(s && s.category === 'started' && (s.id === 'stg_review' || REVIEW_STAGE_NAME_RE.test(s.name)))
+export const isShelvedStage = s => Boolean(s && (s.id === 'stg_shelved' || SHELVED_STAGE_NAME_RE.test(String(s.name ?? ''))))
+
+export const isCancelledStage = s => Boolean(s && s.category === 'cancelled' && !isShelvedStage(s))
+
+export const isWaitingStage = s => Boolean(s && s.category === 'started' && !isShelvedStage(s) && (s.id === 'stg_waiting' || WAITING_STAGE_NAME_RE.test(s.name)))
+
+export const isReviewStage = s => Boolean(s && s.category === 'started' && !isWaitingStage(s) && !isShelvedStage(s) && (s.id === 'stg_review' || REVIEW_STAGE_NAME_RE.test(s.name)))
+
+export function stageSortGroup(stage) {
+  if (isWaitingStage(stage)) return 0
+  const idx = STAGE_CATEGORIES.indexOf(stage?.category)
+  return idx >= 0 ? idx + 1 : STAGE_CATEGORIES.length + 1
+}
+
+export function cancelStageForStages(stages) {
+  const list = Array.isArray(stages) ? stages : []
+  const cancelled = list.filter(s => s.category === 'cancelled')
+  return cancelled.find(s => s.id === 'stg_cancelled')
+    ?? cancelled.find(s => !isShelvedStage(s))
+    ?? cancelled[0]
+    ?? null
+}
 
 export const resolveTurnEndMove = settings => (
   ['off', 'waiting', 'review'].includes(settings?.turnEndMove)
@@ -47,7 +68,7 @@ export const resolveTurnEndMove = settings => (
 
 export function sortStages(stages) {
   return stages.toSorted((a, b) => {
-    const diff = STAGE_CATEGORIES.indexOf(a.category) - STAGE_CATEGORIES.indexOf(b.category)
+    const diff = stageSortGroup(a) - stageSortGroup(b)
     if (diff !== 0) return diff
     return (a.position - b.position) || String(a.id).localeCompare(String(b.id))
   })
@@ -64,7 +85,9 @@ export function stagesForProject(state, projectId) {
 
 export function completionTarget(stages, done) {
   return done
-    ? stages.find(s => s.category === 'unstarted' || s.category === 'started')
+    ? (stages.find(s => s.category === 'unstarted' && !isShelvedStage(s))
+      ?? stages.find(s => s.category === 'started' && !isWaitingStage(s) && !isShelvedStage(s))
+      ?? stages.find(s => s.category === 'unstarted' || s.category === 'started'))
     : stages.find(s => s.category === 'completed')
 }
 
@@ -94,11 +117,12 @@ export const MAX_DEPENDS_ON = 16
 export function getTaskDependenciesInfo(task, tasksById, stageById, projectById) {
   const raw = Array.isArray(task?.dependsOn) ? task.dependsOn : []
   if (raw.length === 0 || !tasksById) {
-    return { dependsOn: [], unresolved: [], cancelled: [], isBlocked: false }
+    return { dependsOn: [], unresolved: [], cancelled: [], shelved: [], isBlocked: false }
   }
   const dependsOn = []
   const unresolved = []
   const cancelled = []
+  const shelved = []
   for (const depId of raw) {
     const depTask = tasksById.get(depId)
     if (!depTask) continue
@@ -106,7 +130,8 @@ export function getTaskDependenciesInfo(task, tasksById, stageById, projectById)
     const proj = projectById?.get(depTask.projectId) ?? null
     const ident = `${proj?.key ?? 'TASK'}-${depTask.number}`
     const isDone = st?.category === 'completed'
-    const isCancelled = st?.category === 'cancelled'
+    const isShelved = isShelvedStage(st)
+    const isCancelled = isCancelledStage(st)
     const item = {
       id: depTask.id,
       task: depTask,
@@ -115,17 +140,20 @@ export function getTaskDependenciesInfo(task, tasksById, stageById, projectById)
       project: proj,
       isDone,
       isCancelled,
+      isShelved,
     }
     dependsOn.push(item)
     if (!isDone) {
       unresolved.push(item)
-      if (isCancelled) cancelled.push(item)
+      if (isShelved) shelved.push(item)
+      else if (isCancelled) cancelled.push(item)
     }
   }
   return {
     dependsOn,
     unresolved,
     cancelled,
+    shelved,
     isBlocked: unresolved.length > 0,
   }
 }
@@ -989,9 +1017,15 @@ export function buildTaskDeepLink(identifier) {
 
 export function getNextLogicalStage(projectStages, currentStage) {
   if (!Array.isArray(projectStages) || projectStages.length === 0) return null
-  if (currentStage && isClosedCategory(currentStage.category)) return null
-  const pipeline = projectStages.filter(s => s.category !== 'cancelled')
+  if (currentStage && (isClosedCategory(currentStage.category) || isShelvedStage(currentStage))) return null
+  const pipeline = projectStages.filter(s => s.category !== 'cancelled' && !isShelvedStage(s) && !isWaitingStage(s))
   if (pipeline.length === 0) return null
+  if (currentStage && isWaitingStage(currentStage)) {
+    return pipeline.find(s => s.id === 'stg_progress')
+      ?? pipeline.find(s => s.category === 'started' && !isReviewStage(s))
+      ?? pipeline.find(s => s.category === 'started')
+      ?? pipeline[0]
+  }
   const idx = currentStage ? pipeline.findIndex(s => s.id === currentStage.id) : -1
   if (idx < 0) return pipeline[0]
   return idx + 1 < pipeline.length ? pipeline[idx + 1] : null
@@ -1077,19 +1111,25 @@ export function useMediaQuery(query, fallback = false) {
   return matches
 }
 
-export function StageIcon({ category, color, size = 14 }) {
-  const c = color || 'var(--dsw-alias-label-tertiary)'
-  if (category === 'completed') {
+export function StageIcon({ stage, category, color, size = 14, shelved }) {
+  const effCategory = category ?? stage?.category ?? 'unstarted'
+  const c = color || stage?.color || 'var(--dsw-alias-label-tertiary)'
+  if (shelved === true || isShelvedStage(stage)) {
+    return h('svg', { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true, style: { flex: 'none' } },
+      h('circle', { cx: 8, cy: 8, r: 5.8, stroke: c, strokeWidth: 1.3 }),
+      h('path', { d: 'M6.4 5.5v5M9.6 5.5v5', stroke: c, strokeWidth: 1.4, strokeLinecap: 'round' }))
+  }
+  if (effCategory === 'completed') {
     return h('svg', { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true, style: { flex: 'none' } },
       h('circle', { cx: 8, cy: 8, r: 6.2, fill: c }),
       h('path', { d: 'M5.2 8.2 7.1 10.1 11 6', stroke: 'var(--dsw-alias-label-on-color)', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' }))
   }
-  if (category === 'cancelled') {
+  if (effCategory === 'cancelled') {
     return h('svg', { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true, style: { flex: 'none' } },
       h('circle', { cx: 8, cy: 8, r: 5.8, stroke: c, strokeWidth: 1.3 }),
       h('path', { d: 'M4.5 11.5 11.5 4.5', stroke: c, strokeWidth: 1.3, strokeLinecap: 'round' }))
   }
-  if (category === 'started') {
+  if (effCategory === 'started') {
     return h('svg', { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true, style: { flex: 'none' } },
       h('circle', { cx: 8, cy: 8, r: 5.8, stroke: c, strokeWidth: 1.3 }),
       h('path', { d: 'M8 4a4 4 0 0 1 0 8V4z', fill: c }))

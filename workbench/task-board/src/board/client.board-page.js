@@ -30,7 +30,6 @@ import {
   RiskConfirmation,
   SegmentedTabs,
   ShortcutKeys,
-  StateDot,
   Switch,
   Toast,
 } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -438,7 +437,7 @@ export function registerBoardPage(tb) {
                 key: sk,
                 active,
                 onClick: () => setStageFilters(prev => (active ? prev.filter(k => k !== sk) : [...prev, sk])),
-              }, h(StageIcon, { category: st.category, color: st.color, size: 11 }), displayStageName(st.name))
+              }, h(StageIcon, { stage: st, category: st.category, color: st.color, size: 11 }), displayStageName(st.name))
             })) : null,
           h('div', { className: 'tbp-filter-group' },
             h('span', { className: 'tbp-filter-label' }, t('filterPriority')),

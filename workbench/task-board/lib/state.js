@@ -6,6 +6,7 @@ export const STAGE_CATEGORIES = ['unstarted', 'started', 'completed', 'cancelled
 export const TURN_END_MOVES = ['off', 'waiting', 'review']
 export const WAITING_STAGE_NAME_RE = /needs?\s*me|needs?\s*input|waiting|blocked|需要我|等待|阻塞|待回复|待确认/i
 export const REVIEW_STAGE_NAME_RE = /review|验收|审查/i
+export const SHELVED_STAGE_NAME_RE = /shelv(?:ed|e)|on\s*hold|paused?|parked|deferred|搁置|暂缓|挂起/i
 export const STALE_GATES = ['off', 'warn', 'block']
 export const PRIORITIES = ['none', 'low', 'medium', 'high', 'urgent']
 export const PRIORITY_RANK = { urgent: 0, high: 1, medium: 2, low: 3, none: 4 }
@@ -301,12 +302,13 @@ export function resolveTurnEndMove(settings) {
 export const DEFAULT_PROJECT_ID = 'prj_general'
 
 const DEFAULT_STAGES = [
-  { id: 'stg_todo', projectId: null, name: 'Todo', color: '#6b7280', category: 'unstarted', position: 0, collapsedByDefault: false, version: 1 },
-  { id: 'stg_progress', projectId: null, name: 'In Progress', color: '#d97706', category: 'started', position: 1, collapsedByDefault: false, version: 1 },
-  { id: 'stg_waiting', projectId: null, name: 'Needs Me', color: '#ea580c', category: 'started', position: 2, collapsedByDefault: false, version: 1 },
+  { id: 'stg_waiting', projectId: null, name: 'Needs Me', color: '#ea580c', category: 'started', position: 0, collapsedByDefault: false, version: 1 },
+  { id: 'stg_todo', projectId: null, name: 'Todo', color: '#6b7280', category: 'unstarted', position: 1, collapsedByDefault: false, version: 1 },
+  { id: 'stg_progress', projectId: null, name: 'In Progress', color: '#d97706', category: 'started', position: 2, collapsedByDefault: false, version: 1 },
   { id: 'stg_review', projectId: null, name: 'Review', color: '#4f46e5', category: 'started', position: 3, collapsedByDefault: false, version: 1 },
   { id: 'stg_done', projectId: null, name: 'Done', color: '#16a34a', category: 'completed', position: 4, collapsedByDefault: false, version: 1 },
-  { id: 'stg_cancelled', projectId: null, name: 'Cancelled', color: '#6b7280', category: 'cancelled', position: 5, collapsedByDefault: true, version: 1 },
+  { id: 'stg_shelved', projectId: null, name: 'Shelved', color: '#64748b', category: 'cancelled', position: 5, collapsedByDefault: true, version: 1 },
+  { id: 'stg_cancelled', projectId: null, name: 'Cancelled', color: '#6b7280', category: 'cancelled', position: 6, collapsedByDefault: true, version: 1 },
 ]
 
 const DEFAULT_PROJECTS = [
@@ -844,10 +846,35 @@ export function createInitialState() {
   }
 }
 
+export function isShelvedStage(stage) {
+  if (!stage) return false
+  return stage.id === 'stg_shelved' || SHELVED_STAGE_NAME_RE.test(String(stage.name ?? ''))
+}
+
+export function isCancelledStage(stage) {
+  return Boolean(stage && stage.category === 'cancelled' && !isShelvedStage(stage))
+}
+
+export function isWaitingStage(stage) {
+  if (!stage || stage.category !== 'started' || isShelvedStage(stage)) return false
+  return stage.id === 'stg_waiting' || WAITING_STAGE_NAME_RE.test(stage.name)
+}
+
+export function isReviewStage(stage) {
+  if (!stage || stage.category !== 'started' || isWaitingStage(stage) || isShelvedStage(stage)) return false
+  return stage.id === 'stg_review' || REVIEW_STAGE_NAME_RE.test(stage.name)
+}
+
+export function stageSortGroup(stage) {
+  if (isWaitingStage(stage)) return 0
+  const idx = STAGE_CATEGORIES.indexOf(stage?.category)
+  return idx >= 0 ? idx + 1 : STAGE_CATEGORIES.length + 1
+}
+
 export function sortStages(stages) {
   return stages.toSorted((a, b) => {
-    const catDiff = STAGE_CATEGORIES.indexOf(a.category) - STAGE_CATEGORIES.indexOf(b.category)
-    if (catDiff !== 0) return catDiff
+    const groupDiff = stageSortGroup(a) - stageSortGroup(b)
+    if (groupDiff !== 0) return groupDiff
     return (a.position - b.position) || a.id.localeCompare(b.id)
   })
 }
@@ -866,37 +893,52 @@ export function labelsForProject(state, projectId) {
 
 export function defaultStageForProject(state, projectId) {
   const list = stagesForProject(state, projectId)
-  return list.find(s => s.category === 'unstarted') ?? list[0]
+  return list.find(s => s.category === 'unstarted' && !isShelvedStage(s))
+    ?? list.find(s => s.category === 'unstarted')
+    ?? list.find(s => !isWaitingStage(s) && !isShelvedStage(s))
+    ?? list[0]
 }
 
 export function firstStartedStage(state, projectId) {
   const list = stagesForProject(state, projectId)
-  return list.find(s => s.category === 'started') ?? null
-}
-
-export function isWaitingStage(stage) {
-  if (!stage || stage.category !== 'started') return false
-  return stage.id === 'stg_waiting' || WAITING_STAGE_NAME_RE.test(stage.name)
+  const started = list.filter(s => s.category === 'started' && !isWaitingStage(s) && !isShelvedStage(s))
+  return started.find(s => s.id === 'stg_progress')
+    ?? started.find(s => !isReviewStage(s))
+    ?? started[0]
+    ?? null
 }
 
 export function waitingStageForProject(state, projectId) {
   const list = stagesForProject(state, projectId)
-  const started = list.filter(s => s.category === 'started')
-  return started.find(s => s.id === 'stg_waiting')
-    ?? started.find(s => WAITING_STAGE_NAME_RE.test(s.name))
+  const waiting = list.filter(s => isWaitingStage(s))
+  return waiting.find(s => s.id === 'stg_waiting')
+    ?? waiting[0]
     ?? null
 }
 
 export function reviewStageForProject(state, projectId) {
   const list = stagesForProject(state, projectId)
-  const started = list.filter(s => s.category === 'started')
-  const named = started.find(s => REVIEW_STAGE_NAME_RE.test(s.name))
+  const started = list.filter(s => s.category === 'started' && !isWaitingStage(s) && !isShelvedStage(s))
+  const named = started.find(s => s.id === 'stg_review') ?? started.find(s => REVIEW_STAGE_NAME_RE.test(s.name))
   if (named) return named
   if (started.length < 2) return null
-  for (let i = started.length - 1; i >= 1; i -= 1) {
-    if (!isWaitingStage(started[i])) return started[i]
-  }
-  return null
+  return started[started.length - 1]
+}
+
+export function shelvedStageForProject(state, projectId) {
+  const list = stagesForProject(state, projectId)
+  return list.find(s => s.id === 'stg_shelved')
+    ?? list.find(s => isShelvedStage(s))
+    ?? null
+}
+
+export function cancelStageForProject(state, projectId) {
+  const list = stagesForProject(state, projectId)
+  const cancelled = list.filter(s => s.category === 'cancelled')
+  return cancelled.find(s => s.id === 'stg_cancelled')
+    ?? cancelled.find(s => !isShelvedStage(s))
+    ?? cancelled[0]
+    ?? null
 }
 
 export function taskIdentifier(state, task) {
@@ -907,10 +949,11 @@ export function taskIdentifier(state, task) {
 
 export function pruneState(state) {
   const stageById = new Map(state.stages.map(s => [s.id, s]))
+  const isPrunableClosed = stage => Boolean(stage && isClosedCategory(stage.category) && !isShelvedStage(stage))
   const closed = []
   for (const task of state.tasks) {
     const stage = stageById.get(task.statusId)
-    if (stage && isClosedCategory(stage.category)) closed.push(task)
+    if (isPrunableClosed(stage)) closed.push(task)
   }
   let tasks = state.tasks
   if (closed.length > MAX_CLOSED_TASKS) {
@@ -919,12 +962,12 @@ export function pruneState(state) {
         .slice(0, MAX_CLOSED_TASKS)
         .map(t => t.id),
     )
-    const cancelled = new Set(closed.filter(t => stageById.get(t.statusId).category === 'cancelled').map(t => t.id))
+    const cancelled = new Set(closed.filter(t => isCancelledStage(stageById.get(t.statusId))).map(t => t.id))
     for (const task of state.tasks) {
-      if (isClosedCategory(stageById.get(task.statusId)?.category)) continue
+      if (isPrunableClosed(stageById.get(task.statusId))) continue
       for (const dep of task.dependsOn ?? []) if (cancelled.has(dep)) keepClosed.add(dep)
     }
-    tasks = state.tasks.filter(t => !stageById.has(t.statusId) || !isClosedCategory(stageById.get(t.statusId).category) || keepClosed.has(t.id))
+    tasks = state.tasks.filter(t => !isPrunableClosed(stageById.get(t.statusId)) || keepClosed.has(t.id))
   }
   const taskIds = new Set(tasks.map(t => t.id))
   if (tasks.some(t => (t.parentTaskId && !taskIds.has(t.parentTaskId)) || (Array.isArray(t.dependsOn) && t.dependsOn.some(id => !taskIds.has(id))))) {
@@ -1431,10 +1474,15 @@ function reindexRoutines(routines, movedId, targetIndex) {
   return others.map((r, idx) => (r.position === idx ? r : { ...r, position: idx }))
 }
 
-function mapStageToProject(state, currentStageId, targetProjectId) {
+export function mapStageToProject(state, currentStageId, targetProjectId) {
   const currentStage = state.stages.find(s => s.id === currentStageId)
   const targetStages = stagesForProject(state, targetProjectId)
   return (currentStage && targetStages.find(s => stageKeyOf(s) === stageKeyOf(currentStage)))
+    ?? (currentStage && isWaitingStage(currentStage) && waitingStageForProject(state, targetProjectId))
+    ?? (currentStage && isShelvedStage(currentStage) && shelvedStageForProject(state, targetProjectId))
+    ?? (currentStage && currentStage.category === 'started' && firstStartedStage(state, targetProjectId))
+    ?? (currentStage && currentStage.category === 'cancelled' && cancelStageForProject(state, targetProjectId))
+    ?? (currentStage && targetStages.find(s => s.category === currentStage.category && !isShelvedStage(s)))
     ?? (currentStage && targetStages.find(s => s.category === currentStage.category))
     ?? defaultStageForProject(state, targetProjectId)
     ?? targetStages[0]
@@ -1600,6 +1648,7 @@ function summarizeDependencyTask(task, stageById, projectById) {
     stageName: stage?.name ?? '',
     stageCategory: stage?.category ?? 'unstarted',
     stageColor: stage?.color ?? null,
+    isShelved: isShelvedStage(stage),
   }
 }
 
@@ -1609,6 +1658,7 @@ export function getTaskDependencyState(state, task, indexes = null) {
       dependsOn: [],
       unresolvedDependsOn: [],
       cancelledDependsOn: [],
+      shelvedDependsOn: [],
       dependents: [],
       isBlockedByDeps: false,
     }
@@ -1618,6 +1668,7 @@ export function getTaskDependencyState(state, task, indexes = null) {
   const dependsOn = []
   const unresolvedDependsOn = []
   const cancelledDependsOn = []
+  const shelvedDependsOn = []
   for (const depId of rawDeps) {
     const depTask = idx.tasksById.get(depId)
     if (!depTask) continue
@@ -1625,7 +1676,9 @@ export function getTaskDependencyState(state, task, indexes = null) {
     dependsOn.push(summary)
     if (summary.stageCategory !== 'completed') {
       unresolvedDependsOn.push(summary)
-      if (summary.stageCategory === 'cancelled') {
+      if (summary.isShelved) {
+        shelvedDependsOn.push(summary)
+      } else if (summary.stageCategory === 'cancelled') {
         cancelledDependsOn.push(summary)
       }
     }
@@ -1637,6 +1690,7 @@ export function getTaskDependencyState(state, task, indexes = null) {
     dependsOn,
     unresolvedDependsOn,
     cancelledDependsOn,
+    shelvedDependsOn,
     dependents,
     isBlockedByDeps: unresolvedDependsOn.length > 0,
   }
@@ -1660,7 +1714,7 @@ export function findNewlyUnblockedTasks(prevState, nextState) {
   const unblocked = []
   for (const task of nextState.tasks ?? []) {
     const nextStage = nextIdx.stageById.get(task.statusId)
-    if (nextStage?.category !== 'unstarted') continue
+    if (nextStage?.category !== 'unstarted' || isShelvedStage(nextStage)) continue
     const deps = Array.isArray(task.dependsOn) ? task.dependsOn : []
     if (deps.length === 0) continue
     if (!deps.some(depId => newlyCompletedIds.has(depId))) continue
@@ -2698,7 +2752,7 @@ export function applyOp(state, op, ctx = {}) {
         color: normalizeColor(op.color, STAGE_COLORS[state.stages.length % STAGE_COLORS.length]),
         category,
         position,
-        collapsedByDefault: op.collapsedByDefault === true || category === 'cancelled',
+        collapsedByDefault: op.collapsedByDefault === true || category === 'cancelled' || SHELVED_STAGE_NAME_RE.test(name),
         version: 1,
       }
       return finalize(state, { ...state, stages: sortStages([...state.stages, stage]) }, { stage })
@@ -2712,8 +2766,13 @@ export function applyOp(state, op, ctx = {}) {
       const mapStage = oldId => {
         const cur = own.find(s => s.id === oldId)
         return (cur && globals.find(g => stageKeyOf(g) === stageKeyOf(cur)))
+          ?? (cur && isWaitingStage(cur) && waitingStageForProject(state, null))
+          ?? (cur && isShelvedStage(cur) && shelvedStageForProject(state, null))
+          ?? (cur && cur.category === 'started' && firstStartedStage(state, null))
+          ?? (cur && cur.category === 'cancelled' && cancelStageForProject(state, null))
+          ?? (cur && globals.find(g => g.category === cur.category && !isShelvedStage(g)))
           ?? (cur && globals.find(g => g.category === cur.category))
-          ?? globals.find(g => g.category === 'unstarted')
+          ?? defaultStageForProject(state, null)
           ?? globals[0]
       }
       const tasks = state.tasks.map(t => {
@@ -3790,6 +3849,7 @@ export function queryTasks(state, filters = {}, runtimeMap = {}) {
         subtaskDoneCount: counts.done,
         unresolvedDependsOn: depState.unresolvedDependsOn,
         cancelledDependsOn: depState.cancelledDependsOn,
+        shelvedDependsOn: depState.shelvedDependsOn,
         dependents: depState.dependents,
         isBlockedByDeps: depState.isBlockedByDeps,
       }

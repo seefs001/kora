@@ -117,9 +117,15 @@ export function renderDetailsPrimarySections(detailState, detailActions, tb) {
         return atDepLimit ? wrapTip(t('depLimitReached'), btnNode, 'top') : btnNode
       },
     }),
-    depInfo.cancelled.length > 0 ? h('div', { className: 'tbp-dep-warn-note', role: 'status' },
-      h(IconWarningTriangleOutlineRegular, { size: 12 }),
-      h('span', null, t('depCancelledHint'))) : null)
+    depInfo.cancelled.length > 0
+      ? h('div', { className: 'tbp-dep-warn-note', role: 'status' },
+        h(IconWarningTriangleOutlineRegular, { size: 12 }),
+        h('span', null, t('depCancelledHint')))
+      : ((depInfo.shelved?.length ?? 0) > 0
+        ? h('div', { className: 'tbp-dep-shelved-note', role: 'status' },
+          h(StageIcon, { shelved: true, color: depInfo.shelved[0]?.stage?.color, size: 12 }),
+          h('span', null, t('depShelvedHint')))
+        : null))
 
   const renderBlockingDeps = () => (dependentTasks.length > 0 ? h('div', { className: 'tbp-dep-sub' },
     h('div', { className: 'tbp-rail-subhead' },
@@ -374,7 +380,7 @@ export function renderDetailsPrimarySections(detailState, detailActions, tb) {
               disabled: busy,
               onClick: toggle,
             },
-            h(StageIcon, { category: currentStage?.category ?? 'unstarted', color: currentStage?.color, size: 13 }),
+            h(StageIcon, { stage: currentStage, category: currentStage?.category ?? 'unstarted', color: currentStage?.color, size: 13 }),
             h('span', { className: 'tbp-kv-text' }, displayStageName(currentStage?.name ?? ''))),
           }))),
       h('div', { className: 'tbp-kv-row' },
@@ -554,7 +560,7 @@ export function renderDetailsPrimarySections(detailState, detailActions, tb) {
           'aria-label': t('propStage'),
           onClick: toggle,
         },
-        h(StageIcon, { category: currentStage?.category ?? 'unstarted', color: currentStage?.color, size: 12 }),
+        h(StageIcon, { stage: currentStage, category: currentStage?.category ?? 'unstarted', color: currentStage?.color, size: 12 }),
         h('span', null, displayStageName(currentStage?.name ?? ''))),
       }),
       h(tb.SearchableSelectMenu, {

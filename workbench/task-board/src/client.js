@@ -232,6 +232,15 @@ window.__ModuleLoader__.load({
     h('rect', { x: 2, y: 2.5, width: 12, height: 11, rx: 2 }),
     h('path', { d: 'M5.25 5.25v5.5M8 5.25v3.5M10.75 5.25v5.5' }))
 
+    const WAITING_STAGE_NAME_RE = /needs?\s*me|needs?\s*input|waiting|blocked|需要我|等待|阻塞|待回复|待确认/i
+    const SHELVED_STAGE_NAME_RE = /shelv(?:ed|e)|on\s*hold|paused?|parked|deferred|搁置|暂缓|挂起/i
+    const isShelvedStage = s => Boolean(s && (s.id === 'stg_shelved' || SHELVED_STAGE_NAME_RE.test(String(s.name ?? ''))))
+    const isWaitingStage = s => Boolean(s && s.category === 'started' && !isShelvedStage(s) && (s.id === 'stg_waiting' || WAITING_STAGE_NAME_RE.test(s.name)))
+    const stageSortGroup = s => {
+      if (isWaitingStage(s)) return 0
+      const idx = STAGE_CATS.indexOf(s?.category)
+      return idx >= 0 ? idx + 1 : STAGE_CATS.length + 1
+    }
     const isClosed = cat => cat === 'completed' || cat === 'cancelled'
 
     const errMsg = e => (e instanceof Error ? e.message : String(e))
@@ -249,7 +258,7 @@ window.__ModuleLoader__.load({
       const all = state?.stages ?? []
       const own = pid ? all.filter(s => s.projectId === pid) : []
       return (own.length ? own : all.filter(s => s.projectId === null)).toSorted((a, b) =>
-        (STAGE_CATS.indexOf(a.category) - STAGE_CATS.indexOf(b.category)) || (a.position - b.position) || a.id.localeCompare(b.id))
+        (stageSortGroup(a) - stageSortGroup(b)) || (a.position - b.position) || a.id.localeCompare(b.id))
     }
     const tasksByClosed = (state, closed) => {
       if (!state) return []
@@ -812,8 +821,14 @@ window.__ModuleLoader__.load({
           const s = ctx.locale.getSnapshot?.()
           return String(s?.active || s?.language || s?.locale || '').startsWith('zh') ? 'zh' : 'en'
         }
-        const STAGE_ZH = { Todo: '待办', 'In Progress': '进行中', 'Needs Me': '等你处理', Review: '待确认', Done: '已完成', Cancelled: '已取消', Canceled: '已取消' }
-        const stageLbl = name => (getLang() === 'zh' && Object.hasOwn(STAGE_ZH, name) ? STAGE_ZH[name] : (name ?? ''))
+        const STAGE_ZH = { Todo: '待办', 'In Progress': '进行中', 'Needs Me': '等你处理', Review: '待确认', Done: '已完成', Shelved: '搁置', Cancelled: '已取消', Canceled: '已取消' }
+        const STAGE_EN = { '搁置': 'Shelved' }
+        const stageLbl = name => {
+          if (typeof name !== 'string') return name ?? ''
+          if (getLang() === 'zh' && Object.hasOwn(STAGE_ZH, name)) return STAGE_ZH[name]
+          if (getLang() !== 'zh' && Object.hasOwn(STAGE_EN, name)) return STAGE_EN[name]
+          return name
+        }
         const cleanups = []
         const store = createBoardStore(ctx, sessionEntryOf)
         cleanups.push(() => store.dispose())
@@ -1257,7 +1272,7 @@ window.__ModuleLoader__.load({
         const api = {
           ctx, store, openSession: store.openSession, IconBoard, sessionEntryOf, showOverlayToast,
           t, tf, cwdOf, resolveSession, openTasksOf, taskIdent, useSlice, shallowEq,
-          peekTask, stagesFor, taskRtOf, isClosed, isErrReason, stageLbl, getLang, ATTN,
+          peekTask, stagesFor, taskRtOf, isClosed, isWaitingStage, isShelvedStage, isErrReason, stageLbl, getLang, ATTN,
           useCos, wrapTip, setModal, getModalState: () => modalState, taskMenuItems,
           formatOpError: (err, tr) => formatOpError(err, tr ?? t),
           convSlot: CONV_SLOT,

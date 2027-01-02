@@ -50,6 +50,7 @@ import {
   resolveTurnEndMove,
   sortStages,
   specPathImages,
+  stageSortGroup,
   stagesForProject,
 } from './client.helpers.js'
 
@@ -243,15 +244,25 @@ export function registerBoardContext(tb) {
     'Needs Me': '等你处理',
     'Review': '待确认',
     'Done': '已完成',
+    'Shelved': '搁置',
     'Cancelled': '已取消',
     'Canceled': '已取消',
+  }
+
+  const BUILTIN_STAGE_EN = {
+    '搁置': 'Shelved',
   }
 
   const BUILTIN_PROJECT_ZH = {
     'General': '默认',
   }
 
-  const displayStageName = name => (activeLang() === 'zh' && typeof name === 'string' && Object.hasOwn(BUILTIN_STAGE_ZH, name) ? BUILTIN_STAGE_ZH[name] : (name ?? ''))
+  const displayStageName = name => {
+    if (typeof name !== 'string') return name ?? ''
+    if (activeLang() === 'zh' && Object.hasOwn(BUILTIN_STAGE_ZH, name)) return BUILTIN_STAGE_ZH[name]
+    if (activeLang() !== 'zh' && Object.hasOwn(BUILTIN_STAGE_EN, name)) return BUILTIN_STAGE_EN[name]
+    return name
+  }
 
   const displayProjectName = name => (activeLang() === 'zh' && typeof name === 'string' && Object.hasOwn(BUILTIN_PROJECT_ZH, name) ? BUILTIN_PROJECT_ZH[name] : (name ?? ''))
 
@@ -832,7 +843,7 @@ export function registerBoardContext(tb) {
   const RoutinesView = routinesChunk.wrap('RoutinesView')
 
   const manageChunk = createSubChunk('./client.manage.js', 'createManageViews', () => ({
-    api, ctx, store, t, tf, activeLang, useLocale, formatOpError, wrapTip, isComposingEvent, renderNativeDiff, safeDiffTotals, execOp, displayProjectName, displayStageName, stagesForProject, labelsForProject, projectHasCustomStages, sortStages, resolveTurnEndMove, taskDisplay: tb.taskDisplay, taskLabel: tb.taskLabel, STAGE_CATEGORIES, STAGE_COLORS, LABEL_COLORS, PRIORITY_ORDER, DeleteStageModal: tb.DeleteStageModal, KickoffTemplateEditor: tb.KickoffTemplateEditor, ProjectPolicyFields: tb.ProjectPolicyFields, PriorityIcon, ResourceIcon, SelectField, StageIcon, TaskPickerMenu: tb.TaskPickerMenu,
+    api, ctx, store, t, tf, activeLang, useLocale, formatOpError, wrapTip, isComposingEvent, renderNativeDiff, safeDiffTotals, execOp, displayProjectName, displayStageName, stagesForProject, labelsForProject, projectHasCustomStages, sortStages, stageSortGroup, resolveTurnEndMove, taskDisplay: tb.taskDisplay, taskLabel: tb.taskLabel, STAGE_CATEGORIES, STAGE_COLORS, LABEL_COLORS, PRIORITY_ORDER, DeleteStageModal: tb.DeleteStageModal, KickoffTemplateEditor: tb.KickoffTemplateEditor, ProjectPolicyFields: tb.ProjectPolicyFields, PriorityIcon, ResourceIcon, SelectField, StageIcon, TaskPickerMenu: tb.TaskPickerMenu,
   }))
 
   const ManageModal = manageChunk.wrap('ManageModal')

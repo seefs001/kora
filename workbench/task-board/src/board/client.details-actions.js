@@ -26,8 +26,10 @@ import {
   hasAsBuiltSection,
   hasUnpublishedSpec,
   insertSkillTokenIntoMarkdown,
+  isCancelledStage,
   isHttpUrl,
   isReviewOrDoneStage,
+  isShelvedStage,
   normalizeChecklistKey,
   parseResourceUri,
   removeSkillTokenFromMarkdown,
@@ -687,7 +689,8 @@ export function useTaskDetailsActions(detailState, tb) {
           identifier: `${proj?.key ?? 'TASK'}-${tk.number}`,
           stage: st,
           isDone: st?.category === 'completed',
-          isCancelled: st?.category === 'cancelled',
+          isCancelled: isCancelledStage(st),
+          isShelved: isShelvedStage(st),
         }
       })
   ), [state.tasks, task.id, stageById, projectByIdLocal])
@@ -732,7 +735,7 @@ export function useTaskDetailsActions(detailState, tb) {
     key: s.id,
     label: displayStageName(s.name),
     keywords: `${s.name} ${s.category}`,
-    icon: h(StageIcon, { category: s.category, color: s.color, size: 13 }),
+    icon: h(StageIcon, { stage: s, category: s.category, color: s.color, size: 13 }),
     onSelect: async () => {
       if (s.id !== effStatusId) {
         const prevStatusId = effStatusId

@@ -393,3 +393,84 @@ test('main slot lazy-loads client.board.js via syncChunk and renders initial boa
   src.pick(hits[0].raw, { span, inputActions: { insertText: (text, s) => { inserted = { text, s } } } })
   assert.deepEqual(inserted, { text: 'DSH-1 ', s: span })
 })
+
+test('board & inline views pin Needs Me first and render Shelved with pause icon, neutral deps, and no strikethrough', async () => {
+  const payload = samplePayload()
+  payload.state.stages.push(
+    { id: 'stg_waiting', projectId: null, name: 'Needs Me', color: '#ea580c', category: 'started', position: 2, collapsedByDefault: false, version: 1 },
+    { id: 'stg_shelved', projectId: null, name: 'Shelved', color: '#64748b', category: 'cancelled', position: 3, collapsedByDefault: false, version: 1 },
+    { id: 'stg_cancelled', projectId: null, name: 'Cancelled', color: '#6b7280', category: 'cancelled', position: 4, collapsedByDefault: false, version: 1 },
+  )
+  payload.state.tasks.push(
+    {
+      id: 'tsk_shelved', projectId: 'prj_1', number: 4, title: 'Parked refactor', description: '',
+      statusId: 'stg_shelved', priority: 'low', position: 2, labelIds: [], parentTaskId: null, dueAt: null,
+      primarySessionId: null, sessionIds: [], notes: [], version: 1, createdAt: 13, updatedAt: 19, completedAt: 19,
+    },
+    {
+      id: 'tsk_cancelled', projectId: 'prj_1', number: 5, title: 'Dropped idea', description: '',
+      statusId: 'stg_cancelled', priority: 'low', position: 3, labelIds: [], parentTaskId: null, dueAt: null,
+      primarySessionId: null, sessionIds: [], notes: [], version: 1, createdAt: 14, updatedAt: 19, completedAt: 19,
+    },
+    {
+      id: 'tsk_dep_shelved', projectId: 'prj_1', number: 6, title: 'Waiting on shelved', description: '',
+      statusId: 'stg_todo', priority: 'low', position: 4, labelIds: [], parentTaskId: null, dueAt: null,
+      dependsOn: ['tsk_shelved'], primarySessionId: null, sessionIds: [], notes: [], version: 1, createdAt: 15, updatedAt: 19, completedAt: null,
+    },
+    {
+      id: 'tsk_dep_cancelled', projectId: 'prj_1', number: 7, title: 'Waiting on cancelled', description: '',
+      statusId: 'stg_todo', priority: 'low', position: 5, labelIds: [], parentTaskId: null, dueAt: null,
+      dependsOn: ['tsk_cancelled'], primarySessionId: null, sessionIds: [], notes: [], version: 1, createdAt: 16, updatedAt: 19, completedAt: null,
+    },
+  )
+  payload.sessionContext.mentionedTaskIds = ['tsk_shelved', 'tsk_cancelled']
+  const { slots, commands } = setupClient({
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => payload,
+    }),
+  })
+  await commands.get('task').ui.options({ sessionId: 'sess-1' })
+
+  // 1. Inline panel: shelved mentioned task has no tbc-dn strikethrough, cancelled does.
+  const sectionEntry = slots.get('conversation.session.panel.section:task-board')
+  const sectionTree = sectionEntry.component({ sessionId: 'sess-1' })
+  const shelvedTitleNode = findNode(sectionTree, n => Array.isArray(n.children) && n.children.includes('Parked refactor'))
+  const cancelledTitleNode = findNode(sectionTree, n => Array.isArray(n.children) && n.children.includes('Dropped idea'))
+  assert.ok(shelvedTitleNode)
+  assert.ok(cancelledTitleNode)
+  assert.equal(String(shelvedTitleNode.props?.className ?? '').includes('tbc-dn'), false)
+  assert.equal(String(cancelledTitleNode.props?.className ?? '').includes('tbc-dn'), true)
+
+  // 2. Board view: Needs Me column renders first ahead of Todo, Shelved uses pause SVG, deps on Shelved render neutral (not danger).
+  const mainEntry = slots.get('main:task-board')
+  const boardTree = mainEntry.component({})
+  const colTitles = []
+  const collectNodes = (node, fn) => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) { for (const c of node) collectNodes(c, fn); return }
+    if (typeof node.type === 'function') {
+      try { collectNodes(node.type({ ...node.props, children: node.children }), fn) } catch {}
+      return
+    }
+    fn(node)
+    if (Array.isArray(node.children)) for (const c of node.children) collectNodes(c, fn)
+    if (node.props?.children) collectNodes(node.props.children, fn)
+  }
+  const paths = []
+  const depChips = []
+  collectNodes(boardTree, n => {
+    if (n.props?.className === 'tbp-col-title') colTitles.push(collectText(n).join(''))
+    if (n.type === 'path' && n.props?.d) paths.push(n.props.d)
+    if (n.props?.className === 'tbp-dep-chip') depChips.push({ tone: n.props['data-tone'], text: collectText(n).join('') })
+  })
+  assert.equal(colTitles[0], 'Needs Me')
+  assert.equal(colTitles[1], 'Todo')
+  assert.ok(paths.includes('M6.4 5.5v5M9.6 5.5v5'), 'expected pause icon path for Shelved stage')
+  assert.ok(paths.includes('M4.5 11.5 11.5 4.5'), 'expected slash icon path for Cancelled stage')
+  const shelvedDepChip = depChips.find(c => c.text.includes('DSH-4'))
+  const cancelledDepChip = depChips.find(c => c.text.includes('DSH-5'))
+  assert.equal(shelvedDepChip?.tone, 'neutral')
+  assert.equal(cancelledDepChip?.tone, 'danger')
+})

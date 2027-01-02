@@ -33,6 +33,7 @@ import {
   dueTone,
   getTaskDependenciesInfo,
   getTaskRuntime,
+  isCancelledStage,
   isClosedCategory,
   isComposingEvent,
 } from './client.helpers.js'
@@ -539,7 +540,7 @@ export function renderBoardBody(boardState, boardView, boardActionsBag, tb) {
                             items: pStages.map(s => ({
                               key: s.id,
                               label: displayStageName(s.name),
-                              icon: h(StageIcon, { category: s.category, color: s.color, size: 13 }),
+                              icon: h(StageIcon, { stage: s, category: s.category, color: s.color, size: 13 }),
                               onSelect: () => handleChangeStage(tk, s.id),
                             })),
                             trigger: ({ toggle }) => wrapTip(st ? displayStageName(st.name) : t('propStage'), h('button', {
@@ -547,7 +548,7 @@ export function renderBoardBody(boardState, boardView, boardActionsBag, tb) {
                               className: 'tbp-inline-trigger',
                               'aria-label': st ? displayStageName(st.name) : t('propStage'),
                               onClick: toggle,
-                            }, h(StageIcon, { category: st?.category ?? 'unstarted', color: st?.color, size: 13 })), 'top'),
+                            }, h(StageIcon, { stage: st, category: st?.category ?? 'unstarted', color: st?.color, size: 13 })), 'top'),
                           }),
                           h('span', { className: 'tbp-card-id tbp-list-id' }, `${proj?.key ?? 'TASK'}-${tk.number}`),
                           h('div', { className: 'tbp-list-main' },
@@ -631,7 +632,7 @@ export function renderBoardBody(boardState, boardView, boardActionsBag, tb) {
                               const subProj = projectById.get(sub.projectId) ?? proj
                               const subIdent = `${subProj?.key ?? 'TASK'}-${sub.number}`
                               const subDone = subSt?.category === 'completed'
-                              const subCancelled = subSt?.category === 'cancelled'
+                              const subCancelled = isCancelledStage(subSt)
                               const subStages = projectStagesCache.get(sub.projectId) ?? []
                               const subRt = getTaskRuntime(sub, runtime)
                               const subHasSessions = sub.sessionIds.length > 0
@@ -651,7 +652,7 @@ export function renderBoardBody(boardState, boardView, boardActionsBag, tb) {
                                 items: subStages.map(s => ({
                                   key: s.id,
                                   label: displayStageName(s.name),
-                                  icon: h(StageIcon, { category: s.category, color: s.color, size: 12 }),
+                                  icon: h(StageIcon, { stage: s, category: s.category, color: s.color, size: 12 }),
                                   onSelect: () => handleChangeStage(sub, s.id),
                                 })),
                                 trigger: ({ toggle }) => wrapTip(subSt ? displayStageName(subSt.name) : t('propStage'), h('button', {
@@ -659,7 +660,7 @@ export function renderBoardBody(boardState, boardView, boardActionsBag, tb) {
                                   className: 'tbp-inline-trigger',
                                   'aria-label': subSt ? displayStageName(subSt.name) : t('propStage'),
                                   onClick: toggle,
-                                }, h(StageIcon, { category: subSt?.category ?? 'unstarted', color: subSt?.color, size: 12 })), 'top'),
+                                }, h(StageIcon, { stage: subSt, category: subSt?.category ?? 'unstarted', color: subSt?.color, size: 12 })), 'top'),
                               }),
                               h('span', { className: 'tbp-card-id' }, subIdent),
                               h('div', { className: 'tbp-list-main' },

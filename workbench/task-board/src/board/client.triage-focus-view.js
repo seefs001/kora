@@ -18,6 +18,7 @@ import {
   StageIcon,
   dueTone,
   getTaskRuntime,
+  isCancelledStage,
   isClosedCategory,
   useMediaQuery,
 } from './client.helpers.js'
@@ -145,7 +146,7 @@ export function registerTriageFocusView(tb) {
           onContextMenu: onTaskContextMenu ? e => onTaskContextMenu(e, tk) : undefined,
         },
         h('div', { className: 'tbp-focus-item-top' },
-          h(StageIcon, { category: st?.category ?? 'unstarted', color: st?.color, size: 13 }),
+          h(StageIcon, { stage: st, category: st?.category ?? 'unstarted', color: st?.color, size: 13 }),
           h('span', { className: 'tbp-card-id' }, `${proj?.key ?? 'TASK'}-${tk.number}`),
           h(tb.RuntimeBadge, { rt }),
           h('span', { className: 'tbp-focus-item-top-end' },
@@ -190,7 +191,7 @@ export function registerTriageFocusView(tb) {
           childSubs.map(sub => {
             const subSt = stageById.get(sub.statusId)
             const subDone = subSt?.category === 'completed'
-            const subCancelled = subSt?.category === 'cancelled'
+            const subCancelled = isCancelledStage(subSt)
             const subProj = projectById.get(sub.projectId) ?? proj
             const subIdent = `${subProj?.key ?? 'TASK'}-${sub.number}`
             const subSelected = selectedTask?.id === sub.id
@@ -311,7 +312,7 @@ export function registerTriageFocusView(tb) {
                   items: selectedStages.map(st => ({
                     key: st.id,
                     label: displayStageName(st.name),
-                    icon: h(StageIcon, { category: st.category, color: st.color, size: 13 }),
+                    icon: h(StageIcon, { stage: st, category: st.category, color: st.color, size: 13 }),
                     onSelect: () => onChangeStage(selectedTask, st.id),
                   })),
                   trigger: ({ toggle }) => h('button', {
@@ -320,7 +321,7 @@ export function registerTriageFocusView(tb) {
                     'aria-label': t('propStage'),
                     onClick: toggle,
                   },
-                  h(StageIcon, { category: selectedStage?.category ?? 'unstarted', color: selectedStage?.color, size: 13 }),
+                  h(StageIcon, { stage: selectedStage, category: selectedStage?.category ?? 'unstarted', color: selectedStage?.color, size: 13 }),
                   h('span', null, selectedStage ? displayStageName(selectedStage.name) : t('propStage')),
                   h(IconChevronDownOutlineRegular, { size: 12 })),
                 }),
